@@ -19,7 +19,7 @@ import {
   WarningCircle,
   X,
 } from '@phosphor-icons/react'
-import { AnimatePresence, motion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import FusionDemo from './components/FusionDemo.jsx'
 import CardContextMenu from './components/CardContextMenu.jsx'
 import ClickSpark from './components/ClickSpark.jsx'
@@ -38,7 +38,10 @@ import ShinyText from './components/reactbits/ShinyText.jsx'
 import TechText from './components/reactbits/TechText.jsx'
 import SettingsPage from './components/SettingsPage.jsx'
 import WallpaperDetailDialog from './components/WallpaperDetailDialog.jsx'
+import WallpaperLensOverlay from './components/WallpaperLensOverlay.jsx'
 import TargetCursor from './components/reactbits/TargetCursor.jsx'
+import { flushThemeRippleSession, isThemeRippleActive, runAnimatedThemeToggle } from './utils/themeTransition.js'
+import { ANIMATED_MODAL_BACKDROP_STYLE, getAnimatedBackdropMotion, getAnimatedModalMotion } from './utils/animatedModalMotion.js'
 import { preloadWallpaperBatch, resetRevealedMedia } from './utils/mediaRevealState.js'
 import { getCachedColorBucket, resetColorCache, sniffWallpaperColors } from './utils/colorSniffer.js'
 import { captureVideoFrameToPng } from './utils/videoFrameCapture.js'
@@ -122,7 +125,6 @@ export default function App() {
   const [colorIndexProgress, setColorIndexProgress] = useState({ running: false, indexed: 0, total: 0 })
   const deferredQuery = useDeferredValue(query)
   const stageSectionRef = useRef(null)
-  const wheelTurnStampRef = useRef(0)
   const latestScanRequestId = useRef(null)
   const activeToolboxRequestId = useRef(null)
   const latestUpdateCheckReqIdRef = useRef(null)
@@ -135,6 +137,9 @@ export default function App() {
   const [globalAudio, setGlobalAudio] = useState(null)
   const globalAudioRef = useRef(null)
   const pendingAutoPlayRef = useRef(false)
+  const reduceMotion = useReducedMotion()
+  const compactBackdropMotion = getAnimatedBackdropMotion(reduceMotion)
+  const compactModalMotion = getAnimatedModalMotion('compact', reduceMotion)
   const isNative = Boolean(globalThis.chrome?.webview)
 
   useEffect(() => () => {
@@ -227,6 +232,13 @@ export default function App() {
     sendNativeMessage('settings.update.request', nextSaved)
   }, [sendNativeMessage])
 
+  const filterPersistTimerRef = useRef(null)
+  useEffect(() => () => {
+    if (filterPersistTimerRef.current) {
+      globalThis.clearTimeout(filterPersistTimerRef.current)
+    }
+  }, [])
+
   const updateFilterPreferences = useCallback(patch => {
     const nextMedia = patch.mediaFilter !== undefined ? patch.mediaFilter : filter
     const nextSpec = patch.specFilter !== undefined ? patch.specFilter : specFilter
@@ -242,13 +254,19 @@ export default function App() {
     setCurrentPage(1)
     setSelectedIds(prev => (prev.length ? [] : prev))
 
-    persistSettings({
-      mediaFilter: nextMedia,
-      specFilter: nextSpec,
-      ratingFilter: nextRating,
-      sortBy: nextSort,
-      colorFilter: nextColor,
-    })
+    if (filterPersistTimerRef.current) {
+      globalThis.clearTimeout(filterPersistTimerRef.current)
+    }
+    filterPersistTimerRef.current = globalThis.setTimeout(() => {
+      filterPersistTimerRef.current = null
+      persistSettings({
+        mediaFilter: nextMedia,
+        specFilter: nextSpec,
+        ratingFilter: nextRating,
+        sortBy: nextSort,
+        colorFilter: nextColor,
+      })
+    }, 240)
   }, [colorFilter, filter, persistSettings, ratingFilter, sortBy, specFilter])
 
   const dismissToast = useCallback(id => {
@@ -925,7 +943,20 @@ export default function App() {
     if (sortBy === 'title') {
       return [...matched].sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'))
     }
-    return matched
+    // Default sort groups wallpapers smoothly by quantized aspect-ratio bucket (0.05 steps: 21:9 -> 16:9 -> 16:10 -> 4:3 -> 1:1 -> 9:16)
+    // so arrow-browsing inside 1:1 / 16:10 mode never jumps erratically between landscape and portrait wallpapers.
+    const getAspectBucket = item => {
+      const { width, height } = parseResolutionDimensions(item.resolution)
+      if (width > 0 && height > 0) {
+        return Math.round((width / height) * 20)
+      }
+      return item.type === 'video' ? 36 : 20
+    }
+    return [...matched].sort((a, b) => {
+      const diff = getAspectBucket(b) - getAspectBucket(a)
+      if (diff !== 0) return diff
+      return a.title.localeCompare(b.title, 'zh-CN') || a.id.localeCompare(b.id)
+    })
   }, [colorFilter, colorVersion, contextFilteredWallpapers, sortBy])
 
   const galleryCardLayout = settings.galleryCardLayout || 'square'
@@ -1150,11 +1181,18 @@ export default function App() {
         setSelectedIds([])
         return
       }
-      if (event.key === 'ArrowLeft') {
+      const activeRole = document.activeElement?.getAttribute?.('role')
+      const inInteractiveWidget =
+        activeRole === 'radio' ||
+        activeRole === 'tab' ||
+        activeRole === 'slider' ||
+        activeRole === 'listbox' ||
+        activeRole === 'option'
+      if (!inInteractiveWidget && (event.key === 'ArrowLeft' || event.key === 'ArrowUp')) {
         event.preventDefault()
         event.stopPropagation()
         setCurrentPage(p => Math.max(1, Math.min(p, pageCount) - 1))
-      } else if (event.key === 'ArrowRight') {
+      } else if (!inInteractiveWidget && (event.key === 'ArrowRight' || event.key === 'ArrowDown')) {
         event.preventDefault()
         event.stopPropagation()
         setCurrentPage(p => Math.min(pageCount, Math.min(p, pageCount) + 1))
@@ -1163,51 +1201,6 @@ export default function App() {
     globalThis.addEventListener('keydown', onKeyDown, true)
     return () => globalThis.removeEventListener('keydown', onKeyDown, true)
   }, [contextMenu, cropState, deleteTargets.length, detailItem, dupState.open, filterPopoverOpen, filteredWallpapers, frameCaptureState, isNative, page, pageCount, pairingPromptState, peerPickerState, selectedIds, studioState.open, toolboxOpen, wallpapers])
-
-  useEffect(() => {
-    const section = stageSectionRef.current
-    if (!section) return undefined
-    const onWheel = event => {
-      if (
-        page !== 'library' ||
-        pageCount <= 1 ||
-        event.ctrlKey ||
-        Math.abs(event.deltaY) < 12 ||
-        detailItem ||
-        studioState.open ||
-        dupState.open ||
-        toolboxOpen ||
-        filterPopoverOpen ||
-        contextMenu ||
-        deleteTargets.length > 0 ||
-        peerPickerState ||
-        pairingPromptState ||
-        frameCaptureState ||
-        cropState
-      ) return
-
-      const scroller = section.querySelector('.fusion-stage')
-      if (scroller && scroller.scrollHeight > scroller.clientHeight + 8) {
-        const atTop = scroller.scrollTop <= 2
-        const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2
-        if ((event.deltaY > 0 && !atBottom) || (event.deltaY < 0 && !atTop)) {
-          return
-        }
-      }
-
-      const now = performance.now()
-      if (now - wheelTurnStampRef.current < 260) return
-      wheelTurnStampRef.current = now
-
-      if (event.deltaY > 0) {
-        setCurrentPage(p => Math.min(pageCount, Math.min(p, pageCount) + 1))
-      } else {
-        setCurrentPage(p => Math.max(1, Math.min(p, pageCount) - 1))
-      }
-    }
-    section.addEventListener('wheel', onWheel, { passive: true })
-    return () => section.removeEventListener('wheel', onWheel)
-  }, [contextMenu, cropState, deleteTargets.length, detailItem, dupState.open, filterPopoverOpen, frameCaptureState, page, pageCount, pairingPromptState, peerPickerState, studioState.open, toolboxOpen])
 
   const detailIndex = useMemo(
     () => (detailItem ? filteredWallpapers.findIndex(item => item.id === detailItem.id) : -1),
@@ -1523,10 +1516,39 @@ export default function App() {
     : DEFAULT_SETTINGS.sparkColor
   const sparkSize = Math.max(0, Number(settings.sparkSizePercent) || 0)
 
+  const handleAnimatedThemeSwitch = useCallback(
+    (nextMode, triggerElement = null, nextSparkHex = undefined) => {
+      const currentMode = savedSettingsRef.current.themeMode === 'dark' ? 'dark' : 'light'
+      runAnimatedThemeToggle({
+        triggerElement,
+        nextThemeMode: nextMode || 'toggle',
+        nextSparkColor: nextSparkHex,
+        currentThemeMode: currentMode,
+        sparkColor,
+        onPreview: (mode, hex) => {
+          setSettings(prev => ({
+            ...prev,
+            themeMode: mode,
+            ...(hex ? { sparkColor: hex } : {}),
+          }))
+        },
+        onCommit: (mode, hex) => {
+          persistSettings({
+            themeMode: mode,
+            ...(hex ? { sparkColor: hex } : {}),
+          })
+        },
+      })
+    },
+    [persistSettings, sparkColor],
+  )
+
   useEffect(() => {
     const root = document.documentElement
-    root.setAttribute('data-theme', isDark ? 'wallpaper-vault-dark' : 'wallpaper-vault')
-    root.classList.toggle('dark', isDark)
+    if (!isThemeRippleActive()) {
+      root.setAttribute('data-theme', isDark ? 'wallpaper-vault-dark' : 'wallpaper-vault')
+      root.classList.toggle('dark', isDark)
+    }
     root.style.setProperty('--color-primary', sparkColor)
     root.style.setProperty('--primary', sparkColor)
     root.style.setProperty('--primary-strong', sparkColor)
@@ -1566,6 +1588,7 @@ export default function App() {
         matchRadius
         showLabel={false}
       />
+      <WallpaperLensOverlay />
       <div className="app-shell flex h-full flex-col bg-base-100 text-base-content">
         <header className="navbar relative h-12 min-h-12 shrink-0 border-b border-transparent pl-8 pr-40">
           <div className="navbar-start">
@@ -1576,7 +1599,7 @@ export default function App() {
                 fontWeight={700}
                 fontSize={22}
                 letterSpacing={-0.03}
-                color={isDark ? '#f4f4f8' : '#18181b'}
+                color="currentColor"
                 accentColor={sparkColor}
                 align="left"
                 reach={90}
@@ -1618,20 +1641,32 @@ export default function App() {
                 <span className="wv-utility-island__divider" aria-hidden="true" />
                 <button
                   type="button"
-                  className="wv-utility-island__btn w-7 px-0"
+                  data-wp-ripple-trigger="true"
+                  className="wv-utility-island__btn wv-utility-island__btn--icon"
                   aria-label={isDark ? '切换到浅色模式' : '切换到暗色模式'}
-                  onClick={() => persistSettings({
-                    themeMode: isDark ? 'light' : 'dark',
-                  })}
+                  onPointerDown={event => {
+                    if (event.button !== 0) return
+                    event.preventDefault()
+                    handleAnimatedThemeSwitch('toggle', event.currentTarget)
+                  }}
+                  onClick={event => {
+                    if (event.detail === 0) {
+                      handleAnimatedThemeSwitch('toggle', event.currentTarget)
+                    }
+                  }}
                 >
-                  {isDark ? <Sun size={15} weight="bold" /> : <Moon size={15} weight="bold" />}
+                  <Sun size={16} weight="bold" className="wp-theme-icon-sun" />
+                  <Moon size={16} weight="bold" className="wp-theme-icon-moon" />
                 </button>
                 <span className="wv-utility-island__divider" aria-hidden="true" />
                 <button
                   type="button"
                   className={`wv-utility-island__btn ${page === 'settings' ? 'is-active' : ''}`}
                   aria-expanded={page === 'settings'}
-                  onClick={() => setPage(prev => (prev === 'settings' ? 'library' : 'settings'))}
+                  onClick={() => {
+                    flushThemeRippleSession()
+                    setPage(prev => (prev === 'settings' ? 'library' : 'settings'))
+                  }}
                 >
                   <GearSix size={15} weight={page === 'settings' ? 'fill' : 'bold'} />
                   <span>设置</span>
@@ -1650,13 +1685,22 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  className="btn btn-ghost btn-sm"
+                  data-wp-ripple-trigger="true"
+                  className="btn btn-ghost btn-sm h-8 w-8 min-w-0 rounded-full px-0"
                   aria-label={isDark ? '切换到浅色模式' : '切换到暗色模式'}
-                  onClick={() => persistSettings({
-                    themeMode: isDark ? 'light' : 'dark',
-                  })}
+                  onPointerDown={event => {
+                    if (event.button !== 0) return
+                    event.preventDefault()
+                    handleAnimatedThemeSwitch('toggle', event.currentTarget)
+                  }}
+                  onClick={event => {
+                    if (event.detail === 0) {
+                      handleAnimatedThemeSwitch('toggle', event.currentTarget)
+                    }
+                  }}
                 >
-                  {isDark ? <Sun size={16} weight="bold" /> : <Moon size={16} weight="bold" />}
+                  <Sun size={16} weight="bold" className="wp-theme-icon-sun" />
+                  <Moon size={16} weight="bold" className="wp-theme-icon-moon" />
                 </button>
                 <button
                   type="button"
@@ -1688,8 +1732,10 @@ export default function App() {
             >
               <button
                 type="button"
-                className="wv-caption-btn inline-flex h-12 w-[46px] items-center justify-center border-0 bg-transparent text-base-content/80 transition-colors hover:bg-base-content/8 hover:text-base-content"
+                tabIndex={-1}
+                className="wv-caption-btn inline-flex h-12 w-[46px] items-center justify-center border-0 bg-transparent text-base-content/80 outline-none transition-colors hover:bg-base-content/8 hover:text-base-content"
                 aria-label="最小化"
+                onMouseDown={event => event.preventDefault()}
                 onClick={() => sendNativeMessage('window.minimize')}
               >
                 <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
@@ -1698,8 +1744,10 @@ export default function App() {
               </button>
               <button
                 type="button"
-                className="wv-caption-btn inline-flex h-12 w-[46px] items-center justify-center border-0 bg-transparent text-base-content/80 transition-colors hover:bg-base-content/8 hover:text-base-content"
+                tabIndex={-1}
+                className="wv-caption-btn inline-flex h-12 w-[46px] items-center justify-center border-0 bg-transparent text-base-content/80 outline-none transition-colors hover:bg-base-content/8 hover:text-base-content"
                 aria-label={isMaximized ? '还原窗口' : '最大化'}
+                onMouseDown={event => event.preventDefault()}
                 onClick={() => sendNativeMessage('window.toggle-maximize')}
               >
                 {isMaximized ? (
@@ -1715,8 +1763,10 @@ export default function App() {
               </button>
               <button
                 type="button"
-                className="wv-caption-btn inline-flex h-12 w-[46px] items-center justify-center border-0 bg-transparent text-base-content/80 transition-colors hover:bg-[#c42b1c] hover:text-white"
+                tabIndex={-1}
+                className="wv-caption-btn inline-flex h-12 w-[46px] items-center justify-center border-0 bg-transparent text-base-content/80 outline-none transition-colors hover:bg-[#c42b1c] hover:text-white"
                 aria-label="关闭"
+                onMouseDown={event => event.preventDefault()}
                 onClick={() => sendNativeMessage('window.close')}
               >
                 <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
@@ -1930,14 +1980,7 @@ export default function App() {
                   onSelect={openDetails}
                   skeletonCount={loading && wallpapers.length === 0 ? pageSize : 0}
                   isDark={isDark}
-                  paused={
-                    Boolean(detailItem) ||
-                    studioState.open ||
-                    dupState.open ||
-                    toolboxOpen ||
-                    Boolean(frameCaptureState) ||
-                    Boolean(cropState)
-                  }
+                  paused={false}
                 />
               ) : wallpapers.length > 0 ? (
                 <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center">
@@ -2159,6 +2202,7 @@ export default function App() {
             onOpenExternalUrl={openExternalUrl}
             sendNativeMessage={sendNativeMessage}
             persistSettings={persistSettings}
+            onSwitchThemeMode={handleAnimatedThemeSwitch}
             ffmpegStatus={ffmpegStatus}
           />
         </div>
@@ -2170,6 +2214,8 @@ export default function App() {
           isFavorited={detailItem ? favoriteSet.has(detailItem.id) : false}
           hasPrev={detailIndex > 0}
           hasNext={detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1}
+          prevItem={detailIndex > 0 ? filteredWallpapers[detailIndex - 1] : null}
+          nextItem={detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1 ? filteredWallpapers[detailIndex + 1] : null}
           wePropertiesState={wePropertiesState}
           onPrev={() => {
             if (detailIndex > 0) setDetailItem(filteredWallpapers[detailIndex - 1])
@@ -2410,11 +2456,9 @@ export default function App() {
             {peerPickerState ? (
               <motion.div
                 key="peer-picker-backdrop"
-                className="fixed inset-0 z-70 flex items-center justify-center bg-black/38 p-5 backdrop-blur-[3px]"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.16 }}
+                className="fixed inset-0 z-70 flex items-center justify-center bg-black/42 p-5 backdrop-blur-[3px]"
+                style={ANIMATED_MODAL_BACKDROP_STYLE}
+                {...compactBackdropMotion}
                 onMouseDown={e => {
                   if (e.target === e.currentTarget) setPeerPickerState(null)
                 }}
@@ -2423,11 +2467,8 @@ export default function App() {
                   role="dialog"
                   aria-modal="true"
                   aria-label="选择接收设备"
-                  className="w-full max-w-sm rounded-[22px] border border-base-300/85 bg-base-100/92 p-5 shadow-2xl backdrop-blur-2xl"
-                  initial={{ opacity: 0, scale: 0.95, y: 10 }}
-                  animate={{ opacity: 1, scale: 1, y: 0 }}
-                  exit={{ opacity: 0, scale: 0.96, y: 6 }}
-                  transition={{ duration: 0.16, ease: [0.2, 0, 0, 1] }}
+                  className="w-full max-w-sm rounded-[22px] border border-base-300/85 bg-base-100 p-5 shadow-2xl"
+                  {...compactModalMotion}
                 >
                   <div className="mb-3.5 flex items-center justify-between">
                     <h3 className="text-sm font-semibold">选择接收设备</h3>
@@ -2476,11 +2517,9 @@ export default function App() {
             {pairingPromptState ? (
               <motion.div
                 key="pairing-pin-backdrop"
-                className="fixed inset-0 z-75 flex items-center justify-center bg-black/45 p-5 backdrop-blur-[4px]"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.16 }}
+                className="fixed inset-0 z-75 flex items-center justify-center bg-black/46 p-5 backdrop-blur-[3px]"
+                style={ANIMATED_MODAL_BACKDROP_STYLE}
+                {...compactBackdropMotion}
                 onMouseDown={e => {
                   if (e.target === e.currentTarget && !pairingPromptState.submitting) {
                     setPairingPromptState(null)
@@ -2491,11 +2530,8 @@ export default function App() {
                   role="dialog"
                   aria-modal="true"
                   aria-label="设备配对验证"
-                  className="w-full max-w-sm rounded-[22px] border border-base-300/85 bg-base-100/95 p-5 shadow-2xl backdrop-blur-2xl"
-                  initial={{ opacity: 0, scale: 0.95, y: 10 }}
-                  animate={{ opacity: 1, scale: 1, y: 0 }}
-                  exit={{ opacity: 0, scale: 0.96, y: 6 }}
-                  transition={{ duration: 0.16, ease: [0.2, 0, 0, 1] }}
+                  className="w-full max-w-sm rounded-[22px] border border-base-300/85 bg-base-100 p-5 shadow-2xl"
+                  {...compactModalMotion}
                   onSubmit={event => {
                     event.preventDefault()
                     if (!pairingPromptState || pairingPromptState.submitting) return

@@ -240,13 +240,83 @@ struct WallPullColorSwatchRow: View {
     }
 }
 
+enum WallPullModalPhase {
+    case entering
+    case open
+    case exiting
+}
+
+private struct AnimatedModal3DModifier: ViewModifier {
+    let phase: WallPullModalPhase
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        let opacity: Double = (phase == .open) ? 1.0 : 0.0
+        let scale: CGFloat = {
+            guard !reduceMotion else { return 1.0 }
+            switch phase {
+            case .entering: return 0.92
+            case .open: return 1.0
+            case .exiting: return 0.95
+            }
+        }()
+        let degrees: Double = {
+            guard !reduceMotion else { return 0.0 }
+            switch phase {
+            case .entering: return 13.0
+            case .open: return 0.0
+            case .exiting: return 8.0
+            }
+        }()
+        let offsetY: CGFloat = {
+            guard !reduceMotion else { return 0.0 }
+            switch phase {
+            case .entering: return 20.0
+            case .open: return 0.0
+            case .exiting: return 14.0
+            }
+        }()
+
+        return content
+            .opacity(opacity)
+            .scaleEffect(scale)
+            .rotation3DEffect(
+                .degrees(degrees),
+                axis: (x: 1, y: 0, z: 0),
+                anchor: UnitPoint(x: 0.5, y: 0.6),
+                perspective: 0.42
+            )
+            .offset(y: offsetY)
+    }
+}
+
 struct WallPullCenteredModal<Content: View>: View {
     var maxWidth: CGFloat = 960
     var maxHeight: CGFloat = 720
     var hugContentHeight: Bool = false
     let onDismiss: () -> Void
-    @ViewBuilder let content: () -> Content
+    @ViewBuilder let content: (@escaping () -> Void) -> Content
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var phase: WallPullModalPhase = .entering
+
+    private func triggerAnimatedDismiss() {
+        guard phase != .exiting else { return }
+        let exitDuration: Double = reduceMotion ? 0.10 : 0.25
+        let exitAnim: Animation = reduceMotion
+            ? .easeOut(duration: exitDuration)
+            : .timingCurve(0.32, 0.72, 0.0, 1.0, duration: exitDuration)
+        withAnimation(exitAnim) {
+            phase = .exiting
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + exitDuration) {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                onDismiss()
+            }
+        }
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -255,15 +325,16 @@ struct WallPullCenteredModal<Content: View>: View {
             ZStack {
                 Color.black.opacity(colorScheme == .dark ? 0.56 : 0.34)
                     .ignoresSafeArea()
-                    .onTapGesture { onDismiss() }
+                    .opacity(phase == .open ? 1.0 : 0.0)
+                    .onTapGesture { triggerAnimatedDismiss() }
 
                 Group {
                     if hugContentHeight {
-                        content()
+                        content(triggerAnimatedDismiss)
                             .frame(width: w)
                             .frame(maxHeight: h)
                     } else {
-                        content()
+                        content(triggerAnimatedDismiss)
                             .frame(width: w, height: h)
                     }
                 }
@@ -273,9 +344,19 @@ struct WallPullCenteredModal<Content: View>: View {
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
                         .strokeBorder(WallPullPalette.hairline(colorScheme), lineWidth: 1)
                 )
-                .shadow(color: .black.opacity(0.28), radius: 34, y: 14)
+                .shadow(color: .black.opacity(0.24), radius: 22, y: 12)
+                .modifier(AnimatedModal3DModifier(phase: phase, reduceMotion: reduceMotion))
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .allowsHitTesting(phase != .exiting)
+            .onAppear {
+                let anim: Animation = reduceMotion
+                    ? .easeOut(duration: 0.14)
+                    : .interpolatingSpring(mass: 1.08, stiffness: 140, damping: 23)
+                withAnimation(anim) {
+                    phase = .open
+                }
+            }
         }
     }
 }
@@ -457,14 +538,15 @@ struct FloatingMusicCapsule: View {
 
 private struct ObservedFeedbackFloatingLayer: View {
     @ObservedObject var vault: LocalVaultStore
-    @ObservedObject var localSend: LocalSendService
+    let localSend: LocalSendService
+    @ObservedObject var transferState: LocalSendTransferState
     @ObservedObject var musicPlayer: MusicPlayerManager
     var bottomPadding: CGFloat
     var hideFloatingOverlap: Bool
 
     var body: some View {
         let hasActiveMusic = musicPlayer.activeTrack != nil
-        let showCapsule = localSend.transferProgress != nil || (hasActiveMusic && !hideFloatingOverlap)
+        let showCapsule = transferState.transferProgress != nil || (hasActiveMusic && !hideFloatingOverlap)
         VStack(spacing: 8) {
             if showCapsule {
                 UnifiedFloatingActivityCapsule(
@@ -485,14 +567,14 @@ private struct ObservedFeedbackFloatingLayer: View {
         .padding(.bottom, bottomPadding)
         .zIndex(999)
         .animation(.spring(response: 0.24, dampingFraction: 0.88), value: vault.toast)
-        .animation(.spring(response: 0.24, dampingFraction: 0.88), value: localSend.transferProgress != nil)
+        .animation(.spring(response: 0.24, dampingFraction: 0.88), value: transferState.transferProgress != nil)
         .animation(.spring(response: 0.22, dampingFraction: 0.9), value: showCapsule)
     }
 }
 
 struct WallPullFeedbackOverlayModifier: ViewModifier {
-    @ObservedObject var vault: LocalVaultStore
-    @ObservedObject var localSend: LocalSendService
+    let vault: LocalVaultStore
+    let localSend: LocalSendService
     var musicPlayer: MusicPlayerManager? = nil
     var bottomPadding: CGFloat
     var hideFloatingOverlap: Bool = false
@@ -504,6 +586,7 @@ struct WallPullFeedbackOverlayModifier: ViewModifier {
             ObservedFeedbackFloatingLayer(
                 vault: vault,
                 localSend: localSend,
+                transferState: localSend.transferState,
                 musicPlayer: musicPlayer ?? MusicPlayerManager.idlePlaceholder,
                 bottomPadding: bottomPadding,
                 hideFloatingOverlap: hideFloatingOverlap

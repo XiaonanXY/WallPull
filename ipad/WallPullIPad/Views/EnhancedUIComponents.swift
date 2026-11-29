@@ -460,21 +460,18 @@ struct HoldToConfirmCapsule: View {
         holdTask?.cancel()
         isPressing = true
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        let start = Date()
+        let holdDur = max(0.2, duration)
+        withAnimation(.linear(duration: holdDur)) {
+            fillProgress = 1.0
+        }
+        let nanos = UInt64((holdDur * 1_000_000_000.0).rounded())
         holdTask = Task { @MainActor in
-            while !Task.isCancelled {
-                let elapsed = Date().timeIntervalSince(start)
-                let p = CGFloat(min(1.0, elapsed / max(0.2, duration)))
-                fillProgress = p
-                if p >= 1.0 {
-                    UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
-                    isPressing = false
-                    fillProgress = 0
-                    onConfirm()
-                    return
-                }
-                try? await Task.sleep(nanoseconds: 16_000_000)
-            }
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+            isPressing = false
+            fillProgress = 0
+            onConfirm()
         }
     }
 
@@ -489,32 +486,120 @@ struct HoldToConfirmCapsule: View {
     }
 }
 
-// MARK: - 6. 统一双任务灵动岛浮窗 (islandcn 形态原生化)
-struct AnimatedLevelMeterView: View {
+// MARK: - 6. 统一双任务灵动岛浮窗 (islandcn 形态原生化 — CoreAnimation 0% 主线程重绘)
+struct AnimatedLevelMeterView: UIViewRepresentable {
     let isPlaying: Bool
     let accentColor: Color
     var barCount: Int = 5
 
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !isPlaying)) { ctx in
-            let t = ctx.date.timeIntervalSinceReferenceDate
-            HStack(spacing: 2) {
-                ForEach(0..<barCount, id: \.self) { idx in
-                    let speed = 5.2 + Double(idx) * 1.15
-                    let phase = Double(idx) * 0.9
-                    let amp = isPlaying ? (0.34 + 0.64 * (0.5 + 0.5 * sin(t * speed + phase))) : 0.24
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(accentColor)
-                        .frame(width: 2.5, height: 14 * CGFloat(amp))
-                        .frame(height: 14, alignment: .center)
+    final class MeterView: UIView {
+        private var barLayers: [CALayer] = []
+        private var currentCount: Int = 0
+        private var playing: Bool = false
+        private var barColor: UIColor = .white
+
+        override var intrinsicContentSize: CGSize {
+            let count = max(1, currentCount)
+            let w = CGFloat(count) * 2.5 + CGFloat(max(0, count - 1)) * 2.0
+            return CGSize(width: w, height: 14)
+        }
+
+        func configure(barCount: Int, color: UIColor, isPlaying: Bool) {
+            let safeCount = max(1, barCount)
+            let needsRebuild = safeCount != currentCount
+            barColor = color
+            if needsRebuild {
+                barLayers.forEach { $0.removeFromSuperlayer() }
+                barLayers.removeAll()
+                currentCount = safeCount
+                for _ in 0..<safeCount {
+                    let bar = CALayer()
+                    bar.cornerRadius = 1.25
+                    bar.backgroundColor = color.cgColor
+                    layer.addSublayer(bar)
+                    barLayers.append(bar)
+                }
+                invalidateIntrinsicContentSize()
+                setNeedsLayout()
+            } else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                for bar in barLayers { bar.backgroundColor = color.cgColor }
+                CATransaction.commit()
+            }
+            if playing != isPlaying || needsRebuild {
+                playing = isPlaying
+                applyAnimationState()
+            }
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                applyAnimationState()
+            } else {
+                for bar in barLayers { bar.removeAnimation(forKey: "wp_meter_pulse") }
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard !barLayers.isEmpty else { return }
+            let barW: CGFloat = 2.5
+            let gap: CGFloat = 2.0
+            let totalW = CGFloat(barLayers.count) * barW + CGFloat(max(0, barLayers.count - 1)) * gap
+            let startX = (bounds.width - totalW) * 0.5
+            let barH: CGFloat = min(14, max(4, bounds.height))
+            let startY = (bounds.height - barH) * 0.5
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for (idx, bar) in barLayers.enumerated() {
+                bar.bounds = CGRect(x: 0, y: 0, width: barW, height: barH)
+                bar.position = CGPoint(x: startX + CGFloat(idx) * (barW + gap) + barW * 0.5, y: startY + barH * 0.5)
+            }
+            CATransaction.commit()
+        }
+
+        private func applyAnimationState() {
+            let shouldAnimate = playing && window != nil && !UIAccessibility.isReduceMotionEnabled
+            for (idx, bar) in barLayers.enumerated() {
+                if shouldAnimate {
+                    if bar.animation(forKey: "wp_meter_pulse") == nil {
+                        let anim = CABasicAnimation(keyPath: "transform.scale.y")
+                        anim.fromValue = 0.28
+                        anim.toValue = 0.96
+                        anim.duration = 0.42 + Double(idx % 3) * 0.13
+                        anim.beginTime = CACurrentMediaTime() - Double(idx) * 0.14
+                        anim.autoreverses = true
+                        anim.repeatCount = .infinity
+                        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                        anim.isRemovedOnCompletion = false
+                        bar.add(anim, forKey: "wp_meter_pulse")
+                    }
+                } else {
+                    bar.removeAnimation(forKey: "wp_meter_pulse")
+                    bar.transform = CATransform3DMakeScale(1, 0.26, 1)
                 }
             }
         }
     }
+
+    func makeUIView(context: Context) -> MeterView {
+        let v = MeterView()
+        v.backgroundColor = .clear
+        v.isUserInteractionEnabled = false
+        v.configure(barCount: barCount, color: UIColor(accentColor), isPlaying: isPlaying)
+        return v
+    }
+
+    func updateUIView(_ uiView: MeterView, context: Context) {
+        uiView.configure(barCount: barCount, color: UIColor(accentColor), isPlaying: isPlaying)
+    }
 }
 
 struct UnifiedFloatingActivityCapsule: View {
-    @ObservedObject var localSend: LocalSendService
+    let localSend: LocalSendService
+    @ObservedObject var transferState: LocalSendTransferState
     @ObservedObject var musicPlayer: MusicPlayerManager
     let accentColor: Color
     var hideMusicWhenObscured: Bool = false
@@ -530,13 +615,14 @@ struct UnifiedFloatingActivityCapsule: View {
         hideMusicWhenObscured: Bool = false
     ) {
         self.localSend = localSend
+        self._transferState = ObservedObject(wrappedValue: localSend.transferState)
         self.musicPlayer = musicPlayer ?? MusicPlayerManager.idlePlaceholder
         self.accentColor = accentColor
         self.hideMusicWhenObscured = hideMusicWhenObscured
     }
 
     private var hasTransfer: Bool {
-        localSend.transferProgress != nil
+        transferState.transferProgress != nil
     }
 
     private var hasMusic: Bool {
@@ -553,7 +639,7 @@ struct UnifiedFloatingActivityCapsule: View {
     var body: some View {
         if hasTransfer || hasMusic {
             HStack(alignment: .bottom, spacing: 10) {
-                if showTransferPrimary, let progress = localSend.transferProgress {
+                if showTransferPrimary, let progress = transferState.transferProgress {
                     transferPill(progress: progress)
                 } else if let track = musicPlayer.activeTrack {
                     musicPill(mp: musicPlayer, track: track)
@@ -570,7 +656,7 @@ struct UnifiedFloatingActivityCapsule: View {
                         ZStack {
                             if showTransferPrimary {
                                 AnimatedLevelMeterView(isPlaying: musicPlayer.isPlaying, accentColor: accentColor, barCount: 4)
-                            } else if let progress = localSend.transferProgress {
+                            } else if let progress = transferState.transferProgress {
                                 Circle()
                                     .stroke(accentColor.opacity(0.22), lineWidth: 2.5)
                                     .frame(width: 22, height: 22)
@@ -638,7 +724,7 @@ struct UnifiedFloatingActivityCapsule: View {
                 }
             }
 
-            if localSend.canCancelTransfer {
+            if transferState.canCancelTransfer {
                 Button {
                     localSend.cancelActiveTransfer()
                 } label: {

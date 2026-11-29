@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { AnimatePresence, motion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { ANIMATED_MODAL_BACKDROP_STYLE, getAnimatedBackdropMotion, getAnimatedModalMotion } from '../utils/animatedModalMotion.js'
 import { Camera, Copy, Crop, DownloadSimple, FolderOpen, X } from '@phosphor-icons/react'
 import { formatCaptureTimestamp } from '../utils/videoFrameCapture.js'
 
@@ -48,15 +49,18 @@ export default function VideoFrameCaptureDialog({
     return () => globalThis.removeEventListener('keydown', onKeyDown, true)
   }, [onClose, open])
 
+  const reduceMotion = useReducedMotion()
+  const backdropMotion = getAnimatedBackdropMotion(reduceMotion)
+  const panelMotion = getAnimatedModalMotion('compact', reduceMotion)
+
   return createPortal(
     <AnimatePresence>
       {open && capture ? (
         <motion.div
-          className="fixed inset-0 z-70 flex items-center justify-center bg-black/58 p-4 backdrop-blur-[5px]"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.14 }}
+          key="video-frame-capture-backdrop"
+          className="fixed inset-0 z-70 flex items-center justify-center bg-black/58 p-4 backdrop-blur-[3px]"
+          style={ANIMATED_MODAL_BACKDROP_STYLE}
+          {...backdropMotion}
           onMouseDown={event => {
             if (event.target === event.currentTarget) onClose?.()
           }}
@@ -65,11 +69,8 @@ export default function VideoFrameCaptureDialog({
             role="dialog"
             aria-modal="true"
             aria-label="视频当前帧高清截图"
-            className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] border border-base-300/85 bg-base-100/96 text-base-content shadow-2xl backdrop-blur-2xl"
-            initial={{ opacity: 0, scale: 0.96, y: 10 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.97, y: 6 }}
-            transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+            className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] border border-base-300/85 bg-base-100 text-base-content shadow-2xl"
+            {...panelMotion}
           >
             <header className="flex items-center justify-between gap-3 border-b border-base-300/70 px-5 py-3.5">
               <div className="flex min-w-0 items-center gap-2.5">
@@ -93,7 +94,10 @@ export default function VideoFrameCaptureDialog({
               </button>
             </header>
 
-            <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black/82 p-4">
+            <div
+              data-lens-surface="frame-capture"
+              className="flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black/82 p-4"
+            >
               <img
                 src={capture.dataUrl}
                 alt="视频当前帧截图预览"

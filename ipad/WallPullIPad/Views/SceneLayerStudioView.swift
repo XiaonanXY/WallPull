@@ -37,6 +37,8 @@ struct SceneLayerStudioView: View {
     @State private var isCompositedTrimmed: Bool = false
     @State private var isBatchExportingCharacters: Bool = false
     @State private var renderTask: Task<Void, Never>? = nil
+    @State private var offlineCacheTask: Task<Void, Never>? = nil
+    @State private var batchExportTask: Task<Void, Never>? = nil
     @State private var showCropSheet: Bool = false
 
     private var effectiveScheme: ColorScheme {
@@ -192,6 +194,8 @@ struct SceneLayerStudioView: View {
         }
         .onDisappear {
             renderTask?.cancel()
+            offlineCacheTask?.cancel()
+            batchExportTask?.cancel()
         }
     }
 
@@ -815,7 +819,8 @@ struct SceneLayerStudioView: View {
 
                 if characterGroupsCount > 0 {
                     Button {
-                        Task { await exportAllCharacterCutouts() }
+                        batchExportTask?.cancel()
+                        batchExportTask = Task { await exportAllCharacterCutouts() }
                     } label: {
                         HStack(spacing: 5) {
                             if isBatchExportingCharacters {
@@ -958,8 +963,10 @@ struct SceneLayerStudioView: View {
             triggerRecomposite()
             // Cache offline group PNGs in background so future offline opens or mid-session drops keep working
             if existingOffline == nil {
-                Task {
+                offlineCacheTask?.cancel()
+                offlineCacheTask = Task {
                     if let cached = await localSend.fetchAndCacheOfflineBundle(remoteID: rid, localItemID: item.id, peer: peer) {
+                        guard !Task.isCancelled else { return }
                         await MainActor.run {
                             self.offlineBundle = cached
                             self.visibleOfflineKeys = Set(cached.groups.filter(\.defaultVisible).map(\.key))

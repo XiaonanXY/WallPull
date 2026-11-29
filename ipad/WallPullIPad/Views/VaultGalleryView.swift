@@ -22,6 +22,7 @@ struct VaultGalleryView: View {
     @State private var frameTracker = CardFrameTracker()
     @State private var studioItem: VaultItem? = nil
     @State private var isSelecting: Bool = false
+    @State private var isSpringDragMode: Bool = false
     @State private var selectedIDs: Set<String> = []
     @State private var pendingSendItems: [VaultItem]? = nil
     @State private var showPeerActionSheet: Bool = false
@@ -34,7 +35,7 @@ struct VaultGalleryView: View {
     @State private var catalogPreviewCover: UIImage? = nil
     @State private var isClosingCatalogPreview: Bool = false
     @State private var galleryViewportWidth: CGFloat = 0
-    @Namespace private var galleryCardNS
+    @State private var themeToggleAnchorView: UIView? = nil
 
     private var effectiveScheme: ColorScheme {
         vault.appearanceMode.colorScheme ?? colorScheme
@@ -121,10 +122,8 @@ struct VaultGalleryView: View {
 
             if showLocalSendSheet {
                 WallPullCenteredModal(maxWidth: 960, maxHeight: 748, onDismiss: {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        showLocalSendSheet = false
-                    }
-                }) {
+                    showLocalSendSheet = false
+                }) { closeModal in
                     LocalSendSheetView(
                         vault: vault,
                         localSend: localSend,
@@ -142,55 +141,34 @@ struct VaultGalleryView: View {
                                 peer: peer
                             )
                         },
-                        onClose: {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                showLocalSendSheet = false
-                            }
-                        }
+                        onClose: closeModal
                     )
                 }
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 .zIndex(40)
             }
 
             if showSettingsSheet {
                 WallPullCenteredModal(maxWidth: 740, maxHeight: 696, hugContentHeight: false, onDismiss: {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        showSettingsSheet = false
-                    }
-                }) {
+                    showSettingsSheet = false
+                }) { closeModal in
                     SettingsSheetView(
                         vault: vault,
                         localSend: localSend,
-                        onClose: {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                showSettingsSheet = false
-                            }
-                        },
+                        onClose: closeModal,
                         onOpenDuplicates: {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                showDuplicateModal = true
-                            }
+                            showDuplicateModal = true
                         }
                     )
                 }
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 .zIndex(45)
             }
 
             if showDuplicateModal {
                 WallPullCenteredModal(maxWidth: 920, maxHeight: 720, onDismiss: {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        showDuplicateModal = false
-                    }
-                }) {
-                    DuplicateInspectorView(vault: vault, onClose: {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                            showDuplicateModal = false
-                        }
-                    })
+                    showDuplicateModal = false
+                }) { closeModal in
+                    DuplicateInspectorView(vault: vault, onClose: closeModal)
                 }
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 .zIndex(48)
             }
 
@@ -279,9 +257,7 @@ struct VaultGalleryView: View {
         .onChange(of: localSend.pairingRequiredPeer?.fingerprint) { fp in
             if fp != nil && !showLocalSendSheet {
                 if !isFullscreenModalOpen {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        showLocalSendSheet = true
-                    }
+                    showLocalSendSheet = true
                 } else {
                     vault.showToast("电脑端连接需要重新配对，请关闭当前预览后在「跨端互联」完成配对", isError: true)
                 }
@@ -295,7 +271,7 @@ struct VaultGalleryView: View {
             hideFloatingOverlap: showSettingsSheet || isFullscreenModalOpen || showLocalSendSheet
         )
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: isSelecting)
-        .preferredColorScheme(vault.appearanceMode.colorScheme)
+        .preferredColorScheme(vault.statusBarAppearanceMode.colorScheme)
         .sheet(isPresented: $showPhotosPicker) {
             PhotoLibraryPicker { urls, names in
                 Task {
@@ -395,6 +371,7 @@ struct VaultGalleryView: View {
     }
 
     private func openItemWithFlip(_ item: VaultItem) {
+        SpringCardDragController.shared.cancelAllImmediately()
         if item.mediaType == .video && musicPlayer.isPlaying {
             musicPlayer.pausePlayback()
         }
@@ -515,7 +492,12 @@ struct VaultGalleryView: View {
 
                     Button {
                         isSelecting.toggle()
-                        if !isSelecting { selectedIDs.removeAll() }
+                        if isSelecting {
+                            isSpringDragMode = false
+                            SpringCardDragController.shared.cancelAllImmediately()
+                        } else {
+                            selectedIDs.removeAll()
+                        }
                     } label: {
                         Text(isSelecting ? "完成" : "选择")
                             .font(.system(size: 13, weight: .semibold))
@@ -528,12 +510,33 @@ struct VaultGalleryView: View {
                     }
                     .buttonStyle(StickerPressButtonStyle())
 
+                    Button {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+                            isSpringDragMode.toggle()
+                            if isSpringDragMode {
+                                isSelecting = false
+                                selectedIDs.removeAll()
+                            } else {
+                                SpringCardDragController.shared.cancelAllImmediately()
+                            }
+                        }
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    } label: {
+                        SpringDragHandIcon(active: isSpringDragMode)
+                            .foregroundColor(isSpringDragMode ? .white : .primary)
+                            .frame(width: 30, height: 30)
+                            .background(
+                                isSpringDragMode ? vault.accentColor : WallPullPalette.elevatedPill(colorScheme),
+                                in: Circle()
+                            )
+                    }
+                    .buttonStyle(StickerPressButtonStyle())
+                    .accessibilityLabel(isSpringDragMode ? "关闭卡片拖拽把玩模式" : "开启卡片拖拽把玩模式")
+
                     WallPullIslandDivider()
 
                     Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                            showLocalSendSheet = true
-                        }
+                        showLocalSendSheet = true
                     } label: {
                         HStack(spacing: 6) {
                             Circle()
@@ -552,9 +555,43 @@ struct VaultGalleryView: View {
                     .buttonStyle(StickerPressButtonStyle())
 
                     Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                            showSettingsSheet = true
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        ThemeRippleController.shared.toggleAppearance(
+                            vault: vault,
+                            from: themeToggleAnchorView
+                        )
+                    } label: {
+                        Image(systemName: effectiveScheme == .dark ? "sun.max.fill" : "moon.stars.fill")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.primary)
+                            .frame(width: 30, height: 30)
+                            .background(WallPullPalette.elevatedPill(colorScheme), in: Circle())
+                            .background(ThemeTriggerAnchorView { view in
+                                if themeToggleAnchorView !== view {
+                                    themeToggleAnchorView = view
+                                }
+                            })
+                    }
+                    .buttonStyle(StickerPressButtonStyle())
+                    .contextMenu {
+                        ForEach(AppearanceMode.allCases) { mode in
+                            Button {
+                                ThemeRippleController.shared.switchAppearance(
+                                    vault: vault,
+                                    to: mode,
+                                    from: themeToggleAnchorView
+                                )
+                            } label: {
+                                Label(
+                                    mode.rawValue,
+                                    systemImage: vault.appearanceMode == mode ? "checkmark" : (mode == .dark ? "moon.stars" : (mode == .light ? "sun.max" : "circle.lefthalf.filled"))
+                                )
+                            }
                         }
+                    }
+
+                    Button {
+                        showSettingsSheet = true
                     } label: {
                         Image(systemName: "gearshape.fill")
                             .font(.system(size: 14, weight: .semibold))
@@ -604,6 +641,7 @@ struct VaultGalleryView: View {
             frameTracker: frameTracker,
             isSelecting: isSelecting,
             isSelected: selectedIDs.contains(item.id),
+            isSpringDragMode: isSpringDragMode,
             isNewlyLanded: vault.newlyLandedIDs.contains(item.id),
             colorScheme: colorScheme,
             onSettledLanding: { vault.markLandedCompleted(item.id) },
@@ -652,7 +690,6 @@ struct VaultGalleryView: View {
                         LazyVStack(spacing: gap) {
                             ForEach(colItems) { item in
                                 galleryCardCell(for: item)
-                                    .matchedGeometryEffect(id: item.id, in: galleryCardNS)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .top)
@@ -792,7 +829,7 @@ struct VaultGalleryView: View {
             Text(vault.items.isEmpty ? "你的 iPad 离线壁纸库还是空的" : "没有符合当前筛选的壁纸")
                 .font(.title3.weight(.bold))
             Text(vault.items.isEmpty
-                 ? "这里只保存你真正收进平板的原画、动态视频与背景音乐——断掉电脑照样离线秒开。现在就可以从已连接的电脑端一键挑图入库，或在电脑端右键「发到平板」。"
+                 ? "这里只保存你真正收进平板的 2D 场景原画、动态视频与背景音乐——断掉电脑照样离线秒开。现在就可以从已连接的电脑端一键挑图入库，或在电脑端右键「发到平板」。"
                  : "换个分类、清空搜索词或重置全部筛选试试。")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
@@ -811,9 +848,7 @@ struct VaultGalleryView: View {
                     .tint(vault.accentColor)
                 } else {
                     Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                            showLocalSendSheet = true
-                        }
+                        showLocalSendSheet = true
                     } label: {
                         Label(
                             localSend.primaryPCPeer.map { "从「\($0.alias)」挑壁纸入库" } ?? "连接电脑 / 跨端传输",

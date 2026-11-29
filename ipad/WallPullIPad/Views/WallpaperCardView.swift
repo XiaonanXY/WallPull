@@ -68,6 +68,7 @@ struct WallpaperCardView: View, Equatable {
             && lhs.thumbRevision == rhs.thumbRevision
             && lhs.isSelecting == rhs.isSelecting
             && lhs.isSelected == rhs.isSelected
+            && lhs.isSpringDragMode == rhs.isSpringDragMode
             && lhs.isNewlyLanded == rhs.isNewlyLanded
             && lhs.colorScheme == rhs.colorScheme
     }
@@ -85,6 +86,7 @@ struct WallpaperCardView: View, Equatable {
     let frameTracker: CardFrameTracker
     let isSelecting: Bool
     let isSelected: Bool
+    var isSpringDragMode: Bool = false
     let isNewlyLanded: Bool
     let colorScheme: ColorScheme
     let onSettledLanding: () -> Void
@@ -97,6 +99,8 @@ struct WallpaperCardView: View, Equatable {
     let onSendLocalSend: () -> Void
     let onToggleFavorite: () -> Void
     let onDelete: () -> Void
+
+    @State private var isSpringLifted: Bool = false
 
     private var cardShape: RoundedRectangle {
         RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -124,120 +128,53 @@ struct WallpaperCardView: View, Equatable {
         return "\(kind) · \(formatFileSize(item.fileSize))"
     }
 
+    private var springVisualDescriptor: SpringCardVisualDescriptor {
+        var badges: [(text: String, accent: Bool)] = []
+        if item.allMediaFileNames.count > 1 {
+            badges.append(("\(item.allMediaFileNames.count) 张", false))
+        }
+        if item.supportsLayerStudio {
+            badges.append(("可拆图层", true))
+        }
+        if item.hasMusic {
+            badges.append(("配乐", false))
+        }
+        return SpringCardVisualDescriptor(
+            itemID: item.id,
+            imageURL: thumbURL ?? mediaURL,
+            fallbackURL: mediaURL,
+            thumbRevision: thumbRevision,
+            isTransparentCutout: item.isTransparentCutout,
+            accentColor: UIColor(accentColor),
+            surfaceColor: UIColor(WallPullPalette.cardSurface(colorScheme)),
+            badgeTexts: badges,
+            durationBadge: item.mediaType == .video ? (item.durationText ?? "视频") : nil
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Button(action: onTap) {
-                    Color.clear
-                        .aspectRatio(cardRatio, contentMode: .fit)
-                        .overlay(
-                            ZStack {
-                                if item.isTransparentCutout {
-                                    CheckerboardView(squareSize: 12)
-                                } else {
-                                    WallPullPalette.cardSurface(colorScheme)
-                                }
+            ZStack {
+                coverInteractiveBody
+                    .opacity(isSpringLifted ? 0 : 1)
 
-                                RetinaCardImageView(
-                                    url: thumbURL ?? mediaURL,
-                                    isCutout: item.isTransparentCutout,
-                                    revision: thumbRevision,
-                                    fallbackSymbol: item.mediaType == .video ? "film" : "photo"
-                                )
-
-                                if item.mediaType == .video && autoPlayVideo && !isGalleryPaused {
-                                    GalleryInlineVideoView(
-                                        id: item.id,
-                                        url: previewVideoURL,
-                                        fallbackURL: mediaURL,
-                                        isActive: !isGalleryPaused
-                                    )
-                                }
-
-                                cardOverlays
-                            }
-                        )
-                        .clipShape(cardShape)
-                        .background(
-                            ShadowRoundedPlate(
-                                fillColor: WallPullPalette.cardSurface(colorScheme),
-                                cornerRadius: 16,
-                                shadowOpacity: colorScheme == .dark ? 0.28 : 0.08,
-                                shadowRadius: 5,
-                                shadowOffsetY: 2.5
-                            )
-                        )
-                        .overlay(
-                            Group {
-                                if isSelected {
-                                    BorderGlowOverlay(
-                                        accentColor: accentColor,
-                                        cornerRadius: 16,
-                                        lineWidth: 3.2
-                                    )
-                                } else {
-                                    cardShape
-                                        .strokeBorder(
-                                            Color.white.opacity(colorScheme == .dark ? 0.10 : 0.35),
-                                            lineWidth: 0.8
-                                        )
-                                }
-                            }
-                        )
-                        .overlay(
-                            cardShape
-                                .strokeBorder(
-                                    Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06),
-                                    lineWidth: isSelected ? 0 : 0.5
-                                )
-                        )
-                }
-                .buttonStyle(StickerPressButtonStyle())
-                .background(CardAnchorView(id: item.id, tracker: frameTracker))
-                .overlay(alignment: .topTrailing) {
-                    if !isSelecting {
-                        PulseHeartButton(isFavorite: item.isFavorite, onToggle: onToggleFavorite)
-                            .wallPullMinimumHitArea(28)
-                            .padding(9)
+                // Always mounted with stable SwiftUI identity — toggling mode only flips
+                // UIView.isUserInteractionEnabled, eliminating any white-flash rebuild!
+                SpringCardDragSurface(
+                    isEnabled: isSpringDragMode && !isSelecting,
+                    descriptor: springVisualDescriptor,
+                    tracker: frameTracker,
+                    onTap: onTap,
+                    onOriginalHiddenChange: { hidden in
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            isSpringLifted = hidden
+                        }
                     }
-                }
-            .contentShape(.contextMenuPreview, cardShape)
-            .contextMenu {
-                Button(action: onToggleSelectItem) {
-                    Label(
-                        isSelected ? "取消多选此项" : "加入多选",
-                        systemImage: isSelected ? "minus.circle" : "checkmark.circle"
-                    )
-                }
-                Divider()
-                if item.mediaType == .image {
-                    Button(action: onCopyClipboard) {
-                        Label("复制原图（直接贴微信）", systemImage: "doc.on.doc")
-                    }
-                }
-                Button(action: onSavePhotos) {
-                    Label("无损存入相册", systemImage: "square.and.arrow.down")
-                }
-                if item.supportsLayerStudio {
-                    Button(action: onOpenStudio) {
-                        Label("打开 2D 透视拆图", systemImage: "square.3.layers.3d")
-                    }
-                }
-                if item.hasMusic {
-                    Button(action: onPlayMusic) {
-                        Label("播放壁纸配乐", systemImage: "music.note")
-                    }
-                }
-                Button(action: onSendLocalSend) {
-                    Label("发到其他设备", systemImage: "paperplane")
-                }
-                Button(action: onToggleFavorite) {
-                    Label(item.isFavorite ? "取消收藏" : "加入收藏", systemImage: item.isFavorite ? "heart.slash" : "heart")
-                }
-                Divider()
-                Button(role: .destructive, action: onDelete) {
-                    Label("从本地库删除", systemImage: "trash")
-                }
+                )
             }
+            .background(CardAnchorView(id: item.id, tracker: frameTracker))
 
             if showCaption {
                 Button(action: onTap) {
@@ -255,6 +192,7 @@ struct WallpaperCardView: View, Equatable {
                     .padding(.horizontal, 2)
                 }
                 .buttonStyle(.plain)
+                .opacity(isSpringLifted ? 0 : 1)
             }
         }
         .modifier(
@@ -264,6 +202,120 @@ struct WallpaperCardView: View, Equatable {
                 onSettled: onSettledLanding
             )
         )
+    }
+
+    private var coverInteractiveBody: some View {
+        Button(action: onTap) {
+            Color.clear
+                .aspectRatio(cardRatio, contentMode: .fit)
+                .overlay(
+                    ZStack {
+                        if item.isTransparentCutout {
+                            CheckerboardView(squareSize: 12)
+                        } else {
+                            WallPullPalette.cardSurface(colorScheme)
+                        }
+
+                        RetinaCardImageView(
+                            url: thumbURL ?? mediaURL,
+                            isCutout: item.isTransparentCutout,
+                            revision: thumbRevision,
+                            fallbackSymbol: item.mediaType == .video ? "film" : "photo"
+                        )
+
+                        if item.mediaType == .video && autoPlayVideo && !isGalleryPaused {
+                            GalleryInlineVideoView(
+                                id: item.id,
+                                url: previewVideoURL,
+                                fallbackURL: mediaURL,
+                                isActive: !isGalleryPaused
+                            )
+                        }
+
+                        cardOverlays
+                    }
+                )
+                .clipShape(cardShape)
+                .background(
+                    ShadowRoundedPlate(
+                        fillColor: WallPullPalette.cardSurface(colorScheme),
+                        cornerRadius: 16,
+                        shadowOpacity: colorScheme == .dark ? 0.28 : 0.08,
+                        shadowRadius: 5,
+                        shadowOffsetY: 2.5
+                    )
+                )
+                .overlay(
+                    Group {
+                        if isSelected {
+                            BorderGlowOverlay(
+                                accentColor: accentColor,
+                                cornerRadius: 16,
+                                lineWidth: 3.2
+                            )
+                        } else {
+                            cardShape
+                                .strokeBorder(
+                                    Color.white.opacity(colorScheme == .dark ? 0.10 : 0.35),
+                                    lineWidth: 0.8
+                                )
+                        }
+                    }
+                )
+                .overlay(
+                    cardShape
+                        .strokeBorder(
+                            Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06),
+                            lineWidth: isSelected ? 0 : 0.5
+                        )
+                )
+        }
+        .buttonStyle(StickerPressButtonStyle())
+        .overlay(alignment: .topTrailing) {
+            PulseHeartButton(isFavorite: item.isFavorite, onToggle: onToggleFavorite)
+                .wallPullMinimumHitArea(28)
+                .padding(9)
+                .opacity((!isSelecting && !isSpringDragMode) ? 1 : 0)
+                .allowsHitTesting(!isSelecting && !isSpringDragMode)
+        }
+        .contentShape(.contextMenuPreview, cardShape)
+        .contextMenu {
+            Button(action: onToggleSelectItem) {
+                Label(
+                    isSelected ? "取消多选此项" : "加入多选",
+                    systemImage: isSelected ? "minus.circle" : "checkmark.circle"
+                )
+            }
+            Divider()
+            if item.mediaType == .image {
+                Button(action: onCopyClipboard) {
+                    Label("复制原图（直接贴微信）", systemImage: "doc.on.doc")
+                }
+            }
+            Button(action: onSavePhotos) {
+                Label("无损存入相册", systemImage: "square.and.arrow.down")
+            }
+            if item.supportsLayerStudio {
+                Button(action: onOpenStudio) {
+                    Label("打开 2D 透视拆图", systemImage: "square.3.layers.3d")
+                }
+            }
+            if item.hasMusic {
+                Button(action: onPlayMusic) {
+                    Label("播放壁纸配乐", systemImage: "music.note")
+                }
+            }
+            Button(action: onSendLocalSend) {
+                Label("发到其他设备", systemImage: "paperplane")
+            }
+            Button(action: onToggleFavorite) {
+                Label(item.isFavorite ? "取消收藏" : "加入收藏", systemImage: item.isFavorite ? "heart.slash" : "heart")
+            }
+            Divider()
+            Button(role: .destructive, action: onDelete) {
+                Label("从本地库删除", systemImage: "trash")
+            }
+        }
     }
 
     private var cardOverlays: some View {

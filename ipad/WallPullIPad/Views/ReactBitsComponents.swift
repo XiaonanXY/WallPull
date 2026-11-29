@@ -75,6 +75,8 @@ final class HardwareGlowBorderView: UIView {
         super.didMoveToWindow()
         if window != nil {
             startSpinIfNeeded()
+        } else {
+            snakeGradientLayer.removeAnimation(forKey: "wp_glow_spin")
         }
     }
 
@@ -486,6 +488,12 @@ final class CardFrameTracker {
         boxes[id] = WeakBox(view)
     }
 
+    func unregister(id: String, view: UIView) {
+        if boxes[id]?.view === view {
+            boxes.removeValue(forKey: id)
+        }
+    }
+
     func rect(for id: String) -> CGRect? {
         guard let v = boxes[id]?.view, v.window != nil else { return nil }
         return v.convert(v.bounds, to: nil)
@@ -499,6 +507,7 @@ struct CardAnchorView: UIViewRepresentable {
     final class Coordinator {
         var lastID: String = ""
         weak var lastView: UIView?
+        weak var tracker: CardFrameTracker?
     }
 
     func makeCoordinator() -> Coordinator {
@@ -511,15 +520,26 @@ struct CardAnchorView: UIViewRepresentable {
         v.isUserInteractionEnabled = false
         context.coordinator.lastID = id
         context.coordinator.lastView = v
+        context.coordinator.tracker = tracker
         tracker.register(id: id, view: v)
         return v
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
         if context.coordinator.lastID != id || context.coordinator.lastView !== uiView {
+            if let prev = context.coordinator.lastView, !context.coordinator.lastID.isEmpty {
+                context.coordinator.tracker?.unregister(id: context.coordinator.lastID, view: prev)
+            }
             context.coordinator.lastID = id
             context.coordinator.lastView = uiView
+            context.coordinator.tracker = tracker
             tracker.register(id: id, view: uiView)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        if !coordinator.lastID.isEmpty {
+            coordinator.tracker?.unregister(id: coordinator.lastID, view: uiView)
         }
     }
 }

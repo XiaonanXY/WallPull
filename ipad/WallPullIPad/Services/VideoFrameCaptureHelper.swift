@@ -23,28 +23,35 @@ enum VideoFrameCaptureHelper {
             throw VideoFrameCaptureError.fileMissing
         }
         let targetSec = max(0.0, seconds.isFinite ? seconds : 0.0)
-        return try await Task.detached(priority: .userInitiated) {
-            let asset = AVURLAsset(url: url)
-            let generator = AVAssetImageGenerator(asset: asset)
-            generator.appliesPreferredTrackTransform = true
-            generator.requestedTimeToleranceBefore = .zero
-            generator.requestedTimeToleranceAfter = .zero
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
 
-            let cmTime = CMTime(seconds: targetSec, preferredTimescale: 600)
-            do {
-                let cgImage = try generator.copyCGImage(at: cmTime, actualTime: nil)
-                return UIImage(cgImage: cgImage)
-            } catch {
-                // Fallback with relaxed tolerance if exact keyframe seek fails on certain codecs
-                generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
-                generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                let cmTime = CMTime(seconds: targetSec, preferredTimescale: 600)
                 do {
                     let cgImage = try generator.copyCGImage(at: cmTime, actualTime: nil)
                     return UIImage(cgImage: cgImage)
                 } catch {
-                    throw VideoFrameCaptureError.generatorFailed(error.localizedDescription)
+                    try Task.checkCancellation()
+                    // Fallback with relaxed tolerance if exact keyframe seek fails on certain codecs
+                    generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+                    generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+                    do {
+                        let cgImage = try generator.copyCGImage(at: cmTime, actualTime: nil)
+                        return UIImage(cgImage: cgImage)
+                    } catch {
+                        try Task.checkCancellation()
+                        throw VideoFrameCaptureError.generatorFailed(error.localizedDescription)
+                    }
                 }
-            }
-        }.value
+            }.value
+        } onCancel: {
+            generator.cancelAllCGImageGeneration()
+        }
     }
 }

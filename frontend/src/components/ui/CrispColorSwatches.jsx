@@ -42,7 +42,8 @@ export default function CrispColorSwatches({
             role="radio"
             aria-checked={selected}
             aria-label={item.label || item.color}
-            onClick={() => onSelect?.(item.value, item)}
+            data-wp-ripple-trigger="true"
+            onClick={event => onSelect?.(item.value, item, event.currentTarget)}
             onMouseEnter={() => onHoverItem?.(item.value)}
             onMouseLeave={() => onHoverItem?.(null)}
             style={{

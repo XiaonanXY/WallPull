@@ -380,7 +380,7 @@ struct ToastBannerState: Equatable {
 }
 
 enum AppInfoConstants {
-    static let version = "1.0.4"
+    static let version = "1.0.5"
     static let author = "Xiaonan"
     static let license = "GNU GPL-3.0"
     static let repoURL = URL(string: "https://github.com/XiaonanXY/WallPull")!
@@ -399,12 +399,26 @@ enum AppInfoConstants {
 
 extension Color {
     init(hex: String) {
-        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        var int: UInt64 = 0
-        Scanner(string: cleaned).scanHexInt64(&int)
+        var value: UInt64 = 0
+        var digits = 0
+        for byte in hex.utf8 {
+            let nibble: UInt64
+            if byte >= 48 && byte <= 57 {
+                nibble = UInt64(byte - 48)
+            } else if byte >= 65 && byte <= 70 {
+                nibble = UInt64(byte - 55)
+            } else if byte >= 97 && byte <= 102 {
+                nibble = UInt64(byte - 87)
+            } else {
+                continue
+            }
+            value = (value << 4) | nibble
+            digits += 1
+            if digits == 6 { break }
+        }
         let r, g, b: UInt64
-        if cleaned.count == 6 {
-            (r, g, b) = (int >> 16, (int >> 8) & 0xFF, int & 0xFF)
+        if digits == 6 {
+            (r, g, b) = (value >> 16, (value >> 8) & 0xFF, value & 0xFF)
         } else {
             (r, g, b) = (124, 58, 237)
         }
@@ -429,8 +443,14 @@ func normalizeHexColor(_ raw: String) -> String? {
 
 func formatFileSize(_ bytes: Int64) -> String {
     guard bytes > 0 else { return "0 MB" }
-    let f = ByteCountFormatter()
-    f.allowedUnits = [.useKB, .useMB, .useGB]
-    f.countStyle = .file
-    return f.string(fromByteCount: bytes)
+    let value = Double(bytes)
+    if bytes < 1_000 {
+        return "\(bytes) B"
+    } else if bytes < 1_000_000 {
+        return String(format: "%.0f KB", value / 1_000.0)
+    } else if bytes < 1_000_000_000 {
+        return String(format: "%.1f MB", value / 1_000_000.0)
+    } else {
+        return String(format: "%.2f GB", value / 1_000_000_000.0)
+    }
 }

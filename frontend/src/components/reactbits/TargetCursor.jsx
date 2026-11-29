@@ -119,9 +119,7 @@ const TargetCursor = ({
     };
 
     const findTarget = (x, y, element) => {
-      const dragged = document.querySelector('.fusion-drag-layer[data-dragging="true"] .decay-card');
-      if (dragged) return dragged;
-      if (document.querySelector('.fusion-drag-layer[data-returning="true"]')) return null;
+      if (document.querySelector('[data-lens-active="true"]')) return null;
 
       const s = settingsRef.current;
       const node = element || document.elementFromPoint(x, y);
@@ -166,12 +164,13 @@ const TargetCursor = ({
         lockOn(findTarget(pointer.x, pointer.y, null));
         rect = target ? target.getBoundingClientRect() : null;
       }
-      const locked = !!rect && pointer.inside;
+      const lensActive = Boolean(document.querySelector('[data-lens-active="true"]'));
+      const locked = !!rect && pointer.inside && !lensActive;
       const snapW = 4.6 / s.hoverDuration;
       const snapK = snapW * snapW;
       const snapC = 2 * 0.62 * snapW;
 
-      spring(presence, pointer.inside ? 1 : 0, 260, 32, dt);
+      spring(presence, pointer.inside && !lensActive ? 1 : 0, 260, 32, dt);
       spring(lock, locked ? 1 : 0, snapK, 2 * snapW, dt);
       spring(press, pointer.pressed && s.clickEffect ? 1 : 0, 900, 40, dt);
 

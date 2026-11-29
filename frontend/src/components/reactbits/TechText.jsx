@@ -973,12 +973,22 @@ const TechText = ({
     schemeQuery?.addEventListener?.('change', wake);
     if (document.fonts) document.fonts.ready.then(fontsLoaded, fontsLoaded);
 
+    const onSyncPaint = () => {
+      if (!alive || !visible) return;
+      cancelAnimationFrame(raf);
+      raf = 0;
+      last = performance.now();
+      tick(last);
+    };
+    window.addEventListener('wp-theme-sync', onSyncPaint);
+
     resize();
 
     return () => {
       alive = false;
       cancelAnimationFrame(raf);
       wakeRef.current = () => {};
+      window.removeEventListener('wp-theme-sync', onSyncPaint);
       resizeObserver.disconnect();
       window.removeEventListener('resize', resize);
       intersectionObserver.disconnect();

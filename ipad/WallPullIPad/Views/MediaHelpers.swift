@@ -103,12 +103,31 @@ private actor AsyncDecodeLimiter {
 final class PCThumbnailCache: @unchecked Sendable {
     static let shared = PCThumbnailCache()
 
-    private let memCache: NSCache<NSString, UIImage> = {
+    private let memCache: NSCache<NSString, UIImage>
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    private init() {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 420
-        c.totalCostLimit = 160 * 1024 * 1024
-        return c
-    }()
+        let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+        if ramGB <= 4.5 {
+            c.countLimit = 180
+            c.totalCostLimit = 65 * 1024 * 1024
+        } else if ramGB <= 6.5 {
+            c.countLimit = 260
+            c.totalCostLimit = 100 * 1024 * 1024
+        } else {
+            c.countLimit = 360
+            c.totalCostLimit = 140 * 1024 * 1024
+        }
+        self.memCache = c
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.memCache.removeAllObjects()
+        }
+    }
 
     private let diskDir: URL = {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
@@ -139,9 +158,12 @@ final class PCThumbnailCache: @unchecked Sendable {
 
     func clearAll() {
         memCache.removeAllObjects()
-        let files = (try? FileManager.default.contentsOfDirectory(at: diskDir, includingPropertiesForKeys: nil)) ?? []
-        for f in files {
-            try? FileManager.default.removeItem(at: f)
+        let dir = diskDir
+        Task.detached(priority: .utility) {
+            let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+            for f in files {
+                try? FileManager.default.removeItem(at: f)
+            }
         }
     }
 
@@ -429,16 +451,26 @@ private struct UIKitShareAnchorView: UIViewRepresentable {
 
     let onReady: (UIView) -> Void
 
+    final class Coordinator {
+        weak var lastView: UIView?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> AnchorView {
         let v = AnchorView()
         v.backgroundColor = .clear
         v.isUserInteractionEnabled = false
+        context.coordinator.lastView = v
         DispatchQueue.main.async { onReady(v) }
         return v
     }
 
     func updateUIView(_ uiView: AnchorView, context: Context) {
-        DispatchQueue.main.async { onReady(uiView) }
+        if context.coordinator.lastView !== uiView {
+            context.coordinator.lastView = uiView
+            DispatchQueue.main.async { onReady(uiView) }
+        }
     }
 }
 
@@ -455,7 +487,9 @@ struct UIKitSharePopoverButton<Label: View>: View {
         } label: {
             label()
                 .background(UIKitShareAnchorView { view in
-                    anchorView = view
+                    if anchorView !== view {
+                        anchorView = view
+                    }
                 })
         }
         .buttonStyle(StickerPressButtonStyle())
@@ -513,6 +547,7 @@ struct ZoomableScrollImageView: UIViewRepresentable {
     @Binding var isZoomed: Bool
     var fillMode: Bool = false
     var enableSubjectLifting: Bool = true
+    var isCurrentPage: Bool = true
     var externalZoomScale: Binding<CGFloat>? = nil
 
     final class ZoomContainerScrollView: UIScrollView {
@@ -586,7 +621,7 @@ struct ZoomableScrollImageView: UIViewRepresentable {
         context.coordinator.imageView = imageView
         context.coordinator.enableSubjectLifting = enableSubjectLifting
 
-        if enableSubjectLifting {
+        if enableSubjectLifting && isCurrentPage {
             installAndAnalyzeSubjectIfSupported(on: imageView, image: image, coordinator: context.coordinator)
         }
 
@@ -611,12 +646,18 @@ struct ZoomableScrollImageView: UIViewRepresentable {
                 (context.coordinator.subjectInteractionObj as? ImageAnalysisInteraction)?.analysis = nil
             }
             context.coordinator.analyzedImageRef = nil
-            if enableSubjectLifting {
+            if enableSubjectLifting && isCurrentPage {
                 installAndAnalyzeSubjectIfSupported(on: iv, image: image, coordinator: context.coordinator)
+            } else {
+                context.coordinator.analysisTask?.cancel()
             }
             DispatchQueue.main.async {
                 if isZoomed { isZoomed = false }
             }
+        } else if enableSubjectLifting && isCurrentPage && context.coordinator.analyzedImageRef !== image {
+            installAndAnalyzeSubjectIfSupported(on: iv, image: image, coordinator: context.coordinator)
+        } else if !isCurrentPage {
+            context.coordinator.analysisTask?.cancel()
         }
         if uiView.fillModeEnabled != fillMode {
             uiView.fillModeEnabled = fillMode
@@ -682,6 +723,9 @@ struct ZoomableScrollImageView: UIViewRepresentable {
         coordinator.analysisTask?.cancel()
         coordinator.analyzedImageRef = image
         coordinator.analysisTask = Task {
+            // Defer VisionKit analysis slightly so fast page swipes never spin up the Neural Engine unnecessarily.
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
             let config = ImageAnalyzer.Configuration([.text, .visualLookUp])
             guard let analysis = try? await analyzer.analyze(image, configuration: config),
                   !Task.isCancelled else { return }
@@ -881,12 +925,13 @@ final class GalleryVideoPreviewCoordinator {
 
     private func ensureTimerRunning() {
         guard watchdogTimer == nil else { return }
-        let timer = Timer(timeInterval: 0.65, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.rebalanceNow()
             }
         }
-        RunLoop.main.add(timer, forMode: .common)
+        // Use .default RunLoop mode so active ScrollView tracking is never interrupted by timer wakeups.
+        RunLoop.main.add(timer, forMode: .default)
         watchdogTimer = timer
     }
 
@@ -995,6 +1040,8 @@ final class GalleryVideoPreviewCoordinator {
             coord.teardownPlayer()
         }
 
+        var newlyStartedCount = 0
+        var hasDeferredSetups = false
         for cand in winners {
             let coord = cand.coord
             guard let targetURL = coord.targetURL, let pv = coord.playerView else { continue }
@@ -1007,6 +1054,12 @@ final class GalleryVideoPreviewCoordinator {
                 || (coord.boundTargetURL != targetURL && coord.failedPrimaryURL != targetURL && !effectiveTargetFailed)
 
             if needsFreshSetup {
+                // Stagger AVPlayer cold creation (max 2 per pass) to prevent post-scroll frame drops.
+                if newlyStartedCount >= 2 {
+                    hasDeferredSetups = true
+                    continue
+                }
+                newlyStartedCount += 1
                 if effectiveTargetFailed, let fb = coord.fallbackURL, !hasFailed(fb) {
                     coord.failedPrimaryURL = targetURL
                     coord.setupPlayer(url: fb, fallback: nil, in: pv)
@@ -1060,6 +1113,9 @@ final class GalleryVideoPreviewCoordinator {
                 }
             }
         }
+        if hasDeferredSetups {
+            scheduleRebalance(delay: 0.055)
+        }
     }
 }
 
@@ -1088,9 +1144,6 @@ struct GalleryInlineVideoView: UIViewRepresentable {
 
         func setupPlayer(url playURL: URL, fallback: URL?, in view: PlayerView) {
             teardownPlayer()
-            if AVAudioSession.sharedInstance().category == .soloAmbient {
-                try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default, options: [.mixWithOthers])
-            }
             let asset = AVURLAsset(url: playURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
             let item = AVPlayerItem(asset: asset)
             item.preferredForwardBufferDuration = 1.2

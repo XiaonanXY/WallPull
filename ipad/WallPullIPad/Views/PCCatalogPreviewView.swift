@@ -11,10 +11,27 @@ struct PCCatalogPreviewSession: Identifiable {
 private final class RemoteFullImageCache {
     static let shared = RemoteFullImageCache()
     private let cache = NSCache<NSString, UIImage>()
+    private var memoryWarningObserver: NSObjectProtocol?
 
     private init() {
-        cache.countLimit = 10
-        cache.totalCostLimit = 180 * 1024 * 1024
+        let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+        if ramGB <= 4.5 {
+            cache.countLimit = 4
+            cache.totalCostLimit = 70 * 1024 * 1024
+        } else if ramGB <= 6.5 {
+            cache.countLimit = 6
+            cache.totalCostLimit = 110 * 1024 * 1024
+        } else {
+            cache.countLimit = 10
+            cache.totalCostLimit = 160 * 1024 * 1024
+        }
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.cache.removeAllObjects()
+        }
     }
 
     func image(forKey key: String) -> UIImage? {
@@ -451,7 +468,7 @@ private struct RemoteCatalogMediaPage: View {
     let item: PCCatalogItem
     let variantIndex: Int
     let peer: LocalSendPeer
-    @ObservedObject var localSend: LocalSendService
+    let localSend: LocalSendService
     let muted: Bool
     let isPlaying: Bool
     let isCurrentPage: Bool
@@ -495,7 +512,12 @@ private struct RemoteCatalogMediaPage: View {
                         .frame(width: geo.size.width, height: geo.size.height)
                     }
                 } else if let fullImage {
-                    ZoomableScrollImageView(image: fullImage, isZoomed: $isZoomed, fillMode: fillMode)
+                    ZoomableScrollImageView(
+                        image: fullImage,
+                        isZoomed: $isZoomed,
+                        fillMode: fillMode,
+                        isCurrentPage: isCurrentPage
+                    )
                         .frame(width: geo.size.width, height: geo.size.height)
                 } else {
                     ZStack {
@@ -533,14 +555,17 @@ private struct RemoteCatalogMediaPage: View {
         .ignoresSafeArea(.all)
         .task(id: "\(cacheKey)#\(isCurrentPage)") {
             guard !item.isVideo else { return }
+            guard isCurrentPage else {
+                self.fullImage = nil
+                return
+            }
             if let cached = RemoteFullImageCache.shared.image(forKey: cacheKey) {
                 self.fullImage = cached
                 self.loadFailed = false
                 onFullImageLoaded(cacheKey)
                 return
             }
-            guard isCurrentPage,
-                  let url = localSend.pcAssetURL(for: item, peer: peer, variantIndex: variantIndex) else { return }
+            guard let url = localSend.pcAssetURL(for: item, peer: peer, variantIndex: variantIndex) else { return }
             loadFailed = false
             var req = URLRequest(url: url, timeoutInterval: 25)
             req.cachePolicy = .returnCacheDataElseLoad

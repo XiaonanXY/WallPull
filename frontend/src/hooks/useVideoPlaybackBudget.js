@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 
-const MAX_PLAYING_VIDEOS = 12
+const MAX_PLAYING_VIDEOS = 16
 const entries = new Map()
 let sequence = 0
 

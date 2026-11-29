@@ -7,10 +7,10 @@ import PulseHeart from './reactbits/PulseHeart.jsx'
 import SpringCheck from './reactbits/SpringCheck.jsx'
 import BorderGlow from './BorderGlow.jsx'
 import MediaSurface from './MediaSurface.jsx'
-import ShinyText from './reactbits/ShinyText.jsx'
 import { SPARK_EVENT } from './ClickSpark.jsx'
 import { formatBytes, parseResolutionDimensions } from '../appConfig.js'
 import { saveVideoTime } from '../utils/mediaRevealState.js'
+import useSpringCard from '../hooks/useSpringCard.js'
 import './FusionDemo.css'
 
 const CARD_RADIUS = 16
@@ -126,7 +126,7 @@ const PreviewCard = memo(function PreviewCard({
           </div>
         ) : null}
         {item.assetCount > 1 || item.hasAudio || item.hasSceneLayers || showArchiveBadge ? (
-          <div className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 flex flex-wrap items-center gap-1.5">
+          <div data-spring-badges className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 flex flex-wrap items-center gap-1.5" style={{ willChange: 'transform', transform: 'translate3d(0px, 0px, 0px)' }}>
             {item.hasSceneLayers ? (
               <span
                 aria-hidden="true"
@@ -254,11 +254,24 @@ const PreviewCard = memo(function PreviewCard({
     onContextMenuItem?.(item, event.clientX, event.clientY)
   }
 
+  const handleMouseDown = event => {
+    if (event.button === 0 && !event.target.closest('button')) {
+      // Prevent mouse click/drag from focusing <article tabIndex={0}> and showing a blue focus ring,
+      // while still blurring any previously focused input (e.g. search box) and preserving keyboard Tab focus.
+      event.preventDefault()
+      const activeEl = document.activeElement
+      if (activeEl && activeEl !== document.body && !event.currentTarget.contains(activeEl)) {
+        activeEl.blur?.()
+      }
+    }
+  }
+
   return (
     <article
       className="fusion-card"
       role="button"
       tabIndex={0}
+      onMouseDown={handleMouseDown}
       onClick={handleClick}
       onContextMenu={handleContextMenu}
       onKeyDown={handleKeyDown}
@@ -298,6 +311,9 @@ const FusionDemo = memo(function FusionDemo({
   const resolvedCardHeight = cardHeight || cardSize
   const isAdaptive = layoutMode === 'adaptive'
   const [intrinsicRatios, setIntrinsicRatios] = useState({})
+  const gridRef = useRef(null)
+  const springEnabled = !globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+  useSpringCard(gridRef, springEnabled)
 
   const handleIntrinsicRatio = useCallback((id, ratio) => {
     if (!id || !Number.isFinite(ratio) || ratio <= 0) return
@@ -309,11 +325,13 @@ const FusionDemo = memo(function FusionDemo({
 
   const cols = Math.max(2, gridColumns || 4)
   const layoutSig = `${layoutMode}:${cols}`
+  const hasMountedRef = useRef(false)
   const prevLayoutSigRef = useRef(layoutSig)
   const prevItemIdsRef = useRef(new Set(items.map(it => it.id)))
-  const isLayoutSwitching = prevLayoutSigRef.current !== layoutSig
+  const isLayoutSwitching = hasMountedRef.current && prevLayoutSigRef.current !== layoutSig
 
   useEffect(() => {
+    hasMountedRef.current = true
     prevLayoutSigRef.current = layoutSig
     prevItemIdsRef.current = new Set(items.map(it => it.id))
   }, [items, layoutSig])
@@ -358,20 +376,30 @@ const FusionDemo = memo(function FusionDemo({
       item.resolution ? `  ${item.resolution}` : ''
     }${sizeText}`
     const totalSlotHeight = slotHeight + 52
-    const isNewlyRevealed = isLayoutSwitching && !prevItemIdsRef.current.has(item.id)
+    const wasAlreadyVisible = !hasMountedRef.current || prevItemIdsRef.current.has(item.id)
     return (
       <motion.div
         key={item.id}
         initial={
-          isNewlyRevealed
-            ? { x, y, width: cardSize, height: totalSlotHeight, opacity: 0, scale: 0.9 }
-            : false
+          wasAlreadyVisible
+            ? false
+            : { x, y: y + 8, opacity: 0, scale: 0.975 }
         }
-        animate={{ x, y, width: cardSize, height: totalSlotHeight, opacity: 1, scale: 1 }}
-        transition={{ type: 'spring', stiffness: 340, damping: 30, mass: 0.8 }}
+        animate={{ x, y, opacity: 1, scale: 1 }}
+        transition={
+          wasAlreadyVisible
+            ? { type: 'spring', stiffness: 270, damping: 29, mass: 0.85 }
+            : { duration: 0.22, ease: [0.22, 1, 0.36, 1] }
+        }
+        style={{
+          width: `${cardSize}px`,
+          height: `${totalSlotHeight}px`,
+        }}
         className="fusion-grid-slot"
+        data-spring-slot
       >
-        <div className="fusion-card-positioner">
+        <div className="fusion-card-positioner" data-spring-mover style={{ willChange: 'transform', transform: 'translate3d(0px, 0px, 0px)' }}>
+          <div data-spring-shadow className="spring-elevation-shadow" />
           <PreviewCard
             item={item}
             mode={mode}
@@ -392,27 +420,11 @@ const FusionDemo = memo(function FusionDemo({
         </div>
 
         <div className="fusion-meta">
-          <p className="truncate font-medium">
-            <ShinyText
-              text={item.title}
-              color={isDark ? '#d8d8e2' : '#18181b'}
-              shineColor={isDark ? '#ffffff' : '#9a9ab0'}
-              speed={1.6}
-              shineWidth={42}
-              trigger="hover"
-              className="block truncate"
-            />
+          <p className={`fusion-meta-title truncate font-medium ${isDark ? 'is-dark' : ''}`}>
+            {item.title}
           </p>
-          <p className="mt-1 flex items-center gap-2 text-sm text-base-content/60">
-            <ShinyText
-              text={metaLabel}
-              color={isDark ? '#9090a2' : '#646474'}
-              shineColor={isDark ? '#ececf4' : '#c6c6d4'}
-              speed={1.8}
-              shineWidth={38}
-              trigger="hover"
-              className="block truncate"
-            />
+          <p className={`fusion-meta-sub mt-1 truncate text-sm ${isDark ? 'is-dark' : ''}`}>
+            {metaLabel}
           </p>
         </div>
       </motion.div>
@@ -431,7 +443,8 @@ const FusionDemo = memo(function FusionDemo({
       }}
     >
       <div
-        className="fusion-grid"
+        ref={gridRef}
+        className={`fusion-grid ${isLayoutSwitching ? 'is-layout-switching' : ''}`}
         style={{
           width: `${layoutPlan.totalWidth}px`,
           height: `${layoutPlan.totalHeight}px`,

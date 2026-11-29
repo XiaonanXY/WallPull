@@ -12,11 +12,32 @@ struct SettingsSheetView: View {
 
     @State private var isCheckingUpdate: Bool = false
     @State private var updatePrompt: (tag: String, url: URL)? = nil
+    @State private var appearanceAnchorView: UIView? = nil
+    @State private var accentAnchorView: UIView? = nil
 
     private var appearanceSelection: Binding<AppearanceMode> {
         Binding(
             get: { vault.appearanceMode },
-            set: { vault.appearanceMode = $0 }
+            set: { nextMode in
+                ThemeRippleController.shared.switchAppearance(
+                    vault: vault,
+                    to: nextMode,
+                    from: appearanceAnchorView
+                )
+            }
+        )
+    }
+
+    private var accentSelection: Binding<String> {
+        Binding(
+            get: { vault.accentHex },
+            set: { nextHex in
+                ThemeRippleController.shared.switchAccentHex(
+                    vault: vault,
+                    to: nextHex,
+                    from: accentAnchorView
+                )
+            }
         )
     }
 
@@ -82,6 +103,11 @@ struct SettingsSheetView: View {
                             label: { $0.rawValue },
                             height: 32
                         )
+                        .background(ThemeTriggerAnchorView { view in
+                            if appearanceAnchorView !== view {
+                                appearanceAnchorView = view
+                            }
+                        })
                     }
 
                     HStack(spacing: 12) {
@@ -101,9 +127,14 @@ struct SettingsSheetView: View {
                             .font(.system(size: 14.5, weight: .semibold))
                         Spacer()
                         WallPullColorSwatchRow(
-                            selectedHex: $vault.accentHex,
+                            selectedHex: accentSelection,
                             palette: AppInfoConstants.themePalette
                         )
+                        .background(ThemeTriggerAnchorView { view in
+                            if accentAnchorView !== view {
+                                accentAnchorView = view
+                            }
+                        })
                     }
 
                     Divider()

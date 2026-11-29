@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import ImageIO
 import MediaPlayer
 import SwiftUI
 import UIKit
@@ -90,6 +91,12 @@ final class MusicPlayerManager: ObservableObject {
     private weak var vaultRef: LocalVaultStore? = nil
 
     deinit {
+        artworkTask?.cancel()
+        itemStatusObs?.invalidate()
+        timeControlObs?.invalidate()
+        if let obs = timeObserver, let p = player {
+            p.removeTimeObserver(obs)
+        }
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
@@ -146,7 +153,7 @@ final class MusicPlayerManager: ObservableObject {
         let chosen = playable[safeIdx]
 
         vaultRef = vault
-        queueItems = pool.filter { !resolvedPlayableTracks(for: $0, vault: vault).isEmpty }
+        queueItems = pool.filter { $0.hasMusic }
         if queueItems.isEmpty {
             queueItems = [item]
         }
@@ -173,8 +180,8 @@ final class MusicPlayerManager: ObservableObject {
     }
 
     func playAllAvailable(from items: [VaultItem], vault: LocalVaultStore) {
-        let withMusic = items.filter { !resolvedPlayableTracks(for: $0, vault: vault).isEmpty }
-        guard let firstItem = withMusic.first else {
+        let withMusic = items.filter { $0.hasMusic }
+        guard let firstItem = withMusic.first(where: { !resolvedPlayableTracks(for: $0, vault: vault).isEmpty }) else {
             vault.showToast("当前列表暂无带配乐的壁纸", isError: true)
             return
         }
@@ -365,9 +372,9 @@ final class MusicPlayerManager: ObservableObject {
         if isLoopingSingle {
             guard let player else { return }
             currentTime = 0
-            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-                Task { @MainActor [weak self] in
-                    guard let self, finished, self.player === player else { return }
+            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
+                Task { @MainActor [weak self, weak player] in
+                    guard let self, finished, let player, self.player === player else { return }
                     player.play()
                     self.isPlaying = true
                     self.publishNowPlayingInfo()
@@ -507,7 +514,19 @@ final class MusicPlayerManager: ObservableObject {
                 artworkTask?.cancel()
                 let itemID = item.id
                 artworkTask = Task.detached(priority: .utility) { [weak self] in
-                    guard let img = UIImage(contentsOfFile: thumbURL.path) else { return }
+                    let opts: [CFString: Any] = [
+                        kCGImageSourceThumbnailMaxPixelSize: 512,
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                    ]
+                    let decoded: UIImage?
+                    if let src = CGImageSourceCreateWithURL(thumbURL as CFURL, nil),
+                       let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                        decoded = UIImage(cgImage: cg)
+                    } else {
+                        decoded = UIImage(contentsOfFile: thumbURL.path)
+                    }
+                    guard !Task.isCancelled, let img = decoded else { return }
                     let art = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
                     await MainActor.run { [weak self] in
                         guard let self, self.activeItem?.id == itemID else { return }

@@ -32,6 +32,27 @@ import {
   VIDEO_EXPORT_FORMATS,
   formatBytes,
 } from '../appConfig.js'
+import { preloadImageUrl } from '../utils/mediaRevealState.js'
+import { clearDetailVideoPool, prewarmDetailVideo } from '../utils/videoElementPool.js'
+
+const DETAIL_FRAME_SPRING = { type: 'spring', stiffness: 290, damping: 32, mass: 0.85 }
+const DETAIL_SLIDE_VARIANTS = {
+  enter: dir => ({
+    opacity: 0,
+    x: dir === 0 ? 0 : dir * 28,
+    scale: dir === 0 ? 1 : 0.985,
+  }),
+  center: {
+    opacity: 1,
+    x: 0,
+    scale: 1,
+  },
+  exit: dir => ({
+    opacity: 0,
+    x: dir === 0 ? 0 : -dir * 22,
+    scale: dir === 0 ? 1 : 0.985,
+  }),
+}
 
 function parseResolutionDimensions(resolution) {
   if (typeof resolution === 'string') {
@@ -47,7 +68,7 @@ function parseResolutionDimensions(resolution) {
 
 function parseResolutionRatio(resolution) {
   const dims = parseResolutionDimensions(resolution)
-  return dims ? dims.w / dims.h : 16 / 9
+  return dims ? dims.w / dims.h : null
 }
 
 export default function WallpaperDetailDialog({
@@ -57,6 +78,8 @@ export default function WallpaperDetailDialog({
   isFavorited = false,
   hasPrev = false,
   hasNext = false,
+  prevItem = null,
+  nextItem = null,
   wePropertiesState = { loading: false, properties: [] },
   isNative,
   sendNativeMessage,
@@ -86,7 +109,8 @@ export default function WallpaperDetailDialog({
   }))
   const [exportFormat, setExportFormat] = useState('original')
   const [assetIndex, setAssetIndex] = useState(0)
-  const [intrinsicRatio, setIntrinsicRatio] = useState(null)
+  const [intrinsicRatioState, setIntrinsicRatioState] = useState({ id: null, ratio: null })
+  const [navState, setNavState] = useState({ dir: 0, count: 0 })
   const [trackIndex, setTrackIndex] = useState(0)
   const [audioPlaying, setAudioPlaying] = useState(false)
   const [audioTime, setAudioTime] = useState({ current: 0, duration: 0 })
@@ -119,8 +143,9 @@ export default function WallpaperDetailDialog({
     return () => globalThis.removeEventListener('resize', onResize)
   }, [])
 
+  const activeIntrinsicRatio = intrinsicRatioState.id === item?.id ? intrinsicRatioState.ratio : null
   const layoutMetrics = useMemo(() => {
-    const rawRatio = intrinsicRatio || parseResolutionRatio(item?.resolution)
+    const rawRatio = parseResolutionRatio(item?.resolution) || activeIntrinsicRatio
     const effectiveRatio = Math.max(
       0.25,
       Math.min(4.5, Number.isFinite(rawRatio) && rawRatio > 0 ? rawRatio : 16 / 9),
@@ -163,7 +188,7 @@ export default function WallpaperDetailDialog({
       chromeY,
       isNarrowStage,
     }
-  }, [intrinsicRatio, item?.assetUrls, item?.audioTracks, item?.mediaUrl, item?.resolution, viewport.h, viewport.w])
+  }, [activeIntrinsicRatio, item?.assetUrls, item?.audioTracks, item?.mediaUrl, item?.resolution, viewport.h, viewport.w])
 
   const flipMetrics = useMemo(() => {
     const vw = viewport.w || 1280
@@ -187,10 +212,15 @@ export default function WallpaperDetailDialog({
   }, [layoutMetrics.chromeY, layoutMetrics.modalW, layoutMetrics.stageH, originRect, viewport.h, viewport.w])
 
   const handleIntrinsicSize = useCallback(({ width, height }) => {
-    if (width > 0 && height > 0) {
-      setIntrinsicRatio(width / height)
+    if (width > 0 && height > 0 && item?.id) {
+      const nextRatio = width / height
+      setIntrinsicRatioState(prev =>
+        prev.id === item.id && prev.ratio && Math.abs(prev.ratio - nextRatio) < 0.01
+          ? prev
+          : { id: item.id, ratio: nextRatio },
+      )
     }
-  }, [])
+  }, [item?.id])
 
   const flipProgress = useMotionValue(0)
   const cardX = useTransform(flipProgress, [0, 1], [flipMetrics.dx, 0])
@@ -211,6 +241,7 @@ export default function WallpaperDetailDialog({
       flipProgress.set(0)
       setSettled(false)
       setClosing(false)
+      setNavState({ dir: 0, count: 0 })
       return undefined
     }
     if (!previousFocusRef.current) {
@@ -218,6 +249,7 @@ export default function WallpaperDetailDialog({
     }
     if (!wasOpenRef.current) {
       wasOpenRef.current = true
+      setNavState({ dir: 0, count: 0 })
       setSettled(false)
       flipControlRef.current?.stop()
       flipProgress.set(0)
@@ -241,7 +273,6 @@ export default function WallpaperDetailDialog({
     setCopiedNotice(false)
     setExportFormat('original')
     setAssetIndex(0)
-    setIntrinsicRatio(null)
     setTrackIndex(0)
     setAudioPlaying(false)
     setAudioTime({ current: 0, duration: 0 })
@@ -254,6 +285,30 @@ export default function WallpaperDetailDialog({
     })
     return () => cancelAnimationFrame(frame)
   }, [flipProgress, itemId])
+
+  // Preload immediate neighbors (both imagery & off-DOM video decoders!) so left/right arrow switching is 0ms instant
+  useEffect(() => {
+    if (!itemId) {
+      clearDetailVideoPool()
+      return undefined
+    }
+    const timer = globalThis.setTimeout(() => {
+      for (const neighbor of [nextItem, prevItem]) {
+        if (!neighbor) continue
+        if (neighbor.previewUrl) preloadImageUrl(neighbor.previewUrl)
+        if (neighbor.type === 'video' && neighbor.mediaUrl) {
+          prewarmDetailVideo(neighbor.mediaUrl, neighbor.previewUrl || '')
+        } else if (neighbor.mediaUrl) {
+          preloadImageUrl(neighbor.mediaUrl)
+        }
+      }
+    }, 90)
+    return () => globalThis.clearTimeout(timer)
+  }, [itemId, nextItem, prevItem])
+
+  useEffect(() => () => {
+    clearDetailVideoPool()
+  }, [])
 
   useEffect(() => () => {
     animTokenRef.current += 1
@@ -295,6 +350,18 @@ export default function WallpaperDetailDialog({
     })
   }, [closing, flipProgress, onClose])
 
+  const handleGoPrev = useCallback(() => {
+    if (!hasPrev) return
+    setNavState(prev => ({ dir: -1, count: prev.count + 1 }))
+    onPrev?.()
+  }, [hasPrev, onPrev])
+
+  const handleGoNext = useCallback(() => {
+    if (!hasNext) return
+    setNavState(prev => ({ dir: 1, count: prev.count + 1 }))
+    onNext?.()
+  }, [hasNext, onNext])
+
   useEffect(() => {
     if (!item || suppressHotkeys || closing) return undefined
     const onKeyDown = event => {
@@ -315,20 +382,21 @@ export default function WallpaperDetailDialog({
         onDelete?.(item)
       } else if (!typing && event.key === 'ArrowLeft' && hasPrev) {
         event.preventDefault()
-        onPrev?.()
+        handleGoPrev()
       } else if (!typing && event.key === 'ArrowRight' && hasNext) {
         event.preventDefault()
-        onNext?.()
+        handleGoNext()
       }
     }
     globalThis.addEventListener('keydown', onKeyDown)
     return () => globalThis.removeEventListener('keydown', onKeyDown)
-  }, [closing, hasNext, hasPrev, isNative, item, onDelete, onNext, onPrev, suppressHotkeys, triggerClose])
+  }, [closing, handleGoNext, handleGoPrev, hasNext, hasPrev, isNative, item, onDelete, suppressHotkeys, triggerClose])
 
   useEffect(() => {
     const stageEl = stageRef.current
     if (!stageEl || !itemType || itemType === 'video') return undefined
     const onWheel = event => {
+      if ((event.buttons & 2) !== 0) return
       event.preventDefault()
       const delta = event.deltaY < 0 ? 0.22 : -0.22
       setZoom(prev => {
@@ -477,6 +545,8 @@ export default function WallpaperDetailDialog({
     >
       <motion.div
         className="relative"
+        animate={settled && !closing ? { width: layoutMetrics.modalW } : undefined}
+        transition={DETAIL_FRAME_SPRING}
         style={{
           width: layoutMetrics.modalW,
           maxWidth: '100%',
@@ -542,7 +612,7 @@ export default function WallpaperDetailDialog({
                 }
           }
         >
-        <div
+        <motion.div
           ref={stageRef}
           className="relative flex shrink-0 items-center justify-center overflow-hidden rounded-[14px]"
           onPointerDown={startPan}
@@ -556,6 +626,8 @@ export default function WallpaperDetailDialog({
               else setZoom(2)
             }
           }}
+          animate={settled && !closing ? { height: layoutMetrics.stageH } : undefined}
+          transition={DETAIL_FRAME_SPRING}
           style={{
             width: '100%',
             height: layoutMetrics.stageH,
@@ -581,7 +653,7 @@ export default function WallpaperDetailDialog({
               className="btn btn-ghost btn-sm absolute left-2.5 z-20 h-9 w-9 min-w-0 rounded-full bg-base-100/75 px-0 backdrop-blur-md"
               onClick={event => {
                 event.stopPropagation()
-                onPrev?.()
+                handleGoPrev()
               }}
               aria-label="上一张壁纸"
             >
@@ -589,12 +661,21 @@ export default function WallpaperDetailDialog({
             </button>
           ) : null}
 
-          <div
+          <motion.div
             className={`relative z-[1] mx-auto max-w-full shrink-0 overflow-hidden rounded-[14px] ${
               layoutMetrics.isNarrowStage ? 'shadow-xl' : ''
             }`}
+            animate={
+              settled && !closing
+                ? {
+                    width: layoutMetrics.isNarrowStage ? layoutMetrics.stageW : layoutMetrics.contentW,
+                    height: layoutMetrics.stageH,
+                  }
+                : undefined
+            }
+            transition={DETAIL_FRAME_SPRING}
             style={{
-              width: layoutMetrics.isNarrowStage ? layoutMetrics.stageW : '100%',
+              width: layoutMetrics.isNarrowStage ? layoutMetrics.stageW : layoutMetrics.contentW,
               height: layoutMetrics.stageH,
               ...(zoom > 1
                 ? {
@@ -604,19 +685,32 @@ export default function WallpaperDetailDialog({
                 : null),
             }}
           >
-            <MediaSurface
-              key={`${item.id}:${activeImageSrc || item.mediaUrl}`}
-              item={item}
-              priority={10}
-              fit="cover"
-              interactive
-              paused={closing}
-              videoElementRef={detailVideoRef}
-              overrideImageSrc={activeImageSrc}
-              onIntrinsicSize={handleIntrinsicSize}
-              onCaptureFrame={item.type === 'video' && onCaptureFrame ? (el => onCaptureFrame(el, item)) : null}
-            />
-          </div>
+            <AnimatePresence initial={false} mode="popLayout" custom={navState.dir}>
+              <motion.div
+                key={`${item.id}:${activeImageSrc || item.mediaUrl}`}
+                custom={navState.dir}
+                variants={DETAIL_SLIDE_VARIANTS}
+                initial="enter"
+                animate="center"
+                exit="exit"
+                transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                className="h-full w-full"
+              >
+                <MediaSurface
+                  item={item}
+                  priority={10}
+                  fit="cover"
+                  interactive
+                  paused={closing}
+                  resumeSavedTime={navState.count === 0}
+                  videoElementRef={detailVideoRef}
+                  overrideImageSrc={activeImageSrc}
+                  onIntrinsicSize={handleIntrinsicSize}
+                  onCaptureFrame={item.type === 'video' && onCaptureFrame ? (el => onCaptureFrame(el, item)) : null}
+                />
+              </motion.div>
+            </AnimatePresence>
+          </motion.div>
 
           {hasNext ? (
             <button
@@ -624,7 +718,7 @@ export default function WallpaperDetailDialog({
               className="btn btn-ghost btn-sm absolute right-2.5 z-20 h-9 w-9 min-w-0 rounded-full bg-base-100/75 px-0 backdrop-blur-md"
               onClick={event => {
                 event.stopPropagation()
-                onNext?.()
+                handleGoNext()
               }}
               aria-label="下一张壁纸"
             >
@@ -644,7 +738,7 @@ export default function WallpaperDetailDialog({
               {Math.round(zoom * 100)}% · 重置
             </button>
           ) : null}
-        </div>
+        </motion.div>
 
         {assetUrls ? (
           <div className="mt-3 flex shrink-0 items-center justify-center gap-2 overflow-x-auto py-0.5">
@@ -655,7 +749,7 @@ export default function WallpaperDetailDialog({
                 aria-label={`原画版本 ${idx + 1}`}
                 onClick={() => {
                   setAssetIndex(idx)
-                  setIntrinsicRatio(null)
+                  setIntrinsicRatioState({ id: null, ratio: null })
                   resetZoom()
                 }}
                 className={`h-11 w-11 shrink-0 overflow-hidden rounded-lg border-2 p-0 transition-transform ${
@@ -817,15 +911,15 @@ export default function WallpaperDetailDialog({
                 {item.type === 'image' ? (
                   <>
                     <span className="wv-utility-island__divider" aria-hidden="true" />
-                    <span className="tooltip tooltip-bottom" data-tip="推至 iPad 剪贴板">
+                    <span className="tooltip tooltip-bottom inline-flex items-center" data-tip="推至 iPad 剪贴板">
                       <button
-                        className="wv-utility-island__btn w-7 px-0"
+                        className="wv-utility-island__btn wv-utility-island__btn--icon"
                         type="button"
                         aria-label="推至 iPad 剪贴板"
                         disabled={!isNative}
                         onClick={() => onPushClipboardToTablet?.(item, assetIndex)}
                       >
-                        <DeviceTablet size={13} weight="bold" />
+                        <DeviceTablet size={15} weight="bold" />
                       </button>
                     </span>
                   </>

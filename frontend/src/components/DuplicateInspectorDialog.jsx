@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { motion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import {
   ArrowsClockwise,
   Check,
@@ -11,6 +11,7 @@ import {
   X,
 } from '@phosphor-icons/react'
 import { formatBytes } from '../appConfig.js'
+import { ANIMATED_MODAL_BACKDROP_STYLE, getAnimatedBackdropMotion, getAnimatedModalMotion } from '../utils/animatedModalMotion.js'
 import HoldToConfirmButton from './ui/HoldToConfirmButton.jsx'
 import ImageCompareSlider from './ui/ImageCompareSlider.jsx'
 import RollingDigits from './ui/RollingDigits.jsx'
@@ -79,7 +80,9 @@ export default function DuplicateInspectorDialog({
     return total
   }, [groups, selectedIds])
 
-  if (!open) return null
+  const reduceMotion = useReducedMotion()
+  const backdropMotion = getAnimatedBackdropMotion(reduceMotion)
+  const panelMotion = getAnimatedModalMotion('large', reduceMotion)
 
   const toggleId = id => {
     setSelectedIds(prev => {
@@ -91,21 +94,24 @@ export default function DuplicateInspectorDialog({
   }
 
   return createPortal(
-    <div
-      className="fixed inset-0 z-55 flex items-center justify-center bg-black/58 p-4 backdrop-blur-sm"
-      onMouseDown={event => {
-        if (event.target === event.currentTarget) onClose?.()
-      }}
-    >
-      <motion.div
-        role="dialog"
-        aria-modal="true"
-        aria-label="相似与重复壁纸智能体检"
-        className="flex max-h-[86vh] w-full max-w-5xl flex-col overflow-hidden rounded-[22px] border border-base-300 bg-base-100 text-base-content shadow-2xl"
-        initial={{ opacity: 0, scale: 0.96, y: 12 }}
-        animate={{ opacity: 1, scale: 1, y: 0 }}
-        transition={{ duration: 0.2, ease: [0.2, 0, 0, 1] }}
-      >
+    <AnimatePresence>
+      {open ? (
+        <motion.div
+          key="duplicate-inspector-backdrop"
+          className="fixed inset-0 z-55 flex items-center justify-center bg-black/58 p-4 backdrop-blur-[3px]"
+          style={ANIMATED_MODAL_BACKDROP_STYLE}
+          {...backdropMotion}
+          onMouseDown={event => {
+            if (event.target === event.currentTarget) onClose?.()
+          }}
+        >
+          <motion.div
+            role="dialog"
+            aria-modal="true"
+            aria-label="相似与重复壁纸智能体检"
+            className="flex max-h-[86vh] w-full max-w-5xl flex-col overflow-hidden rounded-[22px] border border-base-300 bg-base-100 text-base-content shadow-2xl"
+            {...panelMotion}
+          >
         <header className="flex shrink-0 items-center justify-between gap-4 border-b border-base-300/70 px-6 py-4">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary/14 text-primary">
@@ -238,7 +244,10 @@ export default function DuplicateInspectorDialog({
                         }`}
                       >
                         <div>
-                          <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-base-300/40">
+                          <div
+                            data-lens-surface="duplicate"
+                            className="relative aspect-video w-full overflow-hidden rounded-xl bg-base-300/40"
+                          >
                             {thumb ? (
                               <img src={thumb} alt={item.title} className="h-full w-full object-cover" />
                             ) : (
@@ -361,8 +370,10 @@ export default function DuplicateInspectorDialog({
             />
           </div>
         </footer>
-      </motion.div>
-    </div>,
+          </motion.div>
+        </motion.div>
+      ) : null}
+    </AnimatePresence>,
     document.body,
   )
 }

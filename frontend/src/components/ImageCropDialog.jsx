@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { AnimatePresence, motion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { ANIMATED_MODAL_BACKDROP_STYLE, getAnimatedBackdropMotion, getAnimatedModalMotion } from '../utils/animatedModalMotion.js'
 import { ArrowsLeftRight, Copy, Crop, DownloadSimple, FolderOpen, X } from '@phosphor-icons/react'
 
 const CROP_PRESETS = [
@@ -273,6 +274,7 @@ export default function ImageCropDialog({
   }
 
   const startDrag = (event, mode) => {
+    if (event.button !== 0) return
     event.preventDefault()
     event.stopPropagation()
     dragRef.current = {
@@ -283,15 +285,18 @@ export default function ImageCropDialog({
     }
   }
 
+  const reduceMotion = useReducedMotion()
+  const backdropMotion = getAnimatedBackdropMotion(reduceMotion)
+  const panelMotion = getAnimatedModalMotion('large', reduceMotion)
+
   return createPortal(
     <AnimatePresence>
       {open && src ? (
         <motion.div
-          className="fixed inset-0 z-75 flex items-center justify-center bg-black/62 p-4 backdrop-blur-[6px]"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.14 }}
+          key="image-crop-backdrop"
+          className="fixed inset-0 z-75 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[3px]"
+          style={ANIMATED_MODAL_BACKDROP_STYLE}
+          {...backdropMotion}
           onMouseDown={event => {
             if (event.target === event.currentTarget) onClose?.()
           }}
@@ -300,11 +305,8 @@ export default function ImageCropDialog({
             role="dialog"
             aria-modal="true"
             aria-label="壁纸比例裁切台"
-            className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[24px] border border-base-300/85 bg-base-100/96 text-base-content shadow-2xl backdrop-blur-2xl"
-            initial={{ opacity: 0, scale: 0.96, y: 10 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.97, y: 6 }}
-            transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+            className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[24px] border border-base-300/85 bg-base-100 text-base-content shadow-2xl"
+            {...panelMotion}
           >
             <header className="flex flex-wrap items-center justify-between gap-3 border-b border-base-300/70 px-5 py-3.5">
               <div className="flex min-w-0 items-center gap-2.5">
@@ -363,7 +365,7 @@ export default function ImageCropDialog({
             </header>
 
             <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-zinc-950/92 p-6 select-none">
-              <div ref={frameRef} className="relative inline-block max-h-[58vh] max-w-full">
+              <div ref={frameRef} data-lens-surface="crop" className="relative inline-block max-h-[58vh] max-w-full">
                 <img
                   ref={imgRef}
                   src={src}

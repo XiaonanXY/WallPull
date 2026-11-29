@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowsClockwise, ChatCircleDots, Cpu, DeviceTablet, GithubLogo, Info, X } from '@phosphor-icons/react'
-import { AnimatePresence, motion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import WakeSlider from './reactbits/WakeSlider.jsx'
 import CrispColorSwatches from './ui/CrispColorSwatches.jsx'
 import FfmpegStatusBanner from './ui/FfmpegStatusBanner.jsx'
+import { ANIMATED_MODAL_BACKDROP_STYLE, getAnimatedBackdropMotion, getAnimatedModalMotion } from '../utils/animatedModalMotion.js'
 import {
   APP_INFO,
   CARD_MODES,
@@ -46,9 +47,11 @@ export default function SettingsPage({
   onOpenExternalUrl,
   sendNativeMessage,
   persistSettings,
+  onSwitchThemeMode = null,
   ffmpegStatus = null,
 }) {
   const [savedNotice, setSavedNotice] = useState(false)
+  const reduceMotion = useReducedMotion()
   const noticeTimerRef = useRef(null)
   const restartTimerRef = useRef(null)
   const sliderMax = 100
@@ -221,9 +224,27 @@ export default function SettingsPage({
                     <button
                       key={item.value}
                       type="button"
+                      data-wp-theme-option={item.value}
+                      data-wp-ripple-trigger="true"
                       className={`btn btn-sm ${isActive ? 'btn-primary' : 'btn-ghost'}`}
                       aria-pressed={isActive}
-                      onClick={() => commitSettingPatch({ themeMode: item.value })}
+                      onPointerDown={event => {
+                        if (event.button !== 0) return
+                        event.preventDefault()
+                        if (onSwitchThemeMode) {
+                          onSwitchThemeMode(item.value, event.currentTarget)
+                        } else {
+                          commitSettingPatch({ themeMode: item.value })
+                        }
+                      }}
+                      onClick={event => {
+                        if (event.detail !== 0) return
+                        if (onSwitchThemeMode) {
+                          onSwitchThemeMode(item.value, event.currentTarget)
+                        } else {
+                          commitSettingPatch({ themeMode: item.value })
+                        }
+                      }}
                     >
                       {item.label}
                     </button>
@@ -241,7 +262,13 @@ export default function SettingsPage({
                   value={sparkColor}
                   size={28}
                   className="py-1 pl-0.5"
-                  onSelect={hex => commitSettingPatch({ sparkColor: hex })}
+                  onSelect={(hex, _item, triggerEl) => {
+                    if (onSwitchThemeMode) {
+                      onSwitchThemeMode('keep', triggerEl, hex)
+                    } else {
+                      commitSettingPatch({ sparkColor: hex })
+                    }
+                  }}
                 />
                 <input
                   className={`input input-sm w-32 ${
@@ -682,16 +709,17 @@ export default function SettingsPage({
     )
   }
 
+  const backdropMotion = getAnimatedBackdropMotion(reduceMotion)
+  const panelMotion = getAnimatedModalMotion('large', reduceMotion)
+
   return (
     <AnimatePresence>
       {visible ? (
         <motion.div
           key="settings-modal-backdrop"
-          className="fixed inset-0 z-45 flex items-center justify-center bg-black/38 p-5 backdrop-blur-[3px]"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.16 }}
+          className="fixed inset-0 z-45 flex items-center justify-center bg-black/42 p-5 backdrop-blur-[3px]"
+          style={ANIMATED_MODAL_BACKDROP_STYLE}
+          {...backdropMotion}
           onMouseDown={event => {
             if (event.target === event.currentTarget) onClose?.()
           }}
@@ -700,11 +728,8 @@ export default function SettingsPage({
             role="dialog"
             aria-modal="true"
             aria-label="设置"
-            className="settings-page max-h-[84vh] w-full max-w-3xl overflow-y-auto rounded-[24px] border border-base-300/85 bg-base-100/92 px-7 py-6 text-base-content shadow-2xl backdrop-blur-2xl"
-            initial={{ opacity: 0, scale: 0.95, y: 12 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.96, y: 8 }}
-            transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
+            className="settings-page max-h-[84vh] w-full max-w-3xl overflow-y-auto rounded-[24px] border border-base-300/85 bg-base-100 px-7 py-6 text-base-content shadow-2xl"
+            {...panelMotion}
           >
             {settingsBody}
           </motion.div>

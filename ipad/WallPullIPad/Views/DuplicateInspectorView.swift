@@ -348,25 +348,32 @@ struct DuplicateInspectorView: View {
         let candURL = vault.mediaURL(for: candidate)
         let keepThumb = vault.thumbURL(for: keep)
         let candThumb = vault.thumbURL(for: candidate)
-        let opts: [CFString: Any] = [
-            kCGImageSourceThumbnailMaxPixelSize: 1600,
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-        ]
-        func decode(_ primary: URL, _ fallback: URL?) -> UIImage? {
-            for u in [primary, fallback].compactMap({ $0 }) {
-                if let src = CGImageSourceCreateWithURL(u as CFURL, nil),
-                   let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-                    return UIImage(cgImage: cg)
+        Task {
+            let loaded: (UIImage, UIImage)? = await Task.detached(priority: .userInitiated) {
+                let opts: [CFString: Any] = [
+                    kCGImageSourceThumbnailMaxPixelSize: 1600,
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                ]
+                func decode(_ primary: URL, _ fallback: URL?) -> UIImage? {
+                    for u in [primary, fallback].compactMap({ $0 }) {
+                        if let src = CGImageSourceCreateWithURL(u as CFURL, nil),
+                           let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                            return UIImage(cgImage: cg)
+                        }
+                        if let ui = UIImage(contentsOfFile: u.path) {
+                            return ui
+                        }
+                    }
+                    return nil
                 }
-                if let ui = UIImage(contentsOfFile: u.path) {
-                    return ui
-                }
+                guard let kImg = decode(keepURL, keepThumb),
+                      let cImg = decode(candURL, candThumb) else { return nil }
+                return (kImg, cImg)
+            }.value
+            if let loaded {
+                comparePairImages = loaded
             }
-            return nil
-        }
-        if let kImg = decode(keepURL, keepThumb), let cImg = decode(candURL, candThumb) {
-            comparePairImages = (kImg, cImg)
         }
     }
 }

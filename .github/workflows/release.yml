@@ -49,7 +49,7 @@ jobs:
         run: |
           cargo test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~ --remap-path-prefix=$env:GITHUB_WORKSPACE=. -C link-arg=/PDBALTPATH:%_PDB%"
+          $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$env:USERPROFILE=~ --remap-path-prefix=$env:GITHUB_WORKSPACE=. -C link-arg=/PDBALTPATH:%_PDB%"
           cargo build --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

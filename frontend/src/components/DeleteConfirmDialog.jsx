@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { AnimatePresence, motion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { ANIMATED_MODAL_BACKDROP_STYLE, getAnimatedBackdropMotion, getAnimatedModalMotion } from '../utils/animatedModalMotion.js'
 import { ArrowSquareOut, FilmStrip, Trash, WarningCircle, X } from '@phosphor-icons/react'
 import { formatBytes } from '../appConfig.js'
 import HoldToConfirmButton from './ui/HoldToConfirmButton.jsx'
@@ -53,15 +54,18 @@ export default function DeleteConfirmDialog({
     : 0
   const thumb = single ? (single.previewUrl || (single.type !== 'video' ? single.mediaUrl : '')) : ''
 
+  const reduceMotion = useReducedMotion()
+  const backdropMotion = getAnimatedBackdropMotion(reduceMotion)
+  const panelMotion = getAnimatedModalMotion('compact', reduceMotion)
+
   return createPortal(
     <AnimatePresence>
       {open ? (
         <motion.div
-          className="fixed inset-0 z-70 flex items-center justify-center bg-black/52 p-4 backdrop-blur-[4px]"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.14 }}
+          key="delete-confirm-backdrop"
+          className="fixed inset-0 z-70 flex items-center justify-center bg-black/52 p-4 backdrop-blur-[3px]"
+          style={ANIMATED_MODAL_BACKDROP_STYLE}
+          {...backdropMotion}
           onMouseDown={event => {
             if (event.target === event.currentTarget) onCancel?.()
           }}
@@ -71,10 +75,7 @@ export default function DeleteConfirmDialog({
             aria-modal="true"
             aria-labelledby={titleId}
             className="w-full max-w-md overflow-hidden rounded-[22px] border border-base-300 bg-base-100 p-6 text-base-content shadow-2xl"
-            initial={{ opacity: 0, scale: 0.95, y: 10 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.96, y: 6 }}
-            transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+            {...panelMotion}
           >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">

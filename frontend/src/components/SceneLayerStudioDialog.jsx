@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { motion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import {
   ArrowCounterClockwise,
   CaretDown,
@@ -22,6 +22,7 @@ import {
 import AnimatedPillGroup from './ui/AnimatedPillGroup.jsx'
 import ImageCompareSlider from './ui/ImageCompareSlider.jsx'
 import RulerSlider from './ui/RulerSlider.jsx'
+import { ANIMATED_MODAL_BACKDROP_STYLE, getAnimatedBackdropMotion, getAnimatedModalMotion } from '../utils/animatedModalMotion.js'
 
 const ROLE_LABELS = {
   background: { label: '背景', badgeClass: 'bg-sky-500/15 text-sky-600 dark:text-sky-300' },
@@ -123,6 +124,7 @@ export default function SceneLayerStudioDialog({
     const stageEl = stageRef.current
     if (!open || !stageEl) return undefined
     const onWheel = event => {
+      if ((event.buttons & 2) !== 0) return
       event.preventDefault()
       setZoom(prev => {
         const factor = event.deltaY < 0 ? 1.15 : 0.87
@@ -219,7 +221,9 @@ export default function SceneLayerStudioDialog({
       ? manifest.canvasWidth / manifest.canvasHeight
       : 16 / 9
 
-  if (!open) return null
+  const reduceMotion = useReducedMotion()
+  const backdropMotion = getAnimatedBackdropMotion(reduceMotion)
+  const panelMotion = getAnimatedModalMotion('large', reduceMotion)
 
   const stageStyle = backdrop === 'checker'
     ? CHECKER_STYLE
@@ -228,21 +232,24 @@ export default function SceneLayerStudioDialog({
       : { backgroundColor: '#f7f7fb' }
 
   return createPortal(
-    <div
-      className="fixed inset-0 z-55 flex items-center justify-center bg-black/62 p-4 backdrop-blur-sm"
-      onMouseDown={event => {
-        if (event.target === event.currentTarget) onClose?.()
-      }}
-    >
-      <motion.div
-        role="dialog"
-        aria-modal="true"
-        aria-label="2D 壁纸透视拆解台"
-        className="flex h-[88vh] w-full max-w-6xl flex-col overflow-hidden rounded-[22px] border border-base-300 bg-base-100 text-base-content shadow-2xl"
-        initial={{ opacity: 0, scale: 0.96, y: 12 }}
-        animate={{ opacity: 1, scale: 1, y: 0 }}
-        transition={{ duration: 0.2, ease: [0.2, 0, 0, 1] }}
-      >
+    <AnimatePresence>
+      {open ? (
+        <motion.div
+          key="scene-layer-studio-backdrop"
+          className="fixed inset-0 z-55 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[3px]"
+          style={ANIMATED_MODAL_BACKDROP_STYLE}
+          {...backdropMotion}
+          onMouseDown={event => {
+            if (event.target === event.currentTarget) onClose?.()
+          }}
+        >
+          <motion.div
+            role="dialog"
+            aria-modal="true"
+            aria-label="2D 壁纸透视拆解台"
+            className="flex h-[88vh] w-full max-w-6xl flex-col overflow-hidden rounded-[22px] border border-base-300 bg-base-100 text-base-content shadow-2xl"
+            {...panelMotion}
+          >
         <header className="flex shrink-0 items-center justify-between gap-4 border-b border-base-300/70 px-6 py-4">
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary/14 text-primary">
@@ -291,6 +298,8 @@ export default function SceneLayerStudioDialog({
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <div
             ref={stageRef}
+            data-lens-surface="studio"
+            data-lens-checker={backdrop === 'checker' ? 'true' : undefined}
             className="relative flex min-w-0 flex-1 items-center justify-center overflow-hidden border-r border-base-300/70"
             style={{ ...stageStyle, cursor: zoom > 1 ? 'grab' : 'default' }}
             onPointerDown={event => {
@@ -681,11 +690,11 @@ export default function SceneLayerStudioDialog({
                 <span>发到 iPad</span>
               </button>
               <span className="wv-utility-island__divider" aria-hidden="true" />
-              <span className="tooltip tooltip-top" data-tip="推至 iPad 剪贴板">
+              <span className="tooltip tooltip-top inline-flex items-center" data-tip="推至 iPad 剪贴板">
                 <button
                   type="button"
                   aria-label="推至 iPad 剪贴板"
-                  className="wv-utility-island__btn w-7 px-0 text-primary"
+                  className="wv-utility-island__btn wv-utility-island__btn--icon text-primary"
                   disabled={!isNative || !manifest || visibleSet.size === 0}
                   onClick={() => onSendToTablet?.({
                     layerIndices: [...visibleSet],
@@ -694,7 +703,7 @@ export default function SceneLayerStudioDialog({
                     targetMode: 'clipboard',
                   })}
                 >
-                  <DeviceTablet size={13} weight="bold" />
+                  <DeviceTablet size={15} weight="bold" />
                 </button>
               </span>
             </div>
@@ -714,8 +723,10 @@ export default function SceneLayerStudioDialog({
             </button>
           </div>
         </footer>
-      </motion.div>
-    </div>,
+          </motion.div>
+        </motion.div>
+      ) : null}
+    </AnimatePresence>,
     document.body,
   )
 }

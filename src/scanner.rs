@@ -981,10 +981,23 @@ where
         }
     }
 
+    let aspect_bucket = |w: &WallpaperItem| -> i32 {
+        if let Some(res) = w.resolution.as_deref() {
+            let parts: Vec<&str> = res.split(['×', 'x', 'X']).collect();
+            if parts.len() == 2 {
+                if let (Ok(pw), Ok(ph)) = (parts[0].trim().parse::<f64>(), parts[1].trim().parse::<f64>()) {
+                    if pw > 0.0 && ph > 0.0 {
+                        return ((pw / ph) * 20.0).round() as i32;
+                    }
+                }
+            }
+        }
+        if w.item_type == "video" { 36 } else { 20 }
+    };
     items.sort_by(|a, b| {
-        a.title
-            .to_lowercase()
-            .cmp(&b.title.to_lowercase())
+        aspect_bucket(b)
+            .cmp(&aspect_bucket(a))
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
             .then_with(|| a.id.cmp(&b.id))
     });
 

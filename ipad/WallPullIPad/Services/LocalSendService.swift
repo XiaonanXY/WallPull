@@ -462,6 +462,12 @@ final class LocalSendRuntimeState: @unchecked Sendable {
 }
 
 @MainActor
+final class LocalSendTransferState: ObservableObject {
+    @Published var transferProgress: TransferProgressState? = nil
+    @Published var canCancelTransfer: Bool = false
+}
+
+@MainActor
 final class LocalSendService: ObservableObject {
     nonisolated static let wallpullMulticastIP = "239.255.77.88"
     nonisolated static let wallpullDefaultPort = 53417
@@ -472,8 +478,15 @@ final class LocalSendService: ObservableObject {
     @Published var peers: [LocalSendPeer] = []
     @Published var localIP: String = "未连接 Wi-Fi"
     @Published var listeningPort: Int = LocalSendService.wallpullDefaultPort
-    @Published var transferProgress: TransferProgressState? = nil
-    @Published var canCancelTransfer: Bool = false
+    let transferState = LocalSendTransferState()
+    var transferProgress: TransferProgressState? {
+        get { transferState.transferProgress }
+        set { transferState.transferProgress = newValue }
+    }
+    var canCancelTransfer: Bool {
+        get { transferState.canCancelTransfer }
+        set { transferState.canCancelTransfer = newValue }
+    }
     @Published var pcCatalog: [PCCatalogItem] = []
     @Published var isScanning: Bool = false
     @Published var isLoadingCatalog: Bool = false
@@ -500,6 +513,7 @@ final class LocalSendService: ObservableObject {
     private let pairPinKey = "wp_lan_pair_pin"
     private let trustedPeersKey = "wp_lan_trusted_peers"
     private var lastKnownEndpoints: [String] = []
+    private var peerHeartbeatMeta: [String: (lastSeen: Date, missed: Int)] = [:]
     private let transferCoordinator = StreamingDownloadCoordinator()
 
     private struct EnrichmentJob {
@@ -930,7 +944,8 @@ final class LocalSendService: ObservableObject {
         let byTitle = Dictionary(catalog.map { ($0.title, $0) }, uniquingKeysWith: { a, _ in a })
         let session = lanURLSession
 
-        for existing in vault.items {
+        let snapshot = vault.items
+        for existing in snapshot {
             if Task.isCancelled { return }
             while !activePullIDs.isEmpty && !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 250_000_000)
@@ -953,14 +968,15 @@ final class LocalSendService: ObservableObject {
             guard let pcItem = matchedPC else {
                 continue
             }
-            if existing.remoteID == nil {
-                vault.updateItemMetadata(id: existing.id) { $0.remoteID = pcItem.id }
-            }
-            if existing.contentRating == nil, let cr = pcItem.contentRating, !cr.isEmpty {
-                vault.updateItemMetadata(id: existing.id) { $0.contentRating = cr }
-            }
-            if pcItem.supportsStudio && existing.hasSceneLayers != true {
-                vault.updateItemMetadata(id: existing.id) { $0.hasSceneLayers = true }
+            let needRemoteID = existing.remoteID == nil
+            let needRating = existing.contentRating == nil && !(pcItem.contentRating?.isEmpty ?? true)
+            let needLayers = pcItem.supportsStudio && existing.hasSceneLayers != true
+            if needRemoteID || needRating || needLayers {
+                vault.updateItemMetadata(id: existing.id) {
+                    if needRemoteID { $0.remoteID = pcItem.id }
+                    if needRating { $0.contentRating = pcItem.contentRating }
+                    if needLayers { $0.hasSceneLayers = true }
+                }
             }
             if pcItem.isVideo && existing.previewVideoFileName == nil {
                 if let prevName = await Self.downloadPreviewVideo(for: pcItem, localItemID: existing.id, peer: peer, previewsDir: vault.previewsDir, session: session, token: authToken(for: peer)) {
@@ -1203,32 +1219,38 @@ final class LocalSendService: ObservableObject {
             handleUnauthorizedPeer(peer)
             return nil
         }
-        guard http.statusCode == 200,
-              let dto = try? JSONDecoder().decode(OfflineBundleResponseDTO.self, from: data) else {
+        guard http.statusCode == 200 else {
             return nil
         }
         touchPeerAlive(fingerprint: peer.fingerprint)
-        var layers: [OfflineStudioGroupLayer] = []
-        var pngMap: [String: Data] = [:]
-        for (idx, g) in dto.groups.enumerated() {
-            guard let png = Data(base64Encoded: g.pngBase64) else { continue }
-            let fileName = "grp_\(idx).png"
-            pngMap[fileName] = png
-            layers.append(OfflineStudioGroupLayer(
-                key: g.key,
-                title: g.title,
-                role: g.role,
-                defaultVisible: g.defaultVisible,
-                pngFileName: fileName
-            ))
-        }
-        guard !layers.isEmpty else { return nil }
-        let bundle = OfflineStudioBundle(
-            canvasWidth: dto.manifest.canvasWidth,
-            canvasHeight: dto.manifest.canvasHeight,
-            groups: layers
-        )
-        vault.saveOfflineStudioBundle(bundle, groupImages: pngMap, for: localItemID)
+        let decodedBundle = await Task.detached(priority: .userInitiated) { () -> (OfflineStudioBundle, [String: Data])? in
+            guard let dto = try? JSONDecoder().decode(OfflineBundleResponseDTO.self, from: data) else {
+                return nil
+            }
+            var layers: [OfflineStudioGroupLayer] = []
+            var pngMap: [String: Data] = [:]
+            for (idx, g) in dto.groups.enumerated() {
+                guard let png = Data(base64Encoded: g.pngBase64) else { continue }
+                let fileName = "grp_\(idx).png"
+                pngMap[fileName] = png
+                layers.append(OfflineStudioGroupLayer(
+                    key: g.key,
+                    title: g.title,
+                    role: g.role,
+                    defaultVisible: g.defaultVisible,
+                    pngFileName: fileName
+                ))
+            }
+            guard !layers.isEmpty else { return nil }
+            let bundle = OfflineStudioBundle(
+                canvasWidth: dto.manifest.canvasWidth,
+                canvasHeight: dto.manifest.canvasHeight,
+                groups: layers
+            )
+            return (bundle, pngMap)
+        }.value
+        guard let (bundle, pngMap) = decodedBundle else { return nil }
+        await vault.saveOfflineStudioBundleAsync(bundle, groupImages: pngMap, for: localItemID)
         return bundle
     }
 
@@ -1840,6 +1862,7 @@ final class LocalSendService: ObservableObject {
 
     private func rememberEndpoint(scheme: String, ip: String, port: Int) {
         let ep = "\(scheme)://\(ip):\(port)"
+        if lastKnownEndpoints.first == ep { return }
         lastKnownEndpoints.removeAll { $0 == ep }
         lastKnownEndpoints.insert(ep, at: 0)
         if lastKnownEndpoints.count > 6 {
@@ -1849,25 +1872,20 @@ final class LocalSendService: ObservableObject {
     }
 
     func touchPeerAlive(fingerprint: String) {
-        let now = Date()
-        if let idx = peers.firstIndex(where: { $0.fingerprint == fingerprint }),
-           now.timeIntervalSince(peers[idx].lastSeen) >= 8.0 || peers[idx].missedHeartbeats > 0 {
-            peers[idx].lastSeen = now
-            peers[idx].missedHeartbeats = 0
-        }
+        peerHeartbeatMeta[fingerprint] = (Date(), 0)
     }
 
     private func touchPeerAliveByIP(_ ip: String) {
         let now = Date()
-        for idx in peers.indices where peers[idx].ip == ip && (now.timeIntervalSince(peers[idx].lastSeen) >= 8.0 || peers[idx].missedHeartbeats > 0) {
-            peers[idx].lastSeen = now
-            peers[idx].missedHeartbeats = 0
+        for peer in peers where peer.ip == ip {
+            peerHeartbeatMeta[peer.fingerprint] = (now, 0)
         }
     }
 
     private func upsertPeer(_ peer: LocalSendPeer, authVerified: Bool = false) {
         var normalized = peer
-        normalized.lastSeen = Date()
+        let now = Date()
+        normalized.lastSeen = now
         normalized.missedHeartbeats = 0
         if !authVerified,
            runtime.isTrustedFingerprint(normalized.fingerprint),
@@ -1875,19 +1893,40 @@ final class LocalSendService: ObservableObject {
            existing.ip != normalized.ip || existing.port != normalized.port {
             return
         }
+        peerHeartbeatMeta[normalized.fingerprint] = (now, 0)
         rememberEndpoint(scheme: normalized.scheme, ip: normalized.ip, port: normalized.port)
-        peers.removeAll { existing in
+
+        // Fast-path: if topology & visible metadata are unchanged, skip mutating @Published peers
+        // so 6s heartbeat beacons never trigger whole-gallery SwiftUI redraws.
+        let hasCollision = peers.contains { existing in
             existing.ip == normalized.ip && existing.port == normalized.port && existing.fingerprint != normalized.fingerprint
         }
-        if let idx = peers.firstIndex(where: { $0.fingerprint == normalized.fingerprint }) {
-            peers[idx] = normalized
-        } else {
-            peers.append(normalized)
+        if !hasCollision,
+           let existing = peers.first(where: { $0.fingerprint == normalized.fingerprint }),
+           existing.alias == normalized.alias,
+           existing.deviceModel == normalized.deviceModel,
+           existing.deviceType == normalized.deviceType,
+           existing.ip == normalized.ip,
+           existing.port == normalized.port,
+           existing.scheme == normalized.scheme,
+           existing.supportsWallPullCatalog == normalized.supportsWallPullCatalog {
+            return
         }
-        peers.sort {
+
+        var updated = peers
+        updated.removeAll { existing in
+            existing.ip == normalized.ip && existing.port == normalized.port && existing.fingerprint != normalized.fingerprint
+        }
+        if let idx = updated.firstIndex(where: { $0.fingerprint == normalized.fingerprint }) {
+            updated[idx] = normalized
+        } else {
+            updated.append(normalized)
+        }
+        updated.sort {
             if $0.isWallPullPC != $1.isWallPullPC { return $0.isWallPullPC }
             return $0.alias.localizedCaseInsensitiveCompare($1.alias) == .orderedAscending
         }
+        peers = updated
     }
 
     private func heartbeatPeersAndEndpoints() async {
@@ -1962,10 +2001,11 @@ final class LocalSendService: ObservableObject {
             }
         }
 
-        for idx in peers.indices {
-            let epKey = "\(peers[idx].scheme)://\(peers[idx].ip):\(peers[idx].port)"
+        for peer in peers {
+            let epKey = "\(peer.scheme)://\(peer.ip):\(peer.port)"
             if !succeededKeys.contains(epKey) && failedKeys.contains(epKey) {
-                peers[idx].missedHeartbeats += 1
+                let prev = peerHeartbeatMeta[peer.fingerprint] ?? (peer.lastSeen, peer.missedHeartbeats)
+                peerHeartbeatMeta[peer.fingerprint] = (prev.lastSeen, prev.missed + 1)
             }
         }
         pruneStalePeers()
@@ -1973,11 +2013,19 @@ final class LocalSendService: ObservableObject {
 
     private func pruneStalePeers() {
         let now = Date()
-        peers.removeAll { peer in
-            let age = now.timeIntervalSince(peer.lastSeen)
-            if age > 120 { return true }
-            return peer.missedHeartbeats >= 3 && age > 25
+        let staleFingerprints = Set(peers.compactMap { peer -> String? in
+            let meta = peerHeartbeatMeta[peer.fingerprint] ?? (peer.lastSeen, peer.missedHeartbeats)
+            let age = now.timeIntervalSince(meta.lastSeen)
+            if age > 120 || (meta.missed >= 3 && age > 25) {
+                return peer.fingerprint
+            }
+            return nil
+        })
+        guard !staleFingerprints.isEmpty else { return }
+        for fp in staleFingerprints {
+            peerHeartbeatMeta.removeValue(forKey: fp)
         }
+        peers.removeAll { staleFingerprints.contains($0.fingerprint) }
     }
 
     // MARK: - POSIX UDP Multicast (239.255.77.88:53417 dedicated WallPull channel)

@@ -9,12 +9,31 @@ import UniformTypeIdentifiers
 
 final class RetinaThumbnailCache: @unchecked Sendable {
     static let shared = RetinaThumbnailCache()
-    private let cache: NSCache<NSString, UIImage> = {
+    private let cache: NSCache<NSString, UIImage>
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    private init() {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 360
-        c.totalCostLimit = 240 * 1024 * 1024
-        return c
-    }()
+        let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+        if ramGB <= 4.5 {
+            c.countLimit = 200
+            c.totalCostLimit = 110 * 1024 * 1024
+        } else if ramGB <= 6.5 {
+            c.countLimit = 280
+            c.totalCostLimit = 160 * 1024 * 1024
+        } else {
+            c.countLimit = 360
+            c.totalCostLimit = 220 * 1024 * 1024
+        }
+        self.cache = c
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.removeAll()
+        }
+    }
 
     func image(forKey key: String) -> UIImage? {
         cache.object(forKey: key as NSString)
@@ -31,6 +50,42 @@ final class RetinaThumbnailCache: @unchecked Sendable {
 
     func removeAll() {
         cache.removeAllObjects()
+    }
+}
+
+private final class CatalogSaveCoalescer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.wallpull.ipad.catalog.save", qos: .utility)
+    private let lock = NSLock()
+    private var latestVersion: Int = 0
+
+    func enqueue(snapshot: [VaultItem], targetURL: URL, backupURL: URL) {
+        lock.lock()
+        latestVersion += 1
+        let version = latestVersion
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let current = self.latestVersion
+            self.lock.unlock()
+            guard version == current else { return }
+
+            let enc = JSONEncoder()
+            if let data = try? enc.encode(snapshot) {
+                if FileManager.default.fileExists(atPath: targetURL.path),
+                   let curSize = (try? FileManager.default.attributesOfItem(atPath: targetURL.path)[.size] as? NSNumber)?.int64Value,
+                   curSize > 2 {
+                    let tmpBak = backupURL.appendingPathExtension("tmp")
+                    try? FileManager.default.removeItem(at: tmpBak)
+                    if (try? FileManager.default.copyItem(at: targetURL, to: tmpBak)) != nil {
+                        try? FileManager.default.removeItem(at: backupURL)
+                        try? FileManager.default.moveItem(at: tmpBak, to: backupURL)
+                    }
+                }
+                try? data.write(to: targetURL, options: [.atomic])
+            }
+        }
     }
 }
 
@@ -118,8 +173,8 @@ final class LocalVaultStore: ObservableObject {
     @Published var searchText: String = "" {
         didSet { recomputeFilteredItems() }
     }
-    @Published private(set) var cachedFilteredItems: [VaultItem] = []
-    @Published private(set) var cachedWaterfallColumns: [[VaultItem]] = []
+    private(set) var cachedFilteredItems: [VaultItem] = []
+    private(set) var cachedWaterfallColumns: [[VaultItem]] = []
     @Published var columnsCount: Int {
         didSet {
             UserDefaults.standard.set(columnsCount, forKey: "wp_columns_count")
@@ -133,8 +188,12 @@ final class LocalVaultStore: ObservableObject {
     @Published var appearanceModeRaw: String {
         didSet { UserDefaults.standard.set(appearanceModeRaw, forKey: "wp_appearance_mode") }
     }
+    @Published var statusBarAppearanceModeRaw: String
     @Published var accentHex: String {
-        didSet { UserDefaults.standard.set(accentHex, forKey: "wp_accent_hex") }
+        didSet {
+            cachedAccentColor = Color(hex: accentHex)
+            UserDefaults.standard.set(accentHex, forKey: "wp_accent_hex")
+        }
     }
     @Published var clipboardHapticEnabled: Bool {
         didSet { UserDefaults.standard.set(clipboardHapticEnabled, forKey: "wp_clipboard_haptic") }
@@ -220,14 +279,28 @@ final class LocalVaultStore: ObservableObject {
 
     private var toastDismissTask: Task<Void, Never>? = nil
     private var debouncedSaveTask: Task<Void, Never>? = nil
+    private var thumbMigrationTask: Task<Void, Never>? = nil
+    private var videoPreviewMigrationTask: Task<Void, Never>? = nil
     private var remoteIDSet: Set<String> = []
+    private var remoteIDIndex: [String: VaultItem] = [:]
+    private var sha256Index: [String: VaultItem] = [:]
     private var legacyCatalogSignatures: Set<String> = []
+    private var cachedAccentColor: Color = Color(hex: "#7C3AED")
+    private var cachedTotalStorageBytes: Int64 = 0
+    private var cachedHasAnyMusic: Bool = false
+    private var cachedColorBucketCounts: [ColorBucketKind: Int] = [:]
+    private var isBatchUpdatingFilters: Bool = false
     private var catalogLoadFailed: Bool = false
-    private let catalogSaveQueue = DispatchQueue(label: "com.wallpull.ipad.catalog.save", qos: .utility)
+    private let catalogSaveCoalescer = CatalogSaveCoalescer()
 
     var appearanceMode: AppearanceMode {
         get { AppearanceMode(rawValue: appearanceModeRaw) ?? .system }
         set { appearanceModeRaw = newValue.rawValue }
+    }
+
+    var statusBarAppearanceMode: AppearanceMode {
+        get { AppearanceMode(rawValue: statusBarAppearanceModeRaw) ?? .system }
+        set { statusBarAppearanceModeRaw = newValue.rawValue }
     }
 
     var cardAspectMode: CardAspectMode {
@@ -236,15 +309,15 @@ final class LocalVaultStore: ObservableObject {
     }
 
     var accentColor: Color {
-        Color(hex: accentHex)
+        cachedAccentColor
     }
 
     var totalStorageBytes: Int64 {
-        items.reduce(0) { $0 + max(0, $1.fileSize) }
+        cachedTotalStorageBytes
     }
 
     var hasAnyMusic: Bool {
-        items.contains { $0.hasMusic }
+        cachedHasAnyMusic
     }
 
     var activeFilterCount: Int {
@@ -258,11 +331,14 @@ final class LocalVaultStore: ObservableObject {
     }
 
     func resetAllFilters() {
+        isBatchUpdatingFilters = true
         ratingFilter = .all
         specFilter = .all
         colorFilter = nil
         searchText = ""
         sortMode = .newest
+        isBatchUpdatingFilters = false
+        recomputeFilteredItems()
     }
 
     init() {
@@ -275,8 +351,12 @@ final class LocalVaultStore: ObservableObject {
         let savedCols = ud.integer(forKey: "wp_columns_count")
         self.columnsCount = (2...6).contains(savedCols) ? savedCols : 3
 
-        self.appearanceModeRaw = ud.string(forKey: "wp_appearance_mode") ?? AppearanceMode.system.rawValue
-        self.accentHex = ud.string(forKey: "wp_accent_hex") ?? "#7C3AED"
+        let initialAppearanceRaw = ud.string(forKey: "wp_appearance_mode") ?? AppearanceMode.system.rawValue
+        self.appearanceModeRaw = initialAppearanceRaw
+        self.statusBarAppearanceModeRaw = initialAppearanceRaw
+        let savedAccent = ud.string(forKey: "wp_accent_hex") ?? "#7C3AED"
+        self.accentHex = savedAccent
+        self.cachedAccentColor = Color(hex: savedAccent)
         self.clipboardHapticEnabled = ud.object(forKey: "wp_clipboard_haptic") == nil ? true : ud.bool(forKey: "wp_clipboard_haptic")
         self.deviceAlias = ud.string(forKey: "wp_device_alias") ?? "WallPull iPad"
         self.showCardCaptions = ud.object(forKey: "wp_show_card_captions") == nil ? true : ud.bool(forKey: "wp_show_card_captions")
@@ -352,13 +432,36 @@ final class LocalVaultStore: ObservableObject {
             try? encoded.write(to: dir.appendingPathComponent("bundle.json"), options: [.atomic])
         }
         if let idx = items.firstIndex(where: { $0.id == itemId }) {
-            items[idx].hasOfflineStudioBundle = true
-            items[idx].hasSceneLayers = true
-            saveCatalog()
+            var updated = items
+            updated[idx].hasOfflineStudioBundle = true
+            updated[idx].hasSceneLayers = true
+            items = updated
+            saveCatalogDebounced()
         }
     }
 
-    private func matchesBaseFilters(_ item: VaultItem, ignoreColor: Bool = false) -> Bool {
+    func saveOfflineStudioBundleAsync(_ bundle: OfflineStudioBundle, groupImages: [String: Data], for itemId: String) async {
+        guard items.contains(where: { $0.id == itemId }) else { return }
+        let dir = studioItemDir(for: itemId)
+        await Task.detached(priority: .userInitiated) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            for (fileName, pngData) in groupImages {
+                try? pngData.write(to: dir.appendingPathComponent(fileName), options: [.atomic])
+            }
+            if let encoded = try? JSONEncoder().encode(bundle) {
+                try? encoded.write(to: dir.appendingPathComponent("bundle.json"), options: [.atomic])
+            }
+        }.value
+        if let idx = items.firstIndex(where: { $0.id == itemId }) {
+            var updated = items
+            updated[idx].hasOfflineStudioBundle = true
+            updated[idx].hasSceneLayers = true
+            items = updated
+            saveCatalogDebounced()
+        }
+    }
+
+    private func matchesBaseFilters(_ item: VaultItem, normalizedQuery: String, ignoreColor: Bool = false) -> Bool {
         switch categoryFilter {
         case .all: break
         case .image:
@@ -397,22 +500,14 @@ final class LocalVaultStore: ObservableObject {
             return false
         }
 
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !q.isEmpty && !item.title.lowercased().contains(q) && !item.fileName.lowercased().contains(q) {
+        if !normalizedQuery.isEmpty && !item.title.lowercased().contains(normalizedQuery) && !item.fileName.lowercased().contains(normalizedQuery) {
             return false
         }
         return true
     }
 
     func colorBucketCounts() -> [ColorBucketKind: Int] {
-        var counts: [ColorBucketKind: Int] = [:]
-        for b in ColorBucketKind.allCases { counts[b] = 0 }
-        for item in items where matchesBaseFilters(item, ignoreColor: true) {
-            if let raw = item.colorBucket, let b = ColorBucketKind(rawValue: raw) {
-                counts[b, default: 0] += 1
-            }
-        }
-        return counts
+        cachedColorBucketCounts
     }
 
     var filteredItems: [VaultItem] {
@@ -420,7 +515,26 @@ final class LocalVaultStore: ObservableObject {
     }
 
     private func recomputeFilteredItems() {
-        let base = items.filter { matchesBaseFilters($0, ignoreColor: false) }
+        guard !isBatchUpdatingFilters else { return }
+        let normalizedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var counts: [ColorBucketKind: Int] = [:]
+        for b in ColorBucketKind.allCases { counts[b] = 0 }
+        var base: [VaultItem] = []
+        base.reserveCapacity(items.count)
+        let activeColorRaw = colorFilter?.rawValue
+
+        for item in items {
+            if matchesBaseFilters(item, normalizedQuery: normalizedQuery, ignoreColor: true) {
+                if let raw = item.colorBucket, let b = ColorBucketKind(rawValue: raw) {
+                    counts[b, default: 0] += 1
+                }
+                if activeColorRaw == nil || item.colorBucket == activeColorRaw {
+                    base.append(item)
+                }
+            }
+        }
+        cachedColorBucketCounts = counts
+
         let ordered: [VaultItem]
         switch sortMode {
         case .newest:
@@ -485,17 +599,32 @@ final class LocalVaultStore: ObservableObject {
 
     private func rebuildRemoteIDSet() {
         var ids: Set<String> = []
+        var byRemote: [String: VaultItem] = [:]
+        var bySha: [String: VaultItem] = [:]
         var legacy: Set<String> = []
+        var totalBytes: Int64 = 0
+        var anyMusic = false
         ids.reserveCapacity(items.count)
+        byRemote.reserveCapacity(items.count)
         for item in items {
+            totalBytes += max(0, item.fileSize)
+            if !anyMusic && item.hasMusic { anyMusic = true }
             if let rid = item.remoteID, !rid.isEmpty {
                 ids.insert(rid)
+                if byRemote[rid] == nil { byRemote[rid] = item }
             } else {
                 legacy.insert("\(item.title)|\(item.mediaType.rawValue)|\(item.fileSize)")
             }
+            if let hash = item.sha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !hash.isEmpty {
+                if bySha[hash] == nil { bySha[hash] = item }
+            }
         }
         remoteIDSet = ids
+        remoteIDIndex = byRemote
+        sha256Index = bySha
         legacyCatalogSignatures = legacy
+        cachedTotalStorageBytes = totalBytes
+        cachedHasAnyMusic = anyMusic
     }
 
     func loadCatalog() {
@@ -536,25 +665,7 @@ final class LocalVaultStore: ObservableObject {
         if !items.isEmpty {
             catalogLoadFailed = false
         }
-        let snapshot = items
-        let targetURL = catalogURL
-        let backupURL = catalogBackupURL
-        catalogSaveQueue.async {
-            let enc = JSONEncoder()
-            if let data = try? enc.encode(snapshot) {
-                if FileManager.default.fileExists(atPath: targetURL.path),
-                   let curSize = (try? FileManager.default.attributesOfItem(atPath: targetURL.path)[.size] as? NSNumber)?.int64Value,
-                   curSize > 2 {
-                    let tmpBak = backupURL.appendingPathExtension("tmp")
-                    try? FileManager.default.removeItem(at: tmpBak)
-                    if (try? FileManager.default.copyItem(at: targetURL, to: tmpBak)) != nil {
-                        try? FileManager.default.removeItem(at: backupURL)
-                        try? FileManager.default.moveItem(at: tmpBak, to: backupURL)
-                    }
-                }
-                try? data.write(to: targetURL, options: [.atomic])
-            }
-        }
+        catalogSaveCoalescer.enqueue(snapshot: items, targetURL: catalogURL, backupURL: catalogBackupURL)
     }
 
     func hasImportedCatalogItem(_ pcItem: PCCatalogItem) -> Bool {
@@ -567,13 +678,13 @@ final class LocalVaultStore: ObservableObject {
     func findDuplicate(sha256: String?, remoteID: String?, isCutoutHint: Bool = false) -> VaultItem? {
         if !isCutoutHint,
            let rid = remoteID,
-           let existing = items.first(where: { $0.remoteID == rid }),
+           let existing = remoteIDIndex[rid],
            FileManager.default.fileExists(atPath: mediaURL(for: existing).path) {
             return existing
         }
         if let hash = sha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !hash.isEmpty,
-           let existing = items.first(where: { $0.sha256?.lowercased() == hash }),
+           let existing = sha256Index[hash],
            FileManager.default.fileExists(atPath: mediaURL(for: existing).path) {
             return existing
         }
@@ -635,16 +746,29 @@ final class LocalVaultStore: ObservableObject {
 
     func commitBatch(_ newItems: [VaultItem]) {
         guard !newItems.isEmpty else { return }
-        var appended = false
-        for item in newItems.reversed() {
-            if findDuplicate(sha256: item.sha256, remoteID: item.remoteID) == nil {
-                newlyLandedIDs.insert(item.id)
-                items.insert(item, at: 0)
-                appended = true
+        var toPrepend: [VaultItem] = []
+        var seenRemote = remoteIDSet
+        var seenSha = Set(sha256Index.keys)
+        var landed: Set<String> = []
+        for item in newItems {
+            let dupRemote = item.remoteID.map { seenRemote.contains($0) } ?? false
+            let normSha = item.sha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let dupSha = normSha.map { !$0.isEmpty && seenSha.contains($0) } ?? false
+            if !dupRemote && !dupSha {
+                toPrepend.append(item)
+                landed.insert(item.id)
+                if let rid = item.remoteID, !rid.isEmpty { seenRemote.insert(rid) }
+                if let sha = normSha, !sha.isEmpty { seenSha.insert(sha) }
             }
         }
-        if appended {
+        if !toPrepend.isEmpty {
+            newlyLandedIDs.formUnion(landed)
+            items = toPrepend + items
             saveCatalog()
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                self?.newlyLandedIDs.subtract(landed)
+            }
         }
     }
 
@@ -684,10 +808,14 @@ final class LocalVaultStore: ObservableObject {
         if !isOpaqueName {
             return stem
         }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "MM-dd HH:mm"
-        let stamp = formatter.string(from: now)
+        let comps = Calendar.current.dateComponents([.month, .day, .hour, .minute], from: now)
+        let stamp = String(
+            format: "%02d-%02d %02d:%02d",
+            comps.month ?? 1,
+            comps.day ?? 1,
+            comps.hour ?? 0,
+            comps.minute ?? 0
+        )
         let prefix: String
         if sourceDevice == "系统相册" {
             prefix = (mediaType == .video) ? "相册视频" : "相册壁纸"
@@ -752,8 +880,9 @@ final class LocalVaultStore: ObservableObject {
     ) async -> VaultItem? {
         if let existing = findDuplicate(sha256: sha256, remoteID: remoteID, isCutoutHint: isCutoutHint) {
             if hasSceneLayers && existing.hasSceneLayers != true {
-                updateItemMetadata(id: existing.id) { $0.hasSceneLayers = true }
-                flushCatalogSaveNow()
+                updateItemMetadata(id: existing.id) {
+                    $0.hasSceneLayers = true
+                }
             }
             return existing
         }
@@ -814,7 +943,6 @@ final class LocalVaultStore: ObservableObject {
             visualFingerprint: nil
         )
         insertStreamedItem(item)
-        flushCatalogSaveNow()
 
         if item.mediaType == .video && previewVideoFileName == nil {
             let pDir = previewsDir
@@ -823,7 +951,6 @@ final class LocalVaultStore: ObservableObject {
                 if let clipName = await Self.generateLightweightVideoPreview(srcURL: mURL, id: id, previewsDir: pDir) {
                     await MainActor.run { [weak self] in
                         self?.updateItemMetadata(id: id) { $0.previewVideoFileName = clipName }
-                        self?.flushCatalogSaveNow()
                     }
                 }
             }
@@ -1030,7 +1157,8 @@ final class LocalVaultStore: ObservableObject {
         let snapshot = items
         let mDir = mediaDir
         let tDir = thumbsDir
-        Task.detached(priority: .utility) { [weak self] in
+        thumbMigrationTask?.cancel()
+        thumbMigrationTask = Task.detached(priority: .utility) { [weak self] in
             var updatedMap: [String: (String?, String?)] = [:]
             for item in snapshot {
                 let srcURL = mDir.appendingPathComponent(item.fileName)
@@ -1079,14 +1207,19 @@ final class LocalVaultStore: ObservableObject {
             }
             let finalUpdatedMap = updatedMap
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 RetinaThumbnailCache.shared.removeAll()
-                for idx in self.items.indices {
-                    let iid = self.items[idx].id
+                var updated = self.items
+                var changed = false
+                for idx in updated.indices {
+                    let iid = updated[idx].id
                     if let upd = finalUpdatedMap[iid] {
-                        if let t = upd.0 { self.items[idx].thumbFileName = t }
-                        if let b = upd.1 { self.items[idx].colorBucket = b }
+                        if let t = upd.0 { updated[idx].thumbFileName = t; changed = true }
+                        if let b = upd.1 { updated[idx].colorBucket = b; changed = true }
                     }
+                }
+                if changed {
+                    self.items = updated
                 }
                 self.saveCatalog()
                 self.thumbRevision += 1
@@ -1107,14 +1240,16 @@ final class LocalVaultStore: ObservableObject {
             for f in existingFiles where !f.lastPathComponent.hasSuffix("_prev_hd.mp4") {
                 try? FileManager.default.removeItem(at: f)
             }
+            var updated = items
             var mutated = false
-            for idx in items.indices where items[idx].mediaType == .video {
-                if let pv = items[idx].previewVideoFileName, !pv.hasSuffix("_prev_hd.mp4") {
-                    items[idx].previewVideoFileName = nil
+            for idx in updated.indices where updated[idx].mediaType == .video {
+                if let pv = updated[idx].previewVideoFileName, !pv.hasSuffix("_prev_hd.mp4") {
+                    updated[idx].previewVideoFileName = nil
                     mutated = true
                 }
             }
             if mutated {
+                items = updated
                 saveCatalog()
             }
             UserDefaults.standard.set(4, forKey: "wp_preview_video_schema")
@@ -1122,56 +1257,27 @@ final class LocalVaultStore: ObservableObject {
 
         let snapshot = items.filter { item in
             guard item.mediaType == .video else { return false }
+            if let pv = item.previewVideoFileName,
+               pv.hasSuffix("_prev_hd.mp4"),
+               FileManager.default.fileExists(atPath: pDir.appendingPathComponent(pv).path) {
+                return false
+            }
             return FileManager.default.fileExists(atPath: mDir.appendingPathComponent(item.fileName).path)
         }
         guard !snapshot.isEmpty else { return }
 
-        Task.detached(priority: .utility) { [weak self] in
+        videoPreviewMigrationTask?.cancel()
+        videoPreviewMigrationTask = Task.detached(priority: .utility) { [weak self] in
             for item in snapshot {
-                var needsRegen = false
-                if let pv = item.previewVideoFileName {
-                    let pvURL = pDir.appendingPathComponent(pv)
-                    if !FileManager.default.fileExists(atPath: pvURL.path) {
-                        needsRegen = true
-                    } else {
-                        let asset = AVURLAsset(url: pvURL)
-                        if let track = asset.tracks(withMediaType: .video).first {
-                            let transformed = track.naturalSize.applying(track.preferredTransform)
-                            let pw = abs(transformed.width)
-                            let ph = abs(transformed.height)
-                            let lowRes: Bool
-                            if item.width > 0 && item.height > 0 {
-                                let scale = min(1280.0 / Double(item.width), 720.0 / Double(item.height))
-                                let expLong = scale < 1.0 ? Double(max(item.width, item.height)) * scale : Double(max(item.width, item.height))
-                                lowRes = max(pw, ph) < CGFloat(expLong * 0.78)
-                            } else {
-                                lowRes = false
-                            }
-                            let badRatio = (item.width > 0 && item.height > 0 && pw > 1 && ph > 1)
-                                ? abs((pw / ph) - item.aspectRatio) > 0.16
-                                : false
-                            if lowRes || badRatio {
-                                needsRegen = true
-                                try? FileManager.default.removeItem(at: pvURL)
-                            }
-                        } else {
-                            needsRegen = true
-                            try? FileManager.default.removeItem(at: pvURL)
-                        }
-                    }
-                } else {
-                    needsRegen = true
-                }
-                if needsRegen {
-                    let srcURL = mDir.appendingPathComponent(item.fileName)
-                    if let clipName = await Self.generateLightweightVideoPreview(srcURL: srcURL, id: item.id, previewsDir: pDir) {
-                        let itemId = item.id
-                        await MainActor.run { [weak self] in
-                            guard let self else { return }
-                            if let idx = self.items.firstIndex(where: { $0.id == itemId }) {
-                                self.items[idx].previewVideoFileName = clipName
-                                self.saveCatalogDebounced()
-                            }
+                if Task.isCancelled { return }
+                let srcURL = mDir.appendingPathComponent(item.fileName)
+                if let clipName = await Self.generateLightweightVideoPreview(srcURL: srcURL, id: item.id, previewsDir: pDir) {
+                    let itemId = item.id
+                    await MainActor.run { [weak self] in
+                        guard let self, !Task.isCancelled else { return }
+                        if let idx = self.items.firstIndex(where: { $0.id == itemId }) {
+                            self.items[idx].previewVideoFileName = clipName
+                            self.saveCatalogDebounced()
                         }
                     }
                 }
@@ -1187,14 +1293,16 @@ final class LocalVaultStore: ObservableObject {
     }
 
     func setFavorite(ids: Set<String>, favorite: Bool) {
+        var updated = items
         var changed = false
-        for idx in items.indices where ids.contains(items[idx].id) {
-            if items[idx].isFavorite != favorite {
-                items[idx].isFavorite = favorite
+        for idx in updated.indices where ids.contains(updated[idx].id) {
+            if updated[idx].isFavorite != favorite {
+                updated[idx].isFavorite = favorite
                 changed = true
             }
         }
         if changed {
+            items = updated
             saveCatalog()
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             showToast(favorite ? "已批量设为喜欢" : "已取消所选喜欢标记")
@@ -1203,26 +1311,37 @@ final class LocalVaultStore: ObservableObject {
 
     func deleteItems(ids: Set<String>) {
         let toDelete = items.filter { ids.contains($0.id) }
+        var urlsToRemove: [URL] = []
+        urlsToRemove.reserveCapacity(toDelete.count * 3)
         for item in toDelete {
-            try? FileManager.default.removeItem(at: mediaURL(for: item))
+            urlsToRemove.append(mediaURL(for: item))
             for extra in item.additionalFiles ?? [] {
-                try? FileManager.default.removeItem(at: mediaDir.appendingPathComponent(extra))
+                urlsToRemove.append(mediaDir.appendingPathComponent(extra))
             }
             if let t = thumbURL(for: item) {
-                try? FileManager.default.removeItem(at: t)
+                urlsToRemove.append(t)
             }
             if let pv = item.previewVideoFileName {
-                try? FileManager.default.removeItem(at: previewsDir.appendingPathComponent(pv))
+                urlsToRemove.append(previewsDir.appendingPathComponent(pv))
             }
             for track in item.audioTracks ?? [] {
-                try? FileManager.default.removeItem(at: audioURL(for: track))
+                urlsToRemove.append(audioURL(for: track))
             }
-            try? FileManager.default.removeItem(at: studioItemDir(for: item.id))
+            urlsToRemove.append(studioItemDir(for: item.id))
         }
         items.removeAll { ids.contains($0.id) }
         saveCatalog()
         onItemsDeleted?(ids)
         UINotificationFeedbackGenerator().notificationOccurred(.success)
+        if !urlsToRemove.isEmpty {
+            let targets = urlsToRemove
+            Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                for url in targets {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
     }
 
     func copyLosslessToClipboard(item: VaultItem, variantIndex: Int = 0) {
@@ -1279,13 +1398,19 @@ final class LocalVaultStore: ObservableObject {
         _ image: UIImage,
         toastMessage: String = "已无损复制透明立绘到剪贴板，切去微信直接粘贴"
     ) {
-        guard let png = image.pngData() else {
-            showToast("编码透明 PNG 失败", isError: true)
-            return
+        Task { [weak self] in
+            let png = await Task.detached(priority: .userInitiated) {
+                image.pngData()
+            }.value
+            guard let self else { return }
+            guard let png else {
+                self.showToast("编码透明 PNG 失败", isError: true)
+                return
+            }
+            UIPasteboard.general.setItems([[UTType.png.identifier: png]])
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            self.showToast(toastMessage)
         }
-        UIPasteboard.general.setItems([[UTType.png.identifier: png]])
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-        showToast(toastMessage)
     }
 
     func copyIncomingBytesToClipboard(_ data: Data, fileName: String, senderAlias: String) {
@@ -1312,10 +1437,13 @@ final class LocalVaultStore: ObservableObject {
         sourceDevice: String = "透视拆解台",
         toastMessage: String = "已将拆图成品收入离线壁纸库"
     ) async -> VaultItem? {
-        guard let png = image.pngData() else { return nil }
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("wp_studio_\(UUID().uuidString).png")
+        let wrote = await Task.detached(priority: .userInitiated) { () -> Bool in
+            guard let png = image.pngData() else { return false }
+            return (try? png.write(to: tmp, options: [.atomic])) != nil
+        }.value
+        guard wrote else { return nil }
         defer { try? FileManager.default.removeItem(at: tmp) }
-        guard (try? png.write(to: tmp, options: [.atomic])) != nil else { return nil }
         let created = await importFile(
             from: tmp,
             suggestedFileName: "\(title).png",
@@ -1371,7 +1499,10 @@ final class LocalVaultStore: ObservableObject {
             showToast("请在系统设置中允许 WallPull 访问「照片」", isError: true)
             return
         }
-        guard let png = image.pngData() else {
+        let png = await Task.detached(priority: .userInitiated) {
+            image.pngData()
+        }.value
+        guard let png else {
             showToast("导出图片编码失败", isError: true)
             return
         }
@@ -1388,21 +1519,36 @@ final class LocalVaultStore: ObservableObject {
     }
 
     func clearThumbCache() {
+        thumbMigrationTask?.cancel()
+        videoPreviewMigrationTask?.cancel()
         RetinaThumbnailCache.shared.removeAll()
         PCThumbnailCache.shared.clearAll()
-        let prevFiles = (try? FileManager.default.contentsOfDirectory(at: previewsDir, includingPropertiesForKeys: nil)) ?? []
-        for f in prevFiles {
-            try? FileManager.default.removeItem(at: f)
+        var updated = items
+        var changed = false
+        for idx in updated.indices where updated[idx].mediaType == .video {
+            if updated[idx].previewVideoFileName != nil {
+                updated[idx].previewVideoFileName = nil
+                changed = true
+            }
         }
-        for idx in items.indices where items[idx].mediaType == .video {
-            items[idx].previewVideoFileName = nil
+        if changed {
+            items = updated
         }
         saveCatalog()
         UserDefaults.standard.set(0, forKey: "wp_thumb_schema")
         UserDefaults.standard.set(0, forKey: "wp_preview_video_schema")
         showToast("正在后台重新生成高清 Retina 缩略图与视频轻量预览流…")
-        migrateRetinaThumbnailsIfNeeded(announceCompletion: true)
-        upgradeLegacyAndMissingVideoPreviewsIfNeeded()
+        let pDir = previewsDir
+        Task.detached(priority: .utility) { [weak self] in
+            let prevFiles = (try? FileManager.default.contentsOfDirectory(at: pDir, includingPropertiesForKeys: nil)) ?? []
+            for f in prevFiles {
+                try? FileManager.default.removeItem(at: f)
+            }
+            await MainActor.run { [weak self] in
+                self?.migrateRetinaThumbnailsIfNeeded(announceCompletion: true)
+                self?.upgradeLegacyAndMissingVideoPreviewsIfNeeded()
+            }
+        }
     }
 
     // MARK: - Duplicate Scanner (1:1 port of src/duplicates.rs)
@@ -1416,12 +1562,18 @@ final class LocalVaultStore: ObservableObject {
         }.value
 
         if !computedFPs.isEmpty {
-            for idx in items.indices {
-                if let fp = computedFPs[items[idx].id] {
-                    items[idx].visualFingerprint = fp
+            var updated = items
+            var changed = false
+            for idx in updated.indices {
+                if let fp = computedFPs[updated[idx].id] {
+                    updated[idx].visualFingerprint = fp
+                    changed = true
                 }
             }
-            saveCatalogDebounced()
+            if changed {
+                items = updated
+                saveCatalogDebounced()
+            }
         }
         return report
     }
@@ -1754,37 +1906,50 @@ final class LocalVaultStore: ObservableObject {
         let selected = bundle.groups.filter { visibleGroupKeys.contains($0.key) }
         guard !selected.isEmpty else { return nil }
 
-        var loadedImages: [CGImage] = []
-        for g in selected {
-            let url = studioItemDir.appendingPathComponent(g.pngFileName)
-            if let data = try? Data(contentsOf: url),
-               let ui = UIImage(data: data),
-               let cg = ui.cgImage {
-                loadedImages.append(cg)
+        var canvasW = bundle.canvasWidth
+        var canvasH = bundle.canvasHeight
+        if canvasW <= 0 || canvasH <= 0 {
+            for g in selected {
+                let url = studioItemDir.appendingPathComponent(g.pngFileName)
+                if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                   let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                   let pw = props[kCGImagePropertyPixelWidth] as? Int,
+                   let ph = props[kCGImagePropertyPixelHeight] as? Int,
+                   pw > 0, ph > 0 {
+                    canvasW = pw
+                    canvasH = ph
+                    break
+                }
             }
         }
-        guard let first = loadedImages.first else { return nil }
-        let w = first.width
-        let h = first.height
-        guard w > 0, h > 0 else { return nil }
+        guard canvasW > 0, canvasH > 0 else { return nil }
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,
-            width: w,
-            height: h,
+            width: canvasW,
+            height: canvasH,
             bitsPerComponent: 8,
-            bytesPerRow: w * 4,
+            bytesPerRow: canvasW * 4,
             space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
 
-        let rect = CGRect(x: 0, y: 0, width: w, height: h)
+        let rect = CGRect(x: 0, y: 0, width: canvasW, height: canvasH)
         ctx.clear(rect)
-        for cg in loadedImages {
-            ctx.draw(cg, in: rect)
+        var drewAny = false
+        for g in selected {
+            autoreleasepool {
+                let url = studioItemDir.appendingPathComponent(g.pngFileName)
+                if let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+                   let ui = UIImage(data: data),
+                   let cg = ui.cgImage {
+                    ctx.draw(cg, in: rect)
+                    drewAny = true
+                }
+            }
         }
-        guard let composed = ctx.makeImage() else { return nil }
+        guard drewAny, let composed = ctx.makeImage() else { return nil }
         if trimBounds, let trimmed = trimAlphaBounds(composed) {
             return UIImage(cgImage: trimmed)
         }

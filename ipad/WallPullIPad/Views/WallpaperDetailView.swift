@@ -10,6 +10,57 @@ enum StudioBackdrop: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Isolated 8.3Hz video playback clock so ticking playback time never re-evaluates WallpaperDetailView or TabView.
+@MainActor
+private final class DetailVideoClock: ObservableObject {
+    @Published var currentSeconds: Double = 0
+    @Published var durationSeconds: Double = 0
+}
+
+private struct DetailVideoScrubberRow: View {
+    @ObservedObject var clock: DetailVideoClock
+    let fallbackDuration: Double
+    let accentColor: Color
+    let chromeForeground: Color
+    let onSeek: (Double) -> Void
+    let onEditingChanged: (Bool) -> Void
+
+    private func fmtClock(_ s: Double) -> String {
+        guard s.isFinite && s > 0 else { return "0:00" }
+        let t = Int(s.rounded())
+        return String(format: "%d:%02d", t / 60, t % 60)
+    }
+
+    var body: some View {
+        let total = max(clock.durationSeconds, fallbackDuration)
+        HStack(spacing: 12) {
+            Text(fmtClock(clock.currentSeconds))
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .foregroundColor(chromeForeground.opacity(0.85))
+                .frame(width: 40, alignment: .trailing)
+
+            ElasticVideoSlider(
+                value: Binding(
+                    get: { min(clock.currentSeconds, total) },
+                    set: { newVal in
+                        clock.currentSeconds = newVal
+                        onSeek(newVal)
+                    }
+                ),
+                total: total,
+                accentColor: accentColor,
+                onEditingChanged: onEditingChanged
+            )
+            .frame(maxWidth: 280)
+
+            Text(fmtClock(total))
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .foregroundColor(chromeForeground.opacity(0.65))
+                .frame(width: 40, alignment: .leading)
+        }
+    }
+}
+
 struct WallpaperDetailView: View {
     @ObservedObject var vault: LocalVaultStore
     @ObservedObject var localSend: LocalSendService
@@ -28,8 +79,7 @@ struct WallpaperDetailView: View {
     @State private var isExtractingBGM: Bool = false
     @State private var videoPlaying: Bool = true
     @State private var videoSpeed: Float = 1.0
-    @State private var videoCurrentSec: Double = 0
-    @State private var videoDurationSec: Double = 0
+    @State private var videoClock = DetailVideoClock()
     @State private var videoSeekRequest: Double? = nil
     @State private var isScrubbingVideo: Bool = false
     @State private var isCurrentPageZoomed: Bool = false
@@ -129,8 +179,11 @@ struct WallpaperDetailView: View {
                 .opacity(1.0 - dismissProgress * 0.55)
                 .ignoresSafeArea(.all)
 
+            let pages = resolvedItems
+            let activePageIdx = pages.firstIndex(where: { $0.id == currentID }) ?? 0
+
             TabView(selection: $currentID) {
-                ForEach(resolvedItems) { item in
+                ForEach(Array(pages.enumerated()), id: \.element.id) { idx, item in
                     ZoomableMediaPage(
                         item: item,
                         mediaURL: activeMediaURL(for: item),
@@ -140,14 +193,15 @@ struct WallpaperDetailView: View {
                         muted: isMuted,
                         isPlaying: videoPlaying && !isClosing && item.id == currentID,
                         isCurrentPage: item.id == currentID,
+                        pageDistance: abs(idx - activePageIdx),
                         playbackSpeed: videoSpeed,
                         fillMode: fillMode,
                         seekRequestSeconds: item.id == currentID ? $videoSeekRequest : .constant(nil),
                         isZoomed: $isCurrentPageZoomed,
                         onTimeUpdate: { cur, dur in
                             if item.id == currentID && !isScrubbingVideo {
-                                videoCurrentSec = cur
-                                if dur > 0 { videoDurationSec = dur }
+                                videoClock.currentSeconds = cur
+                                if dur > 0 { videoClock.durationSeconds = dur }
                             }
                         }
                     )
@@ -192,8 +246,8 @@ struct WallpaperDetailView: View {
             )
             .onChange(of: currentID) { _ in
                 isCurrentPageZoomed = false
-                videoCurrentSec = 0
-                videoDurationSec = currentItem?.durationSeconds ?? 0
+                videoClock.currentSeconds = 0
+                videoClock.durationSeconds = currentItem?.durationSeconds ?? 0
                 videoPlaying = true
                 selectedTrackIdx = 0
                 selectedVariantIdx = 0
@@ -232,8 +286,8 @@ struct WallpaperDetailView: View {
             if sessionItemIDs.isEmpty {
                 sessionItemIDs = allItems.map(\.id)
             }
-            if videoDurationSec <= 0 {
-                videoDurationSec = currentItem?.durationSeconds ?? 0
+            if videoClock.durationSeconds <= 0 {
+                videoClock.durationSeconds = currentItem?.durationSeconds ?? 0
             }
             if !isMuted && currentItem?.mediaType == .video && musicPlayer.isPlaying {
                 musicPlayer.pausePlayback()
@@ -428,14 +482,7 @@ struct WallpaperDetailView: View {
         .padding(.top, max(windowSafeInsets.top, 26) + 8)
     }
 
-    private func fmtClock(_ s: Double) -> String {
-        guard s.isFinite && s > 0 else { return "0:00" }
-        let t = Int(s.rounded())
-        return String(format: "%d:%02d", t / 60, t % 60)
-    }
-
     private func videoControlsBar(item: VaultItem) -> some View {
-        let total = max(videoDurationSec, item.durationSeconds ?? 1)
         return HStack(spacing: 12) {
             Button {
                 videoPlaying.toggle()
@@ -448,31 +495,18 @@ struct WallpaperDetailView: View {
             }
             .buttonStyle(StickerPressButtonStyle())
 
-            Text(fmtClock(videoCurrentSec))
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                .foregroundColor(chromeForeground.opacity(0.85))
-                .frame(width: 40, alignment: .trailing)
-
-            ElasticVideoSlider(
-                value: Binding(
-                    get: { min(videoCurrentSec, total) },
-                    set: { newVal in
-                        videoCurrentSec = newVal
-                        videoSeekRequest = newVal
-                    }
-                ),
-                total: total,
+            DetailVideoScrubberRow(
+                clock: videoClock,
+                fallbackDuration: item.durationSeconds ?? 1,
                 accentColor: vault.accentColor,
+                chromeForeground: chromeForeground,
+                onSeek: { newVal in
+                    videoSeekRequest = newVal
+                },
                 onEditingChanged: { editing in
                     isScrubbingVideo = editing
                 }
             )
-            .frame(maxWidth: 280)
-
-            Text(fmtClock(total))
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                .foregroundColor(chromeForeground.opacity(0.65))
-                .frame(width: 40, alignment: .leading)
 
             Button {
                 if videoSpeed == 1.0 { videoSpeed = 1.5 }
@@ -563,7 +597,7 @@ struct WallpaperDetailView: View {
         defer { isCapturingFrame = false }
 
         let targetURL = activeMediaURL(for: item)
-        let sec = videoCurrentSec
+        let sec = videoClock.currentSeconds
         do {
             let img = try await VideoFrameCaptureHelper.captureFrame(from: targetURL, atSeconds: sec)
             activeSheet = .capturedFrame(CapturedFramePayload(image: img, timestampSeconds: sec, item: item))
@@ -999,7 +1033,7 @@ private struct DetailInfoSheet: View {
                     if item.allMediaFileNames.count > 1 {
                         infoRow("多张原画差分", "共 \(item.allMediaFileNames.count) 张")
                     }
-                    infoRow("文件体积", formatFileSize(item.fileSize))
+                    infoRow("原文件体积", formatFileSize(item.fileSize))
                     infoRow("存储格式", URL(fileURLWithPath: item.fileName).pathExtension.uppercased())
                 }
 
@@ -1036,6 +1070,7 @@ private struct ZoomableMediaPage: View {
     let muted: Bool
     let isPlaying: Bool
     let isCurrentPage: Bool
+    let pageDistance: Int
     let playbackSpeed: Float
     let fillMode: Bool
     @Binding var seekRequestSeconds: Double?
@@ -1043,6 +1078,7 @@ private struct ZoomableMediaPage: View {
     let onTimeUpdate: (Double, Double) -> Void
 
     @State private var fullImage: UIImage? = nil
+    @State private var fullImageResolution: Int = 0
     @State private var posterImage: UIImage? = nil
 
     var body: some View {
@@ -1069,7 +1105,12 @@ private struct ZoomableMediaPage: View {
                     )
                     .frame(width: geo.size.width, height: geo.size.height)
                 } else if let fullImage {
-                    ZoomableScrollImageView(image: fullImage, isZoomed: $isZoomed, fillMode: fillMode)
+                    ZoomableScrollImageView(
+                        image: fullImage,
+                        isZoomed: $isZoomed,
+                        fillMode: fillMode,
+                        isCurrentPage: isCurrentPage
+                    )
                         .frame(width: geo.size.width, height: geo.size.height)
                 } else {
                     ProgressView()
@@ -1078,9 +1119,12 @@ private struct ZoomableMediaPage: View {
             }
         }
         .ignoresSafeArea(.all)
-        .task(id: "\(mediaURL.path)#\(thumbRevision)") {
+        .task(id: "\(mediaURL.path)#\(thumbRevision)#\(min(pageDistance, 2))") {
             if item.mediaType == .video {
-                guard let posterURL = thumbURL else { return }
+                guard pageDistance <= 1, let posterURL = thumbURL else {
+                    if pageDistance > 1 { self.posterImage = nil }
+                    return
+                }
                 let hdKey = RetinaThumbnailCache.cacheKey(url: posterURL, revision: thumbRevision, maxPixelSize: 2048)
                 if let cachedHD = RetinaThumbnailCache.shared.image(forKey: hdKey) {
                     self.posterImage = cachedHD
@@ -1090,6 +1134,7 @@ private struct ZoomableMediaPage: View {
                 if self.posterImage == nil, let quickPreview = RetinaThumbnailCache.shared.image(forKey: cardKey) {
                     self.posterImage = quickPreview
                 }
+                guard isCurrentPage else { return }
                 let loaded: UIImage? = await Task.detached(priority: .userInitiated) {
                     UIImage(contentsOfFile: posterURL.path)
                 }.value
@@ -1101,9 +1146,26 @@ private struct ZoomableMediaPage: View {
                     }
                 }
             } else {
+                // Release decoded 4K bitmaps once the user swipes more than 1 page away to prevent OOM.
+                if pageDistance > 1 {
+                    self.fullImage = nil
+                    self.fullImageResolution = 0
+                    return
+                }
+                let targetMaxPx = (pageDistance == 0) ? 4096 : 1024
+                if self.fullImage != nil && self.fullImageResolution >= targetMaxPx {
+                    return
+                }
+                if self.fullImage == nil, let tURL = thumbURL {
+                    let quickKey = RetinaThumbnailCache.cacheKey(url: tURL, revision: thumbRevision, maxPixelSize: 720)
+                    if let quick = RetinaThumbnailCache.shared.image(forKey: quickKey) {
+                        self.fullImage = quick
+                        self.fullImageResolution = 720
+                    }
+                }
                 let loaded: UIImage? = await Task.detached(priority: .userInitiated) {
                     let opts: [CFString: Any] = [
-                        kCGImageSourceThumbnailMaxPixelSize: 4096,
+                        kCGImageSourceThumbnailMaxPixelSize: targetMaxPx,
                         kCGImageSourceCreateThumbnailFromImageAlways: true,
                         kCGImageSourceCreateThumbnailWithTransform: true,
                     ]
@@ -1115,8 +1177,10 @@ private struct ZoomableMediaPage: View {
                     guard let fallback = UIImage(contentsOfFile: mediaURL.path) else { return nil }
                     return fallback.preparingForDisplay() ?? fallback
                 }.value
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     self.fullImage = loaded
+                    self.fullImageResolution = loaded == nil ? 0 : targetMaxPx
                 }
             }
         }

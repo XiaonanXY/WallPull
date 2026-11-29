@@ -1,3 +1,5 @@
+import { clearGalleryVideoPool } from './videoElementPool.js'
+
 const revealedMediaIds = new Set()
 const preloadedUrls = new Set()
 const savedVideoTimes = new Map()
@@ -13,6 +15,7 @@ export function markMediaRevealed(key) {
 export function resetRevealedMedia() {
   revealedMediaIds.clear()
   preloadedUrls.clear()
+  clearGalleryVideoPool()
 }
 
 export function preloadImageUrl(url) {
