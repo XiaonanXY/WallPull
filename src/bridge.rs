@@ -12,20 +12,17 @@ use crate::image_capture::{
     copy_png_bytes_to_clipboard, crop_image_file_normalized, crop_png_bytes_normalized,
     decode_base64_png_data_url, sanitize_png_stem, save_png_bytes_to_dir,
 };
+use crate::live_scene::LiveScenes;
 use crate::localsend::{
     LocalSendEvent, LocalSendHub, OutgoingTransferFile, SendProgressInfo, SendTransferError,
     TransferSource, mime_for_path,
 };
-use crate::media::{
-    detect_ffmpeg_status, find_executable, is_recognized_media_path, probe_or_fallback,
-    set_custom_ffmpeg_override,
-};
+use crate::media::{detect_ffmpeg_status, set_custom_ffmpeg_override};
 use crate::models::{
     AppSettings, AudioTrackPayload, GpuAdapterInfo, ItemPrecomputedMeta, TrustedLanPeer,
     WallpaperItem, WallpaperPayloadItem, WallpaperScanReport, WorkshopExtraMetadata,
     clean_path_str, strip_verbatim_prefix,
 };
-use crate::pkg::extract_scene_assets;
 use crate::process_runner::CANCELLED_ERR;
 use crate::scanner::{
     compute_items_meta, inspect_workshop_extra, scan_single_imported_dir, scan_wallpapers,
@@ -34,9 +31,10 @@ use crate::scanner::{
 use crate::scene_studio::{SceneStudioSession, has_inspectable_2d_scene, open_studio_session};
 use crate::settings::{
     append_managed_roots, cache_root, calculate_cache_size_bytes, clear_media_cache,
-    get_gpu_adapters, imported_wallpapers_root, load_settings_from, locate_workshop_roots,
-    preferred_tools_dir, resolve_configured_workshop_roots, sanitize_settings, save_settings_to,
-    settings_file_path,
+    clear_media_cache_at, default_cache_root, get_gpu_adapters, imported_wallpapers_root,
+    load_settings_from, locate_workshop_roots, preferred_tools_dir,
+    resolve_configured_workshop_roots, sanitize_settings, save_settings_to,
+    set_custom_cache_override, settings_file_path,
 };
 use crate::tray_actions::{next_random_seed, pick_random_wallpaper};
 use crate::we_bridge::{
@@ -47,11 +45,12 @@ use include_dir::{Dir, include_dir};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     CoTaskMemPWSTR, CoreWebView2EnvironmentOptions,
@@ -59,8 +58,16 @@ use webview2_com::{
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
-use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    E_POINTER, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FindCloseChangeNotification, FindFirstChangeNotificationW,
+    FindNextChangeNotification,
+};
+use windows::Win32::System::Threading::WaitForMultipleObjects;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::{
     IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, ShowWindow, WM_APP, WM_CLOSE,
@@ -78,6 +85,7 @@ pub enum UiCommand {
         request_id: Option<String>,
     },
     PostRawJson(String),
+    SceneLiveChanged(u64),
     ScanBatch {
         request_id: Option<String>,
         scan_gen: u64,
@@ -133,6 +141,11 @@ pub enum UiCommand {
         request_id: Option<String>,
         path: Option<String>,
     },
+    PickedCacheDir {
+        request_id: Option<String>,
+        path: Option<String>,
+    },
+    CompleteWebResourceDeferral(u64),
     ExportWithPicker {
         request_id: Option<String>,
         ids: Vec<String>,
@@ -198,6 +211,12 @@ pub enum UiCommand {
     ExitExplicit,
 }
 
+static NEXT_WEB_DEFERRAL_ID: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    static PENDING_WEB_DEFERRALS: RefCell<HashMap<u64, ICoreWebView2Deferral>> =
+        RefCell::new(HashMap::new());
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BridgeEnvelope<T: Serialize> {
@@ -219,6 +238,7 @@ pub struct AppController {
     pub wallpapers: HashMap<String, WallpaperItem>,
     pub precomputed_meta: HashMap<String, ItemPrecomputedMeta>,
     pub detected_roots: Vec<String>,
+    pub scene_pkg_map: Arc<RwLock<HashMap<String, PathBuf>>>,
     pub gpu_adapters: Vec<GpuAdapterInfo>,
     pub active_hw_accel: String,
     pub mapped_hosts: HashMap<String, String>,
@@ -239,7 +259,9 @@ pub struct AppController {
     pub studio_gen: Arc<AtomicU64>,
     pub studio_preview_bytes: Arc<Mutex<Option<(u64, Arc<Vec<u8>>)>>>,
     pub studio_baseline_bytes: Arc<Mutex<Option<(u64, Arc<Vec<u8>>)>>>,
+    pub live_scenes: LiveScenes,
     pub localsend: Arc<LocalSendHub>,
+    pub localsend_catalog_queue: Arc<(Mutex<Option<Vec<WallpaperItem>>>, Condvar)>,
     pub last_random_desktop_id: Option<String>,
     pub exiting_explicitly: bool,
     pub self_test: bool,
@@ -249,6 +271,7 @@ impl AppController {
     pub fn new(hwnd: HWND, self_test: bool) -> Box<Self> {
         let (tx, rx) = mpsc::channel();
         let settings = load_settings_from(&settings_file_path());
+        set_custom_cache_override(settings.custom_cache_directory.as_deref());
         set_custom_ffmpeg_override(settings.custom_ffmpeg_path.as_deref());
         let active_hw_accel = if settings.hardware_acceleration_mode == "cpu" {
             "cpu".to_string()
@@ -331,7 +354,35 @@ impl AppController {
             },
         );
         localsend.set_favorite_ids(&settings.favorite_ids);
+        let localsend_catalog_queue: Arc<(Mutex<Option<Vec<WallpaperItem>>>, Condvar)> =
+            Arc::new((Mutex::new(None), Condvar::new()));
         if !self_test {
+            let q = localsend_catalog_queue.clone();
+            let ls = localsend.clone();
+            let stop = watcher_stop.clone();
+            std::thread::spawn(move || {
+                let (lock, cvar) = &*q;
+                loop {
+                    let pending = {
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
+                        while guard.is_none() && !stop.load(Ordering::SeqCst) {
+                            let Ok(g) = cvar.wait(guard) else {
+                                return;
+                            };
+                            guard = g;
+                        }
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        guard.take()
+                    };
+                    if let Some(list) = pending {
+                        ls.update_catalog(&list);
+                    }
+                }
+            });
             start_watcher_thread(
                 tx.clone(),
                 hwnd.0 as isize,
@@ -356,6 +407,7 @@ impl AppController {
             wallpapers: HashMap::new(),
             precomputed_meta: HashMap::new(),
             detected_roots,
+            scene_pkg_map: Arc::new(RwLock::new(HashMap::new())),
             gpu_adapters,
             active_hw_accel,
             mapped_hosts: HashMap::new(),
@@ -376,7 +428,9 @@ impl AppController {
             studio_gen: Arc::new(AtomicU64::new(0)),
             studio_preview_bytes: Arc::new(Mutex::new(None)),
             studio_baseline_bytes: Arc::new(Mutex::new(None)),
+            live_scenes: LiveScenes::default(),
             localsend,
+            localsend_catalog_queue,
             last_random_desktop_id: None,
             exiting_explicitly: false,
             self_test,
@@ -408,6 +462,7 @@ impl AppController {
         let tx = self.tx.clone();
         let hwnd = self.hwnd.0 as isize;
         std::thread::spawn(move || {
+            crate::pkg::ensure_wallpaper_materialized(&picked);
             let result = apply_wallpaper_item(&picked, None);
             send_ui(
                 &tx,
@@ -428,11 +483,14 @@ impl AppController {
     }
 
     pub fn shutdown_background_tasks(&mut self) {
+        self.live_scenes = LiveScenes::default();
         self.scan_cancel.store(true, Ordering::SeqCst);
         self.export_cancel.store(true, Ordering::SeqCst);
         self.toolbox_cancel.store(true, Ordering::SeqCst);
         self.watcher_stop.store(true, Ordering::SeqCst);
+        self.localsend_catalog_queue.1.notify_all();
         self.localsend.stop();
+        PENDING_WEB_DEFERRALS.with(|m| m.borrow_mut().clear());
         if let Ok(guard) = self.watcher_cancel.lock() {
             if let Some(c) = guard.as_ref() {
                 c.store(true, Ordering::SeqCst);
@@ -589,11 +647,23 @@ impl AppController {
 
         let studio_mem = self.studio_preview_bytes.clone();
         let studio_base = self.studio_baseline_bytes.clone();
+        let live_frames = self.live_scenes.frames.clone();
         let env_for_mem = env.clone();
+        let scene_pkgs = self.scene_pkg_map.clone();
+        let tx_wrr = self.tx.clone();
+        let hwnd_wrr = self.hwnd.0 as isize;
         let mut wrr_token = 0i64;
         unsafe {
             let _ = webview.AddWebResourceRequestedFilter(
                 w!("https://studio-mem.wallpapervault/*"),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            );
+            let _ = webview.AddWebResourceRequestedFilter(
+                w!("https://scenes.wallpapervault/*"),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            );
+            let _ = webview.AddWebResourceRequestedFilter(
+                w!("https://live-scene.wallpapervault/*"),
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
             );
             let _ = webview.add_WebResourceRequested(
@@ -609,6 +679,70 @@ impl AppController {
                         return Ok(());
                     }
                     let uri = CoTaskMemPWSTR::from(uri_pw).to_string();
+                    if live_frames.respond(&uri, &env_for_mem, &args) {
+                        return Ok(());
+                    }
+                    if let Some(rest) = uri.strip_prefix("https://scenes.wallpapervault/") {
+                        let clean_rel = rest.split(['?', '#']).next().unwrap_or("");
+                        let mut rel_parts: Vec<String> = Vec::new();
+                        let mut valid = true;
+                        for seg in clean_rel.split('/') {
+                            if seg.is_empty() {
+                                continue;
+                            }
+                            let Ok(decoded) = urlencoding::decode(seg) else {
+                                valid = false;
+                                break;
+                            };
+                            if decoded.is_empty()
+                                || decoded == "."
+                                || decoded == ".."
+                                || decoded.contains(['\\', '/', ':'])
+                            {
+                                valid = false;
+                                break;
+                            }
+                            rel_parts.push(decoded.into_owned());
+                        }
+                        if valid && rel_parts.len() >= 2 {
+                            let mut target = cache_root().join("scenes");
+                            for part in &rel_parts {
+                                target.push(part);
+                            }
+                            if !target.is_file() {
+                                let ws_id = rel_parts[0].clone();
+                                let pkg_opt = scene_pkgs
+                                    .read()
+                                    .ok()
+                                    .and_then(|map| map.get(&ws_id).cloned());
+                                if let Some(pkg_path) = pkg_opt {
+                                    if let Ok(deferral) = args.GetDeferral() {
+                                        let def_id =
+                                            NEXT_WEB_DEFERRAL_ID.fetch_add(1, Ordering::Relaxed);
+                                        PENDING_WEB_DEFERRALS.with(|m| {
+                                            m.borrow_mut().insert(def_id, deferral);
+                                        });
+                                        let tx_inner = tx_wrr.clone();
+                                        std::thread::spawn(move || {
+                                            let _ = crate::pkg::ensure_scene_dir_materialized(
+                                                &ws_id, &pkg_path,
+                                            );
+                                            send_ui(
+                                                &tx_inner,
+                                                hwnd_wrr,
+                                                UiCommand::CompleteWebResourceDeferral(def_id),
+                                            );
+                                        });
+                                    } else {
+                                        let _ = crate::pkg::ensure_scene_dir_materialized(
+                                            &ws_id, &pkg_path,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
                     if !uri.starts_with("https://studio-mem.wallpapervault/") {
                         return Ok(());
                     }
@@ -717,10 +851,30 @@ impl AppController {
         Ok(())
     }
 
+    fn publish_live_scene(&mut self, key: u64) {
+        if let Some((id, poster_path)) = self.live_scenes.take_saved_poster(key)
+            && let Some(preview_url) = self.try_build_media_url(&poster_path)
+        {
+            self.post_json(
+                "wallpapers.preview-updated",
+                json!({ "id": id, "previewUrl": preview_url }),
+                None,
+            );
+        }
+        for reply in self.live_scenes.replies(key) {
+            self.post_json(
+                "wallpapers.scene-live.result",
+                reply.payload,
+                reply.request_id.as_deref(),
+            );
+        }
+    }
+
     pub fn drain_commands(&mut self) {
         while let Ok(cmd) = self.rx.try_recv() {
             match cmd {
                 UiCommand::PostRawJson(raw) => self.handle_web_message(&raw),
+                UiCommand::SceneLiveChanged(key) => self.publish_live_scene(key),
                 UiCommand::PostJson {
                     msg_type,
                     payload,
@@ -735,6 +889,7 @@ impl AppController {
                     if self.scan_gen.load(Ordering::SeqCst) != scan_gen {
                         continue;
                     }
+                    self.register_scene_pkg_items(&items, false);
                     self.precomputed_meta.extend(metas);
                     let mut payloads = Vec::with_capacity(items.len());
                     for item in &items {
@@ -765,6 +920,7 @@ impl AppController {
                     self.scan_busy.store(false, Ordering::SeqCst);
                     self.detected_roots = detected_roots;
                     self.wallpapers.clear();
+                    self.register_scene_pkg_items(&items, true);
                     self.precomputed_meta = metas;
                     self.map_initial_media_roots();
 
@@ -826,6 +982,7 @@ impl AppController {
                     let mut added = Vec::new();
                     let mut updated_cnt = 0usize;
                     self.detected_roots = detected_roots;
+                    self.register_scene_pkg_items(&items, true);
                     self.precomputed_meta = metas;
                     self.map_initial_media_roots();
 
@@ -955,6 +1112,7 @@ impl AppController {
                 } => {
                     let imported_root = clean_path_str(&imported_wallpapers_root());
                     self.map_media_root("imported-vault.wallpapervault", &imported_root);
+                    self.register_scene_pkg_items(&items, false);
                     self.precomputed_meta.extend(metas);
                     let mut payloads = Vec::with_capacity(items.len());
                     for item in &items {
@@ -1001,6 +1159,9 @@ impl AppController {
                         .map(|w| w.id.clone())
                         .collect();
 
+                    for del_id in &deleted_ids {
+                        self.live_scenes.invalidate(del_id);
+                    }
                     let mut remaining: Vec<WallpaperItem> = self
                         .wallpapers
                         .values()
@@ -1123,6 +1284,21 @@ impl AppController {
                                 json!({ "message": "所选文件不可用，请确认选择正确的 ffmpeg.exe" }),
                                 request_id.as_deref(),
                             );
+                        }
+                    }
+                }
+                UiCommand::CompleteWebResourceDeferral(def_id) => {
+                    let def_opt = PENDING_WEB_DEFERRALS.with(|m| m.borrow_mut().remove(&def_id));
+                    if let Some(def) = def_opt {
+                        unsafe {
+                            let _ = def.Complete();
+                        }
+                    }
+                }
+                UiCommand::PickedCacheDir { request_id, path } => {
+                    if let Some(p) = path {
+                        if let Err(err_msg) = self.apply_cache_directory_change(Some(p), request_id.clone()) {
+                            self.post_json("error", json!({ "message": err_msg }), request_id.as_deref());
                         }
                     }
                 }
@@ -1326,6 +1502,7 @@ impl AppController {
                             "gpuAdapters": self.gpu_adapters,
                             "activeHardwareAccelerationMode": self.active_hw_accel,
                             "cacheSizeBytes": after_bytes,
+                            "defaultCacheDirectory": clean_path_str(&default_cache_root()),
                         }),
                         request_id.as_deref(),
                     );
@@ -1472,6 +1649,7 @@ impl AppController {
                         "gpuAdapters": self.gpu_adapters,
                         "activeHardwareAccelerationMode": self.active_hw_accel,
                         "cacheSizeBytes": 0,
+                        "defaultCacheDirectory": clean_path_str(&default_cache_root()),
                         "maximized": maximized,
                         "appVersion": env!("CARGO_PKG_VERSION"),
                         "ffmpegStatus": ffmpeg_status,
@@ -1528,17 +1706,124 @@ impl AppController {
                 self.start_scan(req_id.clone(), force);
                 Ok(())
             }
+            "wallpapers.scene-live.open.request" => {
+                let payload = payload.ok_or("缺少场景预览请求。")?;
+                let id = read_id(Some(payload)).ok_or("缺少壁纸标识。")?;
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd.0 as isize;
+                let started = if self.self_test {
+                    Err("自检模式无法播放场景。".into())
+                } else {
+                    self.find_wallpaper(Some(&id)).and_then(|item| {
+                        self.live_scenes.open(item, payload, req_id.clone(), move |key| {
+                            send_ui(&tx, hwnd, UiCommand::SceneLiveChanged(key));
+                        })
+                    })
+                };
+                match started {
+                    Ok(key) => self.publish_live_scene(key),
+                    Err(error) => self.post_json(
+                        "wallpapers.scene-live.result",
+                        json!({ "id": id, "lease": payload["lease"], "status": "error", "message": error }),
+                        req_id.as_deref(),
+                    ),
+                }
+                Ok(())
+            }
+            "wallpapers.scene-live.resize.request" => {
+                self.live_scenes.resize(payload.ok_or("缺少场景预览尺寸。")?)
+            }
+            "wallpapers.scene-live.pointer.request" => self
+                .live_scenes
+                .pointer(payload.ok_or("缺少场景预览指针位置。")?),
+            "wallpapers.scene-live.close.request" => {
+                self.live_scenes.close(payload.ok_or("缺少场景预览标识。")?)
+            }
             "wallpapers.open-folder.request" => {
                 let id = read_id(payload);
-                self.find_wallpaper(id.as_deref())
-                    .and_then(|w| open_wallpaper_folder(Path::new(&w.source_path)))
-                    .map(|_| {
-                        self.post_json(
-                            "wallpapers.action.result",
-                            json!({ "message": "已在资源管理器中定位解析后的原文件" }),
-                            req_id.as_deref(),
-                        );
+                let w = self.find_wallpaper(id.as_deref())?;
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd.0 as isize;
+                let rq = req_id.clone();
+                std::thread::spawn(move || {
+                    crate::pkg::ensure_wallpaper_materialized(&w);
+                    match open_wallpaper_folder(Path::new(&w.source_path)) {
+                        Ok(()) => send_ui(
+                            &tx,
+                            hwnd,
+                            UiCommand::PostJson {
+                                msg_type: "wallpapers.action.result".into(),
+                                payload: json!({ "message": "已在资源管理器中定位解析后的原文件" }),
+                                request_id: rq,
+                            },
+                        ),
+                        Err(msg) => send_ui(
+                            &tx,
+                            hwnd,
+                            UiCommand::PostJson {
+                                msg_type: "error".into(),
+                                payload: json!({ "message": msg }),
+                                request_id: rq,
+                            },
+                        ),
+                    }
+                });
+                Ok(())
+            }
+            "wallpapers.open-workshop-dir.request" => {
+                let raw_path = payload
+                    .and_then(|p| p.get("path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let ws_id = payload
+                    .and_then(|p| p.get("workshopId"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
+                let mut allowed_roots =
+                    resolve_configured_workshop_roots(self.settings.workshop_root.as_deref());
+                for r in &self.detected_roots {
+                    if !allowed_roots.iter().any(|e| e.eq_ignore_ascii_case(r)) {
+                        allowed_roots.push(r.clone());
+                    }
+                }
+                let imported = clean_path_str(&imported_wallpapers_root());
+                if !allowed_roots.iter().any(|e| e.eq_ignore_ascii_case(&imported)) {
+                    allowed_roots.push(imported);
+                }
+
+                let mut resolved: Option<PathBuf> = None;
+                if let Some(p_str) = raw_path
+                    && let Ok(cand_canon) = fs::canonicalize(p_str)
+                    && cand_canon.is_dir()
+                    && allowed_roots.iter().any(|r| {
+                        fs::canonicalize(r)
+                            .map(|rc| cand_canon.starts_with(&rc))
+                            .unwrap_or(false)
                     })
+                {
+                    resolved = Some(cand_canon);
+                }
+                if resolved.is_none()
+                    && let Some(id_str) = ws_id
+                {
+                    for r in &allowed_roots {
+                        let cand = Path::new(r).join(id_str);
+                        if cand.is_dir() {
+                            resolved = Some(cand);
+                            break;
+                        }
+                    }
+                }
+                let target = resolved.ok_or_else(|| "未能定位该工坊壁纸的本地文件夹。".to_string())?;
+                open_explorer_path(&clean_path_str(&target))?;
+                self.post_json(
+                    "wallpapers.action.result",
+                    json!({ "message": "已打开该工坊项目的原文件夹" }),
+                    req_id.as_deref(),
+                );
+                Ok(())
             }
             "wallpapers.open-workshop.request" => {
                 let id = read_id(payload);
@@ -1559,12 +1844,14 @@ impl AppController {
                     .and_then(|v| v.as_u64())
                     .map(|u| u as usize);
                 let w = self.find_wallpaper(id.as_deref())?;
-                let target = resolve_wallpaper_asset_path(&w, idx);
                 let is_img = w.item_type == "image";
                 let tx = self.tx.clone();
                 let hwnd = self.hwnd.0 as isize;
                 let rq = req_id.clone();
-                std::thread::spawn(move || match copy_media_to_clipboard(Path::new(&target), is_img) {
+                std::thread::spawn(move || {
+                    crate::pkg::ensure_wallpaper_materialized(&w);
+                    let target = resolve_wallpaper_asset_path(&w, idx);
+                    match copy_media_to_clipboard(Path::new(&target), is_img) {
                     Ok(()) => send_ui(
                         &tx,
                         hwnd,
@@ -1589,6 +1876,7 @@ impl AppController {
                             request_id: rq,
                         },
                     ),
+                    }
                 });
                 Ok(())
             }
@@ -1604,6 +1892,7 @@ impl AppController {
                 let hwnd = self.hwnd.0 as isize;
                 let rq = req_id.clone();
                 std::thread::spawn(move || {
+                    crate::pkg::ensure_wallpaper_materialized(&w);
                     let result = apply_wallpaper_item(&w, idx);
                     send_ui(
                         &tx,
@@ -2061,7 +2350,14 @@ impl AppController {
             "wallpapers.we-properties.get" => {
                 let id = read_id(payload);
                 self.find_wallpaper(id.as_deref()).map(|w| {
-                    let extra = self.get_cached_extra(&w);
+                    let mut extra = self.get_cached_extra(&w);
+                    if let Some(saved) = crate::live_scene::load_scene_properties(&w.workshop_id) {
+                        for prop in &mut extra.properties {
+                            if let Some(val) = saved.get(&prop.key) {
+                                prop.default_value = val.clone();
+                            }
+                        }
+                    }
                     self.post_json(
                         "wallpapers.we-properties.value",
                         json!({
@@ -2072,6 +2368,23 @@ impl AppController {
                     );
                 })
             }
+            "wallpapers.we-properties.preview" => {
+                let id = read_id(payload);
+                let props_val = payload
+                    .and_then(|p| p.get("properties"))
+                    .filter(|v| v.is_object())
+                    .ok_or_else(|| "缺少要应用的壁纸属性参数。".to_string())?;
+                self.find_wallpaper(id.as_deref()).and_then(|w| {
+                    crate::live_scene::save_scene_properties(&w.workshop_id, props_val)?;
+                    self.live_scenes.invalidate(&w.id);
+                    self.post_json(
+                        "wallpapers.scene-live.invalidate",
+                        json!({ "ids": [w.id] }),
+                        req_id.as_deref(),
+                    );
+                    Ok(())
+                })
+            }
             "wallpapers.we-properties.apply" => {
                 let id = read_id(payload);
                 let props_val = payload
@@ -2079,10 +2392,22 @@ impl AppController {
                     .filter(|v| v.is_object())
                     .ok_or_else(|| "缺少要同步的壁纸属性参数。".to_string())?;
                 self.find_wallpaper(id.as_deref()).and_then(|w| {
-                    apply_wallpaper_properties(&w, &props_val.to_string())?;
+                    let _ = crate::live_scene::save_scene_properties(&w.workshop_id, props_val);
+                    self.live_scenes.invalidate(&w.id);
+                    self.post_json(
+                        "wallpapers.scene-live.invalidate",
+                        json!({ "ids": [w.id] }),
+                        None,
+                    );
+                    let synced_desktop = apply_wallpaper_properties(&w, &props_val.to_string())?;
+                    let message = if synced_desktop {
+                        format!("已实时生效并同步「{}」的隐藏开关到 Wallpaper Engine", w.title)
+                    } else {
+                        format!("已在软件内保存并实时生效（「{}」当前未设为桌面，未更改桌面壁纸）", w.title)
+                    };
                     self.post_json(
                         "wallpapers.action.result",
-                        json!({ "message": format!("已向 Wallpaper Engine 同步「{}」的隐藏开关", w.title) }),
+                        json!({ "message": message }),
                         req_id.as_deref(),
                     );
                     Ok(())
@@ -2388,6 +2713,35 @@ impl AppController {
                 });
                 Ok(())
             }
+            "settings.pick-cache.request" => {
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd.0 as isize;
+                let rq = req_id.clone();
+                std::thread::spawn(move || {
+                    let picked = rfd::FileDialog::new()
+                        .pick_folder()
+                        .map(|p| p.to_string_lossy().into_owned());
+                    send_ui(
+                        &tx,
+                        hwnd,
+                        UiCommand::PickedCacheDir {
+                            request_id: rq,
+                            path: picked,
+                        },
+                    );
+                });
+                Ok(())
+            }
+            "settings.reset-cache-dir.request" => {
+                self.apply_cache_directory_change(None, req_id)?;
+                Ok(())
+            }
+            "settings.open-cache-dir.request" => {
+                let dir = cache_root();
+                let _ = fs::create_dir_all(&dir);
+                open_explorer_path(&clean_path_str(&dir))?;
+                Ok(())
+            }
             "settings.get.request" => {
                 self.post_json("settings.value", &self.settings, req_id.as_deref());
                 Ok(())
@@ -2402,6 +2756,9 @@ impl AppController {
                 next.localsend_pair_pin = self.settings.localsend_pair_pin.clone();
                 next.localsend_trusted_peers = self.settings.localsend_trusted_peers.clone();
                 self.settings = next;
+                let prev_cache_root = cache_root();
+                let cache_dir_changed =
+                    prev.custom_cache_directory != self.settings.custom_cache_directory;
                 let ffmpeg_changed = prev.custom_ffmpeg_path != self.settings.custom_ffmpeg_path;
                 let watcher_changed = prev.workshop_root != self.settings.workshop_root
                     || prev.export_directory != self.settings.export_directory;
@@ -2411,6 +2768,25 @@ impl AppController {
                 let favorites_changed = prev.favorite_ids != self.settings.favorite_ids;
                 let theme_changed = prev.theme_mode != self.settings.theme_mode;
 
+                if cache_dir_changed {
+                    set_custom_cache_override(self.settings.custom_cache_directory.as_deref());
+                    let next_cache = cache_root();
+                    let _ = fs::create_dir_all(&next_cache);
+                    self.clear_dynamic_media_hosts();
+                    self.map_initial_media_roots();
+                    if !prev_cache_root
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&next_cache.to_string_lossy())
+                    {
+                        let tx_c = self.tx.clone();
+                        let hwnd_c = self.hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            let _ = clear_media_cache_at(&prev_cache_root);
+                            let sz = calculate_cache_size_bytes();
+                            send_ui(&tx_c, hwnd_c, UiCommand::ApplyCacheSize(sz));
+                        });
+                    }
+                }
                 if ffmpeg_changed {
                     set_custom_ffmpeg_override(self.settings.custom_ffmpeg_path.as_deref());
                 }
@@ -2663,6 +3039,7 @@ impl AppController {
                     let total_items = items.len();
                     let mut out_files = Vec::new();
                     for (idx, w) in items.iter().enumerate() {
+                        crate::pkg::ensure_wallpaper_materialized(w);
                         let resolved = resolve_wallpaper_asset_path(w, if raw_count == 1 { asset_idx } else { None });
                         let raw_p = PathBuf::from(&resolved);
                         if !raw_p.is_file() {
@@ -3088,7 +3465,7 @@ impl AppController {
                 let rw = rect.and_then(|r| r.get("w")).and_then(|v| v.as_f64()).unwrap_or(1.0);
                 let rh = rect.and_then(|r| r.get("h")).and_then(|v| v.as_f64()).unwrap_or(1.0);
 
-                let wallpaper_path = if source_kind == "wallpaper" {
+                let wallpaper_crop_task = if source_kind == "wallpaper" {
                     let wid = payload
                         .and_then(|p| p.get("wallpaperId"))
                         .and_then(|v| v.as_str())
@@ -3096,31 +3473,13 @@ impl AppController {
                     let w = self
                         .wallpapers
                         .get(wid)
+                        .cloned()
                         .ok_or_else(|| "未在库中找到该壁纸，请重新扫描后重试。".to_string())?;
                     let asset_idx = payload
                         .and_then(|p| p.get("assetIndex"))
                         .and_then(|v| v.as_u64())
                         .map(|n| n as usize);
-                    let is_decodable_img = |p: &Path| {
-                        p.is_file() && crate::media::detect_media_type(p) == Some("image")
-                    };
-                    let primary = resolve_wallpaper_asset_path(w, asset_idx);
-                    let chosen = if !primary.is_empty() && is_decodable_img(Path::new(&primary)) {
-                        Some(PathBuf::from(primary))
-                    } else if let Some(first_asset) = w
-                        .asset_paths
-                        .as_ref()
-                        .and_then(|assets| assets.iter().find(|a| is_decodable_img(Path::new(a))))
-                    {
-                        Some(PathBuf::from(first_asset))
-                    } else if !w.preview_path.is_empty() && is_decodable_img(Path::new(&w.preview_path)) {
-                        Some(PathBuf::from(&w.preview_path))
-                    } else {
-                        None
-                    };
-                    Some(chosen.ok_or_else(|| {
-                        "该壁纸暂无可直接裁切的图片原文件，请尝试从「透视拆解台」进入裁切。".to_string()
-                    })?)
+                    Some((w, asset_idx))
                 } else {
                     None
                 };
@@ -3171,7 +3530,28 @@ impl AppController {
 
                 std::thread::spawn(move || {
                     let res: Result<Value, String> = (|| {
-                        let (png_bytes, cw, ch) = if let Some(path) = wallpaper_path {
+                        let (png_bytes, cw, ch) = if let Some((w, asset_idx)) = wallpaper_crop_task {
+                            crate::pkg::ensure_wallpaper_materialized(&w);
+                            let is_decodable_img = |p: &Path| {
+                                p.is_file() && crate::media::detect_media_type(p) == Some("image")
+                            };
+                            let primary = resolve_wallpaper_asset_path(&w, asset_idx);
+                            let chosen = if !primary.is_empty() && is_decodable_img(Path::new(&primary)) {
+                                Some(PathBuf::from(primary))
+                            } else if let Some(first_asset) = w
+                                .asset_paths
+                                .as_ref()
+                                .and_then(|assets| assets.iter().find(|a| is_decodable_img(Path::new(a))))
+                            {
+                                Some(PathBuf::from(first_asset))
+                            } else if !w.preview_path.is_empty() && is_decodable_img(Path::new(&w.preview_path)) {
+                                Some(PathBuf::from(&w.preview_path))
+                            } else {
+                                None
+                            };
+                            let path = chosen.ok_or_else(|| {
+                                "该壁纸暂无可直接裁切的图片原文件，请尝试从「透视拆解台」进入裁切。".to_string()
+                            })?;
                             crop_image_file_normalized(&path, rx, ry, rw, rh)?
                         } else if let Some((session, vis_set, include_bg, trim)) = studio_task {
                             let (full_png, r) = session.render_subset_to_png_bytes(
@@ -3575,12 +3955,18 @@ impl AppController {
         let gen_ref = self.studio_gen.clone();
 
         std::thread::spawn(move || {
+            if gen_ref.load(Ordering::SeqCst) != studio_gen {
+                return;
+            }
             match sess.render_subset_to_png_bytes(&visible_set, 1440, true, false) {
                 Ok((png_bytes, r)) => {
                     if gen_ref.load(Ordering::SeqCst) != studio_gen {
                         return;
                     }
                     if let Ok(mut guard) = mem_slot.lock() {
+                        if gen_ref.load(Ordering::SeqCst) != studio_gen {
+                            return;
+                        }
                         *guard = Some((studio_gen, Arc::new(png_bytes)));
                     }
                     let preview_url =
@@ -3719,10 +4105,12 @@ impl AppController {
         let archived = is_archived_offline(item, &self.settings.export_directory);
         let has_scene_layers = item.item_type == "image"
             && has_inspectable_2d_scene(&item.workshop_directory);
+        let can_run_original = crate::live_scene::is_runnable_scene_project(item);
         self.precomputed_meta.insert(
             key,
             ItemPrecomputedMeta {
                 has_scene_layers,
+                can_run_original,
                 is_archived_offline: archived,
                 extra: extra.clone(),
             },
@@ -3732,7 +4120,17 @@ impl AppController {
 
     fn build_payload_item(&mut self, item: &WallpaperItem) -> Option<WallpaperPayloadItem> {
         let media_url = self.try_build_media_url(&item.source_path)?;
-        let preview_url = if item.has_preview {
+        let workshop_dir = Path::new(&item.workshop_directory);
+        let live_poster = if item.original_type.eq_ignore_ascii_case("scene")
+            && item.item_type == "image"
+        {
+            crate::live_scene::existing_scene_live_poster(&item.workshop_id, workshop_dir)
+        } else {
+            None
+        };
+        let preview_url = if let Some(poster) = live_poster.as_deref() {
+            self.try_build_media_url(poster)
+        } else if item.has_preview {
             self.try_build_media_url(&item.preview_path)
         } else {
             None
@@ -3752,12 +4150,19 @@ impl AppController {
         if let Some(tracks) = &item.audio_paths {
             for p in tracks {
                 let path = Path::new(p);
-                if !path.is_file() {
-                    continue;
-                }
                 if let Some(url) = self.try_build_media_url(p) {
                     let size = fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
-                    let is_video_src = crate::media::detect_media_type(path) == Some("video");
+                    let is_video_src = crate::media::detect_media_type(path) == Some("video")
+                        || path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| {
+                                matches!(
+                                    e.to_ascii_lowercase().as_str(),
+                                    "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v"
+                                )
+                            })
+                            .unwrap_or(false);
                     audio_tracks.push(AudioTrackPayload {
                         name: if is_video_src {
                             format!("{} (视频原声)", item.title)
@@ -3778,6 +4183,7 @@ impl AppController {
             let computed = ItemPrecomputedMeta {
                 has_scene_layers: item.item_type == "image"
                     && has_inspectable_2d_scene(&item.workshop_directory),
+                can_run_original: crate::live_scene::is_runnable_scene_project(item),
                 is_archived_offline: is_archived_offline(item, &self.settings.export_directory),
                 extra: inspect_workshop_extra(&item.workshop_directory),
             };
@@ -3810,6 +4216,9 @@ impl AppController {
             audio_tracks,
             has_audio,
             has_scene_layers: item.item_type == "image" && meta.has_scene_layers,
+            can_run_original: item.original_type.eq_ignore_ascii_case("scene")
+                && item.item_type != "video"
+                && meta.can_run_original,
             asset_count,
             content_rating: meta.extra.content_rating,
             tags: meta.extra.tags,
@@ -3839,6 +4248,7 @@ impl AppController {
             ("video-previews", "video-previews.wallpapervault"),
             ("video-clips", "video-clips.wallpapervault"),
             ("layer-studio", "layer-studio.wallpapervault"),
+            ("scene-live-posters", "scene-posters.wallpapervault"),
         ] {
             let dir = cache.join(sub);
             let _ = fs::create_dir_all(&dir);
@@ -3903,16 +4313,160 @@ impl AppController {
         }
     }
 
+    fn register_scene_pkg_items(&self, items: &[WallpaperItem], replace: bool) {
+        let Ok(mut map) = self.scene_pkg_map.write() else {
+            return;
+        };
+        if replace {
+            map.clear();
+        }
+        for item in items {
+            if item.workshop_directory.trim().is_empty() {
+                continue;
+            }
+            let safe_id: String = item
+                .workshop_id
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect();
+            if safe_id.is_empty() {
+                continue;
+            }
+            let pkg = Path::new(&item.workshop_directory).join("scene.pkg");
+            if pkg.is_file() {
+                map.insert(safe_id, pkg);
+            }
+        }
+    }
+
+    fn apply_cache_directory_change(
+        &mut self,
+        next_dir: Option<String>,
+        request_id: Option<String>,
+    ) -> Result<(), String> {
+        let def_root = default_cache_root();
+        let def_norm = clean_path_str(&def_root).trim_end_matches(['\\', '/']).to_string();
+
+        let normalized_custom: Option<String> = match next_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(raw) => {
+                let mut pb = PathBuf::from(raw);
+                if pb.parent().is_none() {
+                    pb = pb.join("WallPullCache");
+                }
+                let cleaned = clean_path_str(&pb).trim_end_matches(['\\', '/']).to_string();
+                let mut workshop_roots =
+                    resolve_configured_workshop_roots(self.settings.workshop_root.as_deref());
+                for r in &self.detected_roots {
+                    if !workshop_roots.iter().any(|e| e.eq_ignore_ascii_case(r)) {
+                        workshop_roots.push(r.clone());
+                    }
+                }
+                let cleaned_lower = cleaned.to_ascii_lowercase();
+                for wr in &workshop_roots {
+                    let wr_clean = clean_path_str(Path::new(wr))
+                        .trim_end_matches(['\\', '/'])
+                        .to_ascii_lowercase();
+                    if !wr_clean.is_empty()
+                        && (cleaned_lower == wr_clean
+                            || cleaned_lower.starts_with(&format!("{wr_clean}\\"))
+                            || cleaned_lower.starts_with(&format!("{wr_clean}/"))
+                            || wr_clean.starts_with(&format!("{cleaned_lower}\\"))
+                            || wr_clean.starts_with(&format!("{cleaned_lower}/")))
+                    {
+                        return Err(
+                            "缓存目录不能设在 Wallpaper Engine 创意工坊目录内，请选择单独的文件夹。"
+                                .to_string(),
+                        );
+                    }
+                }
+                if cleaned.eq_ignore_ascii_case(&def_norm) {
+                    None
+                } else {
+                    Some(cleaned)
+                }
+            }
+        };
+
+        let old_root = cache_root();
+        let new_root = normalized_custom
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| def_root.clone());
+        let old_norm = clean_path_str(&old_root).trim_end_matches(['\\', '/']).to_string();
+        let new_norm = clean_path_str(&new_root).trim_end_matches(['\\', '/']).to_string();
+
+        if old_norm.eq_ignore_ascii_case(&new_norm) {
+            self.post_json(
+                "wallpapers.action.result",
+                json!({ "message": "当前已使用该缓存目录" }),
+                request_id.as_deref(),
+            );
+            return Ok(());
+        }
+
+        fs::create_dir_all(&new_root)
+            .map_err(|e| format!("无法写入所选缓存目录（{new_norm}）：{e}"))?;
+
+        self.scan_cancel.store(true, Ordering::SeqCst);
+        self.settings.custom_cache_directory = normalized_custom.clone();
+        set_custom_cache_override(self.settings.custom_cache_directory.as_deref());
+        save_settings_to(&settings_file_path(), &self.settings)?;
+        self.clear_dynamic_media_hosts();
+        self.map_initial_media_roots();
+
+        let tx_clean = self.tx.clone();
+        let hwnd_clean = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let _ = clear_media_cache_at(&old_root);
+            let sz = calculate_cache_size_bytes();
+            send_ui(&tx_clean, hwnd_clean, UiCommand::ApplyCacheSize(sz));
+        });
+
+        self.post_json("settings.value", &self.settings, request_id.as_deref());
+        self.post_json(
+            "app.state",
+            json!({
+                "native": true,
+                "settings": self.settings,
+                "defaultCacheDirectory": def_norm,
+            }),
+            request_id.as_deref(),
+        );
+        let msg = if let Some(custom) = &normalized_custom {
+            format!("缓存目录已切换至 {custom}，旧缓存已自动清理，正在重新索引…")
+        } else {
+            "已恢复默认缓存目录，旧目录缓存已自动清理，正在重新索引…".to_string()
+        };
+        self.post_json(
+            "wallpapers.action.result",
+            json!({ "message": msg }),
+            request_id.as_deref(),
+        );
+        self.start_scan(request_id, false);
+        Ok(())
+    }
+
     fn try_build_media_url(&mut self, path_str: &str) -> Option<String> {
         let clean_input = strip_verbatim_prefix(path_str);
         if clean_input.is_empty() {
             return None;
         }
         let path = Path::new(&clean_input);
+        let full_str = clean_path_str(path);
         if !path.is_file() {
+            if let Some(scenes_root) = self.mapped_hosts.get("scenes.wallpapervault") {
+                if let Some(rel) = strip_root_case_insensitive(&full_str, scenes_root) {
+                    let encoded = encode_url_path(rel);
+                    return Some(format!("https://scenes.wallpapervault/{encoded}"));
+                }
+            }
             return None;
         }
-        let full_str = clean_path_str(path);
 
         for (host, root) in &self.mapped_hosts {
             if let Some(rel) = strip_root_case_insensitive(&full_str, root) {
@@ -3948,8 +4502,14 @@ impl AppController {
     }
 
     fn update_localsend_catalog(&self) {
+        if self.self_test {
+            return;
+        }
         let list: Vec<WallpaperItem> = self.wallpapers.values().cloned().collect();
-        self.localsend.update_catalog(&list);
+        if let Ok(mut guard) = self.localsend_catalog_queue.0.lock() {
+            *guard = Some(list);
+            self.localsend_catalog_queue.1.notify_one();
+        }
     }
 }
 
@@ -4296,6 +4856,75 @@ fn snapshot_workshop_dirs(roots: &[String]) -> HashMap<String, ProjectDirStamp> 
     map
 }
 
+struct DirWatchHandles {
+    roots: Vec<String>,
+    handles: Vec<HANDLE>,
+    all_watched: bool,
+}
+
+impl DirWatchHandles {
+    fn open(roots: &[String]) -> Self {
+        let mut handles = Vec::new();
+        let mut all_watched = !roots.is_empty();
+        let flags = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_SIZE
+            | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        for root in roots {
+            if handles.len() >= 64 {
+                all_watched = false;
+                break;
+            }
+            if !Path::new(root).is_dir() {
+                all_watched = false;
+                continue;
+            }
+            let wide = HSTRING::from(root.as_str());
+            match unsafe { FindFirstChangeNotificationW(&wide, true, flags) } {
+                Ok(h) if !h.is_invalid() => handles.push(h),
+                _ => {
+                    all_watched = false;
+                }
+            }
+        }
+        Self {
+            roots: roots.to_vec(),
+            handles,
+            all_watched,
+        }
+    }
+
+    fn drain_pending(&mut self) {
+        if self.handles.is_empty() {
+            return;
+        }
+        for _ in 0..32 {
+            let status = unsafe { WaitForMultipleObjects(&self.handles, false, 0) };
+            let idx = status.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+            if idx < self.handles.len() {
+                if unsafe { FindNextChangeNotification(self.handles[idx]) }.is_err() {
+                    self.all_watched = false;
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for DirWatchHandles {
+    fn drop(&mut self) {
+        for h in self.handles.drain(..) {
+            if !h.is_invalid() {
+                unsafe {
+                    let _ = FindCloseChangeNotification(h);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_watcher_thread(
     tx: mpsc::Sender<UiCommand>,
@@ -4312,27 +4941,78 @@ fn start_watcher_thread(
         let mut confirmed_snapshot: Option<HashMap<String, ProjectDirStamp>> = None;
         let mut pending_snapshot: Option<(HashMap<String, ProjectDirStamp>, std::time::Instant)> =
             None;
+        let mut watch = DirWatchHandles {
+            roots: Vec::new(),
+            handles: Vec::new(),
+            all_watched: false,
+        };
+        let mut dirty = true;
 
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(2000));
             if watcher_stop.load(Ordering::SeqCst) {
                 break;
             }
-            if scan_busy.load(Ordering::SeqCst) {
-                pending_snapshot = None;
-                continue;
-            }
             let roots = roots_lock.lock().map(|g| g.clone()).unwrap_or_default();
             if roots.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(2000));
+                continue;
+            }
+            if watch.roots != roots {
+                watch = DirWatchHandles::open(&roots);
+                dirty = true;
+            }
+
+            if !dirty
+                && pending_snapshot.is_none()
+                && confirmed_snapshot.is_some()
+                && watch.all_watched
+                && !watch.handles.is_empty()
+            {
+                let status = unsafe { WaitForMultipleObjects(&watch.handles, false, 2000) };
+                if watcher_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if status == WAIT_TIMEOUT {
+                    continue;
+                }
+                let idx = status.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+                if idx < watch.handles.len() {
+                    if unsafe { FindNextChangeNotification(watch.handles[idx]) }.is_err() {
+                        watch = DirWatchHandles::open(&roots);
+                    }
+                    dirty = true;
+                } else {
+                    watch = DirWatchHandles::open(&roots);
+                    dirty = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            } else {
+                let wait_ms = if !dirty && pending_snapshot.is_none() && confirmed_snapshot.is_some() {
+                    8000
+                } else {
+                    2000
+                };
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                if watcher_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+
+            if scan_busy.load(Ordering::SeqCst) {
+                pending_snapshot = None;
                 continue;
             }
             let cur_snapshot = snapshot_workshop_dirs(&roots);
             let Some(confirmed) = &confirmed_snapshot else {
                 confirmed_snapshot = Some(cur_snapshot);
+                watch.drain_pending();
+                dirty = false;
                 continue;
             };
             if *confirmed == cur_snapshot {
                 pending_snapshot = None;
+                watch.drain_pending();
+                dirty = false;
                 continue;
             }
 
@@ -4401,6 +5081,8 @@ fn start_watcher_thread(
             let metas = compute_items_meta(&res.items, &export_dir);
             confirmed_snapshot = Some(cur_snapshot);
             pending_snapshot = None;
+            watch.drain_pending();
+            dirty = false;
             send_ui(
                 &tx,
                 hwnd,
@@ -4716,14 +5398,6 @@ fn cleanup_studio_cache_dir(cache_dir: &Path, keep_path: Option<&Path>) {
             let _ = fs::remove_file(p);
         }
     }
-}
-
-#[allow(dead_code)]
-fn _unused_helpers_check() {
-    let _ = find_executable("ffmpeg.exe");
-    let _ = is_recognized_media_path(Path::new("a.png"));
-    let _ = probe_or_fallback(Path::new("a.png"), None);
-    let _ = extract_scene_assets;
 }
 
 #[cfg(test)]

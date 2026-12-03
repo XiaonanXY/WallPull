@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { motion } from 'motion/react'
+import { AnimatePresence, motion } from 'motion/react'
 import { MusicNotes, ShieldCheck, Stack } from '@phosphor-icons/react'
 import Magnet from './Magnet.jsx'
 import HoloCard from './reactbits/HoloCard.jsx'
@@ -42,6 +42,9 @@ const PreviewCard = memo(function PreviewCard({
   cardHeight,
   selectionBorderMode,
   paused = false,
+  livePreviewEnabled = false,
+  liveRevision = 0,
+  liveScene = null,
   onContextMenuItem,
   onToggleFavorite,
   onSelect,
@@ -75,6 +78,9 @@ const PreviewCard = memo(function PreviewCard({
           key={item.id}
           item={item}
           paused={paused}
+          livePreviewEnabled={livePreviewEnabled}
+          liveRevision={liveRevision}
+          liveScene={liveScene}
           onIntrinsicSize={!hasKnownResolution ? handleIntrinsicSize : null}
         />
         {onToggleSelect ? (
@@ -159,7 +165,7 @@ const PreviewCard = memo(function PreviewCard({
                 className="fusion-archive-badge inline-flex items-center gap-1 rounded-full bg-emerald-600/88 px-2 py-0.5 text-[11px] font-medium text-white opacity-0 backdrop-blur-md transition-opacity"
               >
                 <ShieldCheck size={11} weight="fill" />
-                已典藏
+                已备份
               </span>
             ) : null}
           </div>
@@ -287,7 +293,9 @@ const PreviewCard = memo(function PreviewCard({
 const FusionDemo = memo(function FusionDemo({
   items,
   mode,
+  dragMode = 'spline',
   layoutMode = 'square',
+  transitionDir = 1,
   onSelect,
   onContextMenuItem,
   favoriteIds = [],
@@ -298,6 +306,8 @@ const FusionDemo = memo(function FusionDemo({
   cardSize = 230,
   cardHeight = 230,
   columnGap = 64,
+  projectPreview = null,
+  livePreviewEnabled = false,
   gridColumns = 0,
   selectionBorderMode = 'snake',
   showSize = false,
@@ -313,7 +323,7 @@ const FusionDemo = memo(function FusionDemo({
   const [intrinsicRatios, setIntrinsicRatios] = useState({})
   const gridRef = useRef(null)
   const springEnabled = !globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
-  useSpringCard(gridRef, springEnabled)
+  useSpringCard(gridRef, springEnabled, dragMode)
 
   const handleIntrinsicRatio = useCallback((id, ratio) => {
     if (!id || !Number.isFinite(ratio) || ratio <= 0) return
@@ -324,17 +334,13 @@ const FusionDemo = memo(function FusionDemo({
   }, [])
 
   const cols = Math.max(2, gridColumns || 4)
-  const layoutSig = `${layoutMode}:${cols}`
   const hasMountedRef = useRef(false)
-  const prevLayoutSigRef = useRef(layoutSig)
   const prevItemIdsRef = useRef(new Set(items.map(it => it.id)))
-  const isLayoutSwitching = hasMountedRef.current && prevLayoutSigRef.current !== layoutSig
 
   useEffect(() => {
     hasMountedRef.current = true
-    prevLayoutSigRef.current = layoutSig
     prevItemIdsRef.current = new Set(items.map(it => it.id))
-  }, [items, layoutSig])
+  }, [items])
 
   const layoutPlan = useMemo(() => {
     const gapX = columnGap > 0 ? columnGap : 64
@@ -350,7 +356,7 @@ const FusionDemo = memo(function FusionDemo({
       const x = col * (cardSize + gapX)
       const y = colHeights[col]
       colHeights[col] += slotHeight + metaHeight + gapY
-      return { item, slotHeight, x, y }
+      return { item, slotHeight, x, y, col }
     })
 
     const skeletonSlots = Array.from({ length: skeletonCount }, (_, i) => {
@@ -370,31 +376,60 @@ const FusionDemo = memo(function FusionDemo({
     return { itemSlots, renderSlots, skeletonSlots, totalWidth, totalHeight }
   }, [cardSize, cols, columnGap, intrinsicRatios, isAdaptive, items, resolvedCardHeight, skeletonCount])
 
-  const renderSlot = (item, slotHeight, x, y) => {
+  const allReplaced =
+    hasMountedRef.current &&
+    prevItemIdsRef.current.size > 0 &&
+    items.length > 0 &&
+    items.every(it => !prevItemIdsRef.current.has(it.id))
+
+  const renderSlot = (item, slotHeight, x, y, col) => {
     const sizeText = showSize ? ` · ${formatBytes(item.folderSize || item.fileSize)}` : ''
     const metaLabel = `${item.type === 'video' ? '视频' : '图片'}${
       item.resolution ? `  ${item.resolution}` : ''
     }${sizeText}`
     const totalSlotHeight = slotHeight + 52
     const wasAlreadyVisible = !hasMountedRef.current || prevItemIdsRef.current.has(item.id)
+    const enterDelay = allReplaced ? 0.055 + Math.min(col, 4) * 0.02 : 0
+    const slotVariants = {
+      enter: dir => ({
+        x: x + dir * (allReplaced ? 22 : 12),
+        y,
+        width: cardSize,
+        height: totalSlotHeight,
+        opacity: 0,
+        scale: 0.985,
+      }),
+      center: {
+        x,
+        y,
+        width: cardSize,
+        height: totalSlotHeight,
+        opacity: 1,
+        scale: 1,
+        transition: wasAlreadyVisible
+          ? { duration: 0.42, ease: [0.22, 1, 0.36, 1] }
+          : {
+              duration: allReplaced ? 0.36 : 0.32,
+              delay: enterDelay,
+              ease: [0.22, 1, 0.36, 1],
+            },
+      },
+      exit: dir => ({
+        x: x - dir * 24,
+        opacity: 0,
+        scale: 0.985,
+        pointerEvents: 'none',
+        transition: { duration: 0.21, ease: [0.32, 0.72, 0, 1] },
+      }),
+    }
     return (
       <motion.div
         key={item.id}
-        initial={
-          wasAlreadyVisible
-            ? false
-            : { x, y: y + 8, opacity: 0, scale: 0.975 }
-        }
-        animate={{ x, y, opacity: 1, scale: 1 }}
-        transition={
-          wasAlreadyVisible
-            ? { type: 'spring', stiffness: 270, damping: 29, mass: 0.85 }
-            : { duration: 0.22, ease: [0.22, 1, 0.36, 1] }
-        }
-        style={{
-          width: `${cardSize}px`,
-          height: `${totalSlotHeight}px`,
-        }}
+        custom={transitionDir}
+        variants={slotVariants}
+        initial={wasAlreadyVisible ? false : 'enter'}
+        animate="center"
+        exit="exit"
         className="fusion-grid-slot"
         data-spring-slot
       >
@@ -411,6 +446,9 @@ const FusionDemo = memo(function FusionDemo({
             cardHeight={slotHeight}
             selectionBorderMode={selectionBorderMode}
             paused={paused}
+            livePreviewEnabled={livePreviewEnabled}
+            liveRevision={projectPreview?.revisionById?.get(item.id) || 0}
+            liveScene={projectPreview?.liveScene || null}
             onContextMenuItem={onContextMenuItem}
             onToggleFavorite={onToggleFavorite}
             onSelect={onSelect}
@@ -444,15 +482,17 @@ const FusionDemo = memo(function FusionDemo({
     >
       <div
         ref={gridRef}
-        className={`fusion-grid ${isLayoutSwitching ? 'is-layout-switching' : ''}`}
+        className="fusion-grid"
         style={{
           width: `${layoutPlan.totalWidth}px`,
           height: `${layoutPlan.totalHeight}px`,
         }}
       >
-        {layoutPlan.renderSlots.map(({ item, slotHeight, x, y }) =>
-          renderSlot(item, slotHeight, x, y),
-        )}
+        <AnimatePresence initial={false} custom={transitionDir}>
+          {layoutPlan.renderSlots.map(({ item, slotHeight, x, y, col }) =>
+            renderSlot(item, slotHeight, x, y, col),
+          )}
+        </AnimatePresence>
         {layoutPlan.skeletonSlots.map(({ key, x, y }) => (
           <div
             key={key}

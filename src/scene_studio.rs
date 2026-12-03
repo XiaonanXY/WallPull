@@ -40,6 +40,7 @@ struct WorldTransform {
 struct SceneNode {
     id: i32,
     parent_id: Option<i32>,
+    attachment: Option<String>,
     name: String,
     visible: bool,
     image_model_path: Option<String>,
@@ -342,11 +343,6 @@ impl SceneStudioSession {
         preserve_transparency: bool,
         trim_transparent_bounds: bool,
     ) -> Result<(Vec<u8>, i32, i32, bool), String> {
-        let mut guard = self
-            .cache
-            .lock()
-            .map_err(|_| "拆解台渲染锁异常。".to_string())?;
-
         let mut scale_factor = 1.0f32;
         let mut out_w = self.canvas_width;
         let mut out_h = self.canvas_height;
@@ -357,32 +353,39 @@ impl SceneStudioSession {
             out_h = ((self.canvas_height as f32) * scale_factor).round().max(64.0) as i32;
         }
 
-        // Collect all missing textures & puppet meshes across visible layers and decode in parallel
+        // Collect all missing textures & puppet meshes under a short cache read lock, then release before disk I/O + Rayon decode
         let mut seen_tex_keys: HashSet<String> = HashSet::new();
         let mut missing_tex: Vec<(String, PkgSlice)> = Vec::new();
         let mut seen_puppet_keys: HashSet<String> = HashSet::new();
         let mut missing_puppets: Vec<(String, PkgSlice)> = Vec::new();
-
-        for (i, layer) in self.layers.iter().enumerate() {
-            if !visible_layer_indices.contains(&i) {
-                continue;
-            }
-            let tex_key = layer.tex_path.to_ascii_lowercase();
-            if !guard.decoded_tex.contains_key(&tex_key) && seen_tex_keys.insert(tex_key.clone()) {
-                missing_tex.push((tex_key, layer.tex_slice));
-            }
-            if let (Some(mdl_slice), Some(mdl_path)) =
-                (layer.puppet_slice, layer.puppet_mdl_path.as_deref())
-            {
-                let pkey = mdl_path.to_ascii_lowercase();
-                if !guard.puppet_meshes.contains_key(&pkey) && seen_puppet_keys.insert(pkey.clone())
+        {
+            let guard = self
+                .cache
+                .lock()
+                .map_err(|_| "拆解台渲染锁异常。".to_string())?;
+            for (i, layer) in self.layers.iter().enumerate() {
+                if !visible_layer_indices.contains(&i) {
+                    continue;
+                }
+                let tex_key = layer.tex_path.to_ascii_lowercase();
+                if !guard.decoded_tex.contains_key(&tex_key) && seen_tex_keys.insert(tex_key.clone()) {
+                    missing_tex.push((tex_key, layer.tex_slice));
+                }
+                if let (Some(mdl_slice), Some(mdl_path)) =
+                    (layer.puppet_slice, layer.puppet_mdl_path.as_deref())
                 {
-                    missing_puppets.push((pkey, mdl_slice));
+                    let pkey = mdl_path.to_ascii_lowercase();
+                    if !guard.puppet_meshes.contains_key(&pkey)
+                        && seen_puppet_keys.insert(pkey.clone())
+                    {
+                        missing_puppets.push((pkey, mdl_slice));
+                    }
                 }
             }
         }
 
-        let mut local_tex: HashMap<String, Arc<DecodedTexRgba>> = HashMap::new();
+        let mut decoded_tex_batch: Vec<(String, Arc<DecodedTexRgba>)> = Vec::new();
+        let mut parsed_puppets: Vec<(String, Option<Arc<PuppetMesh>>)> = Vec::new();
         if !missing_tex.is_empty() || !missing_puppets.is_empty() {
             let mut f = File::open(&self.scene_package_path)
                 .map_err(|e| format!("无法打开 scene.pkg：{e}"))?;
@@ -403,11 +406,30 @@ impl SceneStudioSession {
             }
             drop(f);
 
-            let decoded_tex_batch: Vec<(String, Arc<DecodedTexRgba>)> = raw_tex_payloads
+            decoded_tex_batch = raw_tex_payloads
                 .into_par_iter()
                 .filter_map(|(k, bytes)| try_decode_to_rgba(&bytes).map(|d| (k, Arc::new(d))))
                 .collect();
+
+            parsed_puppets = raw_puppet_payloads
+                .into_par_iter()
+                .map(|(k, bytes)| (k, try_parse_puppet_mesh(&bytes).map(Arc::new)))
+                .collect();
+        }
+
+        // Insert decoded assets and snapshot Arc handles for visible layers, then drop cache lock before compositing
+        let mut local_tex: HashMap<String, Arc<DecodedTexRgba>> = HashMap::new();
+        let mut render_plan: Vec<(usize, Arc<DecodedTexRgba>, Option<Arc<PuppetMesh>>)> =
+            Vec::new();
+        {
+            let mut guard = self
+                .cache
+                .lock()
+                .map_err(|_| "拆解台渲染锁异常。".to_string())?;
             for (k, tex_arc) in decoded_tex_batch {
+                if guard.decoded_tex.contains_key(&k) {
+                    continue;
+                }
                 let len = tex_arc.rgba.len();
                 if guard.cached_bytes + len <= 512 * 1024 * 1024 {
                     guard.cached_bytes += len;
@@ -416,13 +438,29 @@ impl SceneStudioSession {
                     local_tex.insert(k, tex_arc);
                 }
             }
-
-            let parsed_puppets: Vec<(String, Option<Arc<PuppetMesh>>)> = raw_puppet_payloads
-                .into_par_iter()
-                .map(|(k, bytes)| (k, try_parse_puppet_mesh(&bytes).map(Arc::new)))
-                .collect();
             for (k, p) in parsed_puppets {
-                guard.puppet_meshes.insert(k, p);
+                guard.puppet_meshes.entry(k).or_insert(p);
+            }
+            for (i, layer) in self.layers.iter().enumerate() {
+                if !visible_layer_indices.contains(&i) {
+                    continue;
+                }
+                let tex_key = layer.tex_path.to_ascii_lowercase();
+                let Some(tex) = guard
+                    .decoded_tex
+                    .get(&tex_key)
+                    .or_else(|| local_tex.get(&tex_key))
+                    .cloned()
+                else {
+                    continue;
+                };
+                let puppet = layer
+                    .puppet_mdl_path
+                    .as_deref()
+                    .and_then(|mdl| guard.puppet_meshes.get(&mdl.to_ascii_lowercase()))
+                    .and_then(|opt| opt.as_ref())
+                    .cloned();
+                render_plan.push((i, tex, puppet));
             }
         }
 
@@ -430,34 +468,15 @@ impl SceneStudioSession {
         let mut dummy_overlay = false;
         let mut drawn_count = 0usize;
 
-        for (i, layer) in self.layers.iter().enumerate() {
-            if !visible_layer_indices.contains(&i) {
-                continue;
-            }
-            let tex_key = layer.tex_path.to_ascii_lowercase();
-            let Some(tex) = guard
-                .decoded_tex
-                .get(&tex_key)
-                .or_else(|| local_tex.get(&tex_key))
-                .cloned()
-            else {
-                continue;
-            };
-
-            let puppet = layer
-                .puppet_mdl_path
-                .as_deref()
-                .and_then(|mdl| guard.puppet_meshes.get(&mdl.to_ascii_lowercase()))
-                .and_then(|opt| opt.as_ref())
-                .cloned();
-
+        for (i, tex, puppet) in &render_plan {
+            let layer = &self.layers[*i];
             if render_single_layer(
                 &mut canvas,
                 out_w,
                 out_h,
                 scale_factor,
                 layer,
-                &tex,
+                tex,
                 puppet.as_deref(),
                 &mut dummy_overlay,
                 drawn_count,
@@ -465,7 +484,6 @@ impl SceneStudioSession {
                 drawn_count += 1;
             }
         }
-        drop(guard);
 
         if !preserve_transparency {
             for i in (3..canvas.len()).step_by(4) {
@@ -589,6 +607,12 @@ fn try_parse_scene_header(
             .get("parent")
             .and_then(|v| v.as_i64())
             .map(|p| p as i32);
+        let attachment = obj
+            .get("attachment")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let name = obj
             .get("name")
             .and_then(|v| v.as_str())
@@ -617,6 +641,7 @@ fn try_parse_scene_header(
         let node = SceneNode {
             id,
             parent_id,
+            attachment,
             name: name.clone(),
             visible,
             image_model_path,
@@ -640,6 +665,53 @@ fn try_parse_scene_header(
         raw_objects.push(node);
     }
 
+    // Universally apply rest-pose MDAT puppet bone attachment offsets for ANY child carrying
+    // `"attachment"` so bone-rigged parts (heads, faces, hair, arms, accessories) land at their
+    // exact world positions across every 2D scene wallpaper.
+    let mut parent_attachments: HashMap<i32, HashMap<String, [f32; 2]>> = HashMap::new();
+    for node in &mut raw_objects {
+        let (Some(att_name), Some(pid)) = (node.attachment.as_deref(), node.parent_id) else {
+            continue;
+        };
+        let attachments = parent_attachments.entry(pid).or_insert_with(|| {
+            let Some(parent_node) = by_id.get(&pid) else {
+                return HashMap::new();
+            };
+            let Some(model_path) = parent_node.image_model_path.as_deref() else {
+                return HashMap::new();
+            };
+            let norm_model = model_path.replace('\\', "/").to_ascii_lowercase();
+            let Some(model_slice) = entry_map.get(&norm_model).copied() else {
+                return HashMap::new();
+            };
+            let Some(model_bytes) = read_slice(pkg_file, model_slice) else {
+                return HashMap::new();
+            };
+            let Ok(model_json) = serde_json::from_slice::<Value>(&model_bytes) else {
+                return HashMap::new();
+            };
+            let Some(puppet_path) = model_json.get("puppet").and_then(|v| v.as_str()) else {
+                return HashMap::new();
+            };
+            let norm_puppet = puppet_path.replace('\\', "/").to_ascii_lowercase();
+            let Some(puppet_slice) = entry_map.get(&norm_puppet).copied() else {
+                return HashMap::new();
+            };
+            let Some(mdl_bytes) = read_slice(pkg_file, puppet_slice) else {
+                return HashMap::new();
+            };
+            apolline_scene::puppet::Puppet::parse_attachments(&mdl_bytes)
+        });
+        if let Some(&[dx, dy]) = attachments.get(att_name) {
+            node.origin_x += dx;
+            node.origin_y += dy;
+            if let Some(entry) = by_id.get_mut(&node.id) {
+                entry.origin_x = node.origin_x;
+                entry.origin_y = node.origin_y;
+            }
+        }
+    }
+
     let mut layers = Vec::new();
     for node in &raw_objects {
         if node.has_particle || node.has_text {
@@ -648,7 +720,7 @@ fn try_parse_scene_header(
         let Some(model_path) = node.image_model_path.as_deref() else {
             continue;
         };
-        let lower_model = model_path.to_ascii_lowercase();
+        let lower_model = model_path.replace('\\', "/").to_ascii_lowercase();
         if lower_model.is_empty()
             || lower_model.starts_with("models/util/")
             || lower_model.starts_with("models/solid_instance_")
@@ -665,7 +737,7 @@ fn try_parse_scene_header(
         else {
             continue;
         };
-        let Some(&tex_slice) = entry_map.get(&tex_path.to_ascii_lowercase()) else {
+        let Some(&tex_slice) = entry_map.get(&tex_path.replace('\\', "/").to_ascii_lowercase()) else {
             continue;
         };
         if tex_slice.length == 0 || tex_slice.length > 128 * 1024 * 1024 {
@@ -673,7 +745,7 @@ fn try_parse_scene_header(
         }
 
         let puppet_slice = puppet_mdl_path.as_deref().and_then(|mdl| {
-            let s = entry_map.get(&mdl.to_ascii_lowercase()).copied()?;
+            let s = entry_map.get(&mdl.replace('\\', "/").to_ascii_lowercase()).copied()?;
             if s.length > 64 && s.length <= 16 * 1024 * 1024 {
                 Some(s)
             } else {
@@ -724,7 +796,7 @@ fn try_parse_scene_header(
 fn find_root_ancestor_id(node: &SceneNode, by_id: &HashMap<i32, SceneNode>) -> Option<i32> {
     let mut root_id = None;
     let mut cur = node;
-    for _ in 0..16 {
+    for _ in 0..64 {
         let Some(pid) = cur.parent_id else { break };
         let Some(parent) = by_id.get(&pid) else {
             break;
@@ -792,12 +864,11 @@ fn build_manifest(
                     format!("char:{s}"),
                     s.to_string(),
                 )
-            } else if let Some(ancestor) = layer
+            } else if let Some((rid, ancestor)) = layer
                 .root_ancestor_id
-                .and_then(|rid| root_names.get(&rid))
-                .filter(|s| !s.trim().is_empty())
+                .and_then(|rid| root_names.get(&rid).map(|ancestor| (rid, ancestor)))
+                .filter(|(_, s)| !s.trim().is_empty())
             {
-                let rid = layer.root_ancestor_id.unwrap();
                 let r = if is_effect_name(ancestor) {
                     "effect"
                 } else {
@@ -934,11 +1005,10 @@ pub fn extract_subject_stem(raw_name: &str) -> Option<String> {
         }
     }
 
-    let name_lower = name.to_lowercase();
     let char_indices: Vec<(usize, char)> = name.char_indices().collect();
     for pos in 2..char_indices.len() {
         let byte_idx = char_indices[pos].0;
-        let tail = &name_lower[byte_idx..];
+        let tail = name[byte_idx..].to_lowercase();
         for &tok in PART_SUFFIX_TOKENS {
             let tok_lower = tok.to_lowercase();
             if tail.starts_with(&tok_lower) {
@@ -1479,6 +1549,30 @@ fn sample_bilinear(
 }
 
 fn try_parse_puppet_mesh(mdl: &[u8]) -> Option<PuppetMesh> {
+    // Prefer the full universal apolline-scene puppet parser (handles MDLV v13..=v23,
+    // all vertex flag layouts, and planar extensions cleanly across every 2D scene).
+    if let Ok(puppet) = apolline_scene::puppet::Puppet::parse_best_effort(mdl) {
+        if !puppet.corners.is_empty() && !puppet.triangles.is_empty() {
+            let vertices = puppet
+                .corners
+                .iter()
+                .map(|c| PuppetVertex {
+                    x: c.position[0],
+                    y: c.position[1],
+                    u: c.uv[0],
+                    v: c.uv[1],
+                })
+                .collect();
+            let mut indices = Vec::with_capacity(puppet.triangles.len() * 3);
+            for tri in &puppet.triangles {
+                indices.push(tri[0]);
+                indices.push(tri[1]);
+                indices.push(tri[2]);
+            }
+            return Some(PuppetMesh { vertices, indices });
+        }
+    }
+
     if mdl.len() < 64 || &mdl[0..4] != b"MDLV" {
         return None;
     }
@@ -1609,7 +1703,10 @@ fn try_resolve_tex_path(
         .get("puppet")
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
-    let mat_path = m_root.get("material").and_then(|v| v.as_str())?;
+    let mat_path = m_root
+        .get("material")
+        .and_then(|v| v.as_str())?
+        .replace('\\', "/");
     let mat_slice = *entry_map.get(&mat_path.to_ascii_lowercase())?;
     if mat_slice.length > 256 * 1024 {
         return None;
@@ -1648,12 +1745,19 @@ fn try_resolve_tex_path(
         .as_array()?
         .first()?
         .as_str()?
-        .trim();
+        .trim()
+        .replace('\\', "/");
     if tex_name.is_empty() {
         return None;
     }
 
-    let candidate = if tex_name.to_ascii_lowercase().ends_with(".tex") {
+    let candidate = if tex_name.to_ascii_lowercase().starts_with("materials/") {
+        if tex_name.to_ascii_lowercase().ends_with(".tex") {
+            tex_name.clone()
+        } else {
+            format!("{tex_name}.tex")
+        }
+    } else if tex_name.to_ascii_lowercase().ends_with(".tex") {
         format!("materials/{tex_name}")
     } else {
         format!("materials/{tex_name}.tex")
@@ -1661,7 +1765,11 @@ fn try_resolve_tex_path(
     if entry_map.contains_key(&candidate.to_ascii_lowercase()) {
         return Some((candidate, puppet_mdl_path, blend_mode));
     }
-    let alt = format!("{tex_name}.tex");
+    let alt = if tex_name.to_ascii_lowercase().ends_with(".tex") {
+        tex_name
+    } else {
+        format!("{tex_name}.tex")
+    };
     if entry_map.contains_key(&alt.to_ascii_lowercase()) {
         return Some((alt, puppet_mdl_path, blend_mode));
     }
@@ -1670,7 +1778,7 @@ fn try_resolve_tex_path(
 
 fn is_node_visible(node: &SceneNode, by_id: &HashMap<i32, SceneNode>) -> bool {
     let mut cur = Some(node);
-    for _ in 0..16 {
+    for _ in 0..64 {
         let Some(n) = cur else { break };
         if !n.visible {
             return false;
@@ -1683,7 +1791,7 @@ fn is_node_visible(node: &SceneNode, by_id: &HashMap<i32, SceneNode>) -> bool {
 fn compute_world_transform(node: &SceneNode, by_id: &HashMap<i32, SceneNode>) -> WorldTransform {
     let mut chain = vec![node.clone()];
     let mut cur = node;
-    for _ in 0..16 {
+    for _ in 0..64 {
         let Some(pid) = cur.parent_id else { break };
         let Some(p) = by_id.get(&pid) else { break };
         chain.push(p.clone());
@@ -1815,6 +1923,8 @@ mod tests {
         assert_eq!(extract_subject_stem("芙宁娜身体 2").as_deref(), Some("芙宁娜"));
         assert_eq!(extract_subject_stem("Jinx_hair_L").as_deref(), Some("Jinx"));
         assert_eq!(extract_subject_stem("背景底图"), None);
+        assert_eq!(extract_subject_stem("KKKa"), None);
+        assert_eq!(extract_subject_stem("İİ_hair").as_deref(), Some("İİ"));
     }
 
     #[test]
@@ -1847,5 +1957,31 @@ mod tests {
         mdl.extend_from_slice(&(-6i32).to_le_bytes()); // negative idx_byte_len
         mdl.extend_from_slice(&[0u8; 16]);
         assert!(try_parse_puppet_mesh(&mdl).is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn render_scene_pkg_from_env() {
+        let pkg = std::env::var("WALLPULL_TEST_SCENE_PKG").expect("pkg path");
+        let out = std::env::var("WALLPULL_TEST_OUT_PNG").expect("out png");
+        let session = open_studio_session(Path::new(&pkg)).expect("open studio session");
+        let visible: HashSet<usize> = session
+            .manifest
+            .layers
+            .iter()
+            .filter(|l| l.default_visible)
+            .map(|l| l.index)
+            .collect();
+        let res = session
+            .render_subset_to_png(Path::new(&out), &visible, 1280, true, false)
+            .expect("render composite");
+        assert!(res.has_pixels);
+        println!(
+            "RENDER_OK layers={} visible={} out={}x{}",
+            session.manifest.layers.len(),
+            visible.len(),
+            res.width,
+            res.height
+        );
     }
 }

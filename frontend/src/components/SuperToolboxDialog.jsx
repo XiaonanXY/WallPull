@@ -6,6 +6,7 @@ import {
   ArrowsLeftRight,
   Check,
   FileZip,
+  FilmStrip,
   FolderOpen,
   HardDrive,
   Lightning,
@@ -22,22 +23,11 @@ import { formatBytes } from '../appConfig.js'
 import FfmpegStatusBanner from './ui/FfmpegStatusBanner.jsx'
 import FluxProgressBar from './reactbits/FluxProgressBar.jsx'
 
-const LAYOUT_SCHEMES = [
-  { id: 'sidebar', label: '侧面工作台' },
-  { id: 'bento', label: '全景工作台' },
-  { id: 'dual', label: '双页工作台' },
-]
-
 const SIDEBAR_SECTIONS = [
-  { id: 'archive', label: '收藏典藏', icon: Vault },
-  { id: 'cleanup', label: '空间清理', icon: SlidersHorizontal },
-  { id: 'format', label: '格式转换', icon: ArrowsLeftRight },
-  { id: 'unpack', label: '文件解包', icon: Package },
-]
-
-const DUAL_TABS = [
-  { id: 'library', label: '壁纸库管理', icon: Vault },
-  { id: 'media', label: '外部文件处理', icon: ArrowsLeftRight },
+  { id: 'format', label: '格式转换', subtitle: '批量转换本地图片、视频与常见音频格式', icon: ArrowsLeftRight },
+  { id: 'cleanup', label: '空间整理', subtitle: '查找重复壁纸、迁移工坊目录与压缩大体积视频', icon: SlidersHorizontal },
+  { id: 'archive', label: '离线备份', subtitle: '把收藏的壁纸备份到本地目录，脱机也能保留', icon: Vault },
+  { id: 'unpack', label: '文件解包', subtitle: '解包 Wallpaper Engine 的 .pkg 与 .tex 素材文件', icon: Package },
 ]
 
 const FORMAT_GROUPS = [
@@ -61,7 +51,7 @@ const FORMAT_GROUPS = [
     ],
   },
   {
-    title: '音频提取与互转',
+    title: '音频提取与转换',
     items: [
       { value: 'mp3', label: 'MP3' },
       { value: 'flac', label: 'FLAC 无损' },
@@ -72,8 +62,8 @@ const FORMAT_GROUPS = [
 ]
 
 const BADGE_OPTIONS = [
-  { value: false, label: '隐藏已典藏标签' },
-  { value: true, label: '启用已典藏标签' },
+  { value: false, label: '隐藏角标' },
+  { value: true, label: '显示角标' },
 ]
 
 export default function SuperToolboxDialog({
@@ -95,19 +85,9 @@ export default function SuperToolboxDialog({
   onOpenDuplicates,
   ffmpegStatus = null,
 }) {
-  const [sidebarTab, setSidebarTab] = useState('archive')
-  const [dualTab, setDualTab] = useState('library')
+  const [sidebarTab, setSidebarTab] = useState('format')
   const [targetFormat, setTargetFormat] = useState('png')
   const [selectedVideoIds, setSelectedVideoIds] = useState([])
-
-  const layoutScheme = ['sidebar', 'bento', 'dual'].includes(settings?.toolboxLayout)
-    ? settings.toolboxLayout
-    : 'bento'
-
-  const selectLayoutScheme = nextId => {
-    if (nextId === layoutScheme) return
-    persistSettings?.({ toolboxLayout: nextId })
-  }
 
   useEffect(() => {
     if (!open || !isNative) return
@@ -136,6 +116,8 @@ export default function SuperToolboxDialog({
   const archivedFavoriteCount = liveFavoriteIds.length - unarchivedFavoriteIds.length
   const showArchivedBadge = Boolean(settings?.showArchivedBadge)
   const activeTaskKind = busy ? (taskProgress?.taskKind || null) : null
+  const activeSectionMeta =
+    SIDEBAR_SECTIONS.find(sec => sec.id === sidebarTab) || SIDEBAR_SECTIONS[0]
 
   const largeVideos = useMemo(
     () =>
@@ -172,34 +154,34 @@ export default function SuperToolboxDialog({
   }
 
   const archiveButtonLabel = activeTaskKind === 'archive'
-    ? '正在典藏…'
+    ? '正在备份…'
     : liveFavoriteIds.length > 0 && unarchivedFavoriteIds.length === 0
-      ? '已全部典藏'
+      ? '已全部备份'
       : archivedFavoriteCount > 0
-        ? `典藏新增收藏 (${unarchivedFavoriteIds.length})`
-        : `典藏全部收藏 (${liveFavoriteIds.length})`
+        ? `备份新增收藏 (${unarchivedFavoriteIds.length})`
+        : `备份全部收藏 (${liveFavoriteIds.length})`
 
-  const renderArchiveCard = (compact = false) => (
-    <div className={`rounded-2xl border border-base-300/75 bg-base-200/45 ${compact ? 'p-4' : 'p-5'}`}>
+  const renderArchiveCard = () => (
+    <div className="rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
       <div className="flex flex-wrap items-start justify-between gap-2.5">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <Vault size={17} weight="fill" className="shrink-0 text-primary" />
-            <h3 className="text-sm font-semibold">收藏典藏</h3>
+            <h3 className="text-sm font-semibold">收藏离线备份</h3>
             <span className="rounded-full bg-base-300/60 px-2.5 py-0.5 text-[11px] font-medium text-base-content/75 tabular-nums">
-              已收藏 {liveFavoriteIds.length} 项 · 已典藏 {archivedFavoriteCount} 项
+              已收藏 {liveFavoriteIds.length} 项 · 已备份 {archivedFavoriteCount} 项
             </span>
           </div>
         </div>
       </div>
 
       {migrationStatus?.archiveDirectory ? (
-        <p className="mt-1.5 truncate text-[11px] text-base-content/50">
-          典藏路径：{migrationStatus.archiveDirectory}
+        <p className="mt-2 truncate text-xs text-base-content/55">
+          备份目录：{migrationStatus.archiveDirectory}
         </p>
       ) : null}
 
-      <div className={`flex flex-wrap items-center justify-between gap-2.5 ${compact ? 'mt-3' : 'mt-4'}`}>
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -216,7 +198,7 @@ export default function SuperToolboxDialog({
           </button>
           <button
             type="button"
-            className="btn btn-ghost btn-sm gap-1.5"
+            className="btn btn-sm wp-action-btn gap-1.5"
             disabled={!isNative}
             onClick={() => sendNativeMessage('wallpapers.open-archive-dir.request', {})}
           >
@@ -226,8 +208,8 @@ export default function SuperToolboxDialog({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs text-base-content/65">卡片典藏角标</span>
-          <div className="wv-segmented" role="group" aria-label="卡片已典藏标签显示模式">
+          <span className="text-xs text-base-content/65">卡片备份角标</span>
+          <div className="wv-segmented" role="group" aria-label="卡片备份角标显示方式">
             {BADGE_OPTIONS.map(opt => {
               const active = showArchivedBadge === opt.value
               return (
@@ -257,62 +239,48 @@ export default function SuperToolboxDialog({
     </div>
   )
 
-  const renderDuplicateCard = (compact = false) => (
-    <div className={`flex flex-col justify-between rounded-2xl border border-base-300/75 bg-base-200/45 ${compact ? 'p-4' : 'p-5'}`}>
-      <div className={compact ? 'flex items-center justify-between gap-3' : ''}>
-        <div className="min-w-0">
-          <h3 className="flex items-center gap-2 text-sm font-semibold">
-            <MagnifyingGlass size={16} weight="bold" className="shrink-0 text-primary" />
-            重复壁纸清理
-          </h3>
-        </div>
-        {compact ? (
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm shrink-0"
-            disabled={!isNative}
-            onClick={() => {
-              onClose?.()
-              onOpenDuplicates?.()
-            }}
-          >
-            扫描重复
-          </button>
-        ) : null}
+  const renderDuplicateCard = () => (
+    <div className="flex h-full flex-col justify-between rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
+      <div>
+        <h3 className="flex items-center gap-2 text-sm font-semibold">
+          <MagnifyingGlass size={16} weight="bold" className="shrink-0 text-primary" />
+          重复壁纸
+        </h3>
+        <p className="mt-1 text-xs leading-relaxed text-base-content/60">
+          按画面特征找出内容重复的壁纸，快速释放重复占用的空间。
+        </p>
       </div>
-      {!compact ? (
-        <div className="mt-4">
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            disabled={!isNative}
-            onClick={() => {
-              onClose?.()
-              onOpenDuplicates?.()
-            }}
-          >
-            扫描重复壁纸
-          </button>
-        </div>
-      ) : null}
+      <div className="mt-4">
+        <button
+          type="button"
+          className="btn btn-sm wp-action-btn"
+          disabled={!isNative}
+          onClick={() => {
+            onClose?.()
+            onOpenDuplicates?.()
+          }}
+        >
+          扫描重复壁纸
+        </button>
+      </div>
     </div>
   )
 
-  const renderMigrationCard = (compact = false) => (
-    <div className={`flex flex-col justify-between rounded-2xl border border-base-300/75 bg-base-200/45 ${compact ? 'p-4' : 'p-5'}`}>
+  const renderMigrationCard = () => (
+    <div className="flex h-full flex-col justify-between rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
       <div>
         <h3 className="flex items-center gap-2 text-sm font-semibold">
           <HardDrive size={16} weight="fill" className="shrink-0 text-primary" />
-          工坊目录迁移
+          目录迁移
         </h3>
-        <p className="mt-1 break-all text-xs leading-relaxed text-base-content/65">
+        <p className="mt-1 break-all text-xs leading-relaxed text-base-content/60">
           {migrationStatus?.workshopRoot
             ? `当前目录：${migrationStatus.workshopRoot}（${formatBytes(migrationStatus.totalBytes)}）`
             : '正在检测工坊目录…'}
         </p>
       </div>
       {migrationStatus?.isJunction ? (
-        <div className={`${compact ? 'mt-3' : 'mt-4'} flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-500/12 px-3 py-2 text-xs font-medium text-emerald-600 dark:text-emerald-400`}>
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-500/12 px-3 py-2 text-xs font-medium text-emerald-600 dark:text-emerald-400">
           <span className="min-w-0 truncate">已映射至：{migrationStatus.linkTarget}</span>
           <button
             type="button"
@@ -329,7 +297,7 @@ export default function SuperToolboxDialog({
           </button>
         </div>
       ) : (
-        <div className={compact ? 'mt-3' : 'mt-4'}>
+        <div className="mt-4">
           <button
             type="button"
             className="btn btn-outline btn-primary btn-sm"
@@ -344,15 +312,14 @@ export default function SuperToolboxDialog({
     </div>
   )
 
-  const renderVideoSlimCard = (compact = false) => (
-    <div
-      className={`rounded-2xl border border-base-300/75 bg-base-200/45 ${
-        compact ? 'flex min-h-0 flex-1 flex-col p-4' : 'p-5'
-      }`}
-    >
+  const renderVideoSlimCard = () => (
+    <div className="rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div>
-          <h3 className="text-sm font-semibold">视频体积压缩</h3>
+          <h3 className="flex items-center gap-2 text-sm font-semibold">
+            <FilmStrip size={16} weight="fill" className="shrink-0 text-primary" />
+            视频压缩
+          </h3>
         </div>
         <div className="flex items-center gap-1.5">
           {largeVideos.length > 0 ? (
@@ -392,13 +359,7 @@ export default function SuperToolboxDialog({
       </div>
 
       {largeVideos.length > 0 ? (
-        <div
-          className={`mt-3 grid gap-2 ${
-            compact
-              ? 'min-h-40 flex-1 grid-cols-1 content-start overflow-y-auto pr-1'
-              : 'grid-cols-1 sm:grid-cols-2'
-          }`}
-        >
+        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
           {largeVideos.map(video => {
             const checked = activeVideoIds.includes(video.id)
             return (
@@ -434,18 +395,18 @@ export default function SuperToolboxDialog({
         </div>
       ) : (
         <p className="mt-3 text-xs text-base-content/55">
-          当前壁纸库内暂无超过 35 MB 的大型视频文件。
+          当前壁纸库内暂无超过 35 MB 的大体积视频文件。
         </p>
       )}
     </div>
   )
 
-  const renderFormatCard = (compact = false) => (
-    <div className={`space-y-3.5 rounded-2xl border border-base-300/75 bg-base-200/45 ${compact ? 'p-4' : 'p-5'}`}>
+  const renderFormatCard = () => (
+    <div className="space-y-3.5 rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="flex items-center gap-2 text-sm font-semibold">
           <ArrowsLeftRight size={16} weight="bold" className="text-primary" />
-          格式转换
+          批量格式转换
         </h3>
         <div className="flex items-center gap-1.5">
           {toolboxFiles.length > 0 ? (
@@ -470,20 +431,10 @@ export default function SuperToolboxDialog({
         </div>
       </div>
 
-      <div
-        className={`grid grid-cols-1 gap-3.5 ${compact ? '' : 'lg:grid-cols-12'}`}
-      >
-        <div
-          className={`rounded-xl border border-dashed border-base-300 bg-base-100/55 p-3 ${
-            compact ? '' : 'min-h-48 lg:col-span-5'
-          }`}
-        >
+      <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
+        <div className="min-h-48 rounded-xl border border-dashed border-base-300 bg-base-100/60 p-3 lg:col-span-5">
           {toolboxFiles.length === 0 ? (
-            <div
-              className={`flex flex-col items-center justify-center gap-1.5 text-center ${
-                compact ? 'py-4' : 'h-40'
-              }`}
-            >
+            <div className="flex h-40 flex-col items-center justify-center gap-1.5 text-center">
               <Sparkle size={20} weight="duotone" className="text-primary/75" />
               <p className="text-xs text-base-content/70">
                 支持图片、视频与常见音频文件
@@ -525,8 +476,8 @@ export default function SuperToolboxDialog({
           )}
         </div>
 
-        <div className={`space-y-3 ${compact ? '' : 'lg:col-span-7'}`}>
-          <div className="space-y-2.5 rounded-xl border border-base-300/70 bg-base-100/55 p-3">
+        <div className="space-y-3 lg:col-span-7">
+          <div className="space-y-2.5 rounded-xl border border-base-300/70 bg-base-100/60 p-3">
             {FORMAT_GROUPS.map(group => (
               <div key={group.title} className="space-y-1">
                 <p className="text-[11px] font-semibold text-base-content/55">
@@ -579,29 +530,20 @@ export default function SuperToolboxDialog({
     </div>
   )
 
-  const renderUnpackCard = (inline = false) => (
-    <div
-      className={`rounded-2xl border border-base-300/75 bg-base-200/45 ${
-        inline
-          ? 'flex flex-wrap items-center justify-between gap-3.5 p-4'
-          : 'flex flex-col items-center justify-center p-5 py-10 text-center'
-      }`}
-    >
-      <div className={inline ? 'flex min-w-0 flex-1 items-center gap-3' : 'flex flex-col items-center'}>
-        <span
-          className={`flex shrink-0 items-center justify-center rounded-2xl bg-primary/14 text-primary ${
-            inline ? 'h-10 w-10' : 'h-14 w-14'
-          }`}
-        >
-          <FileZip size={inline ? 20 : 28} weight="duotone" />
-        </span>
-        <div className={inline ? 'min-w-0' : 'mt-4 max-w-lg'}>
-          <h3 className="text-sm font-semibold">解包 .pkg / .tex 文件</h3>
-        </div>
+  const renderUnpackCard = () => (
+    <div className="flex flex-col items-center justify-center rounded-2xl border border-base-300/75 bg-base-200/42 p-6 py-12 text-center">
+      <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-primary/14 text-primary">
+        <FileZip size={28} weight="duotone" />
+      </span>
+      <div className="mt-4 max-w-md space-y-1">
+        <h3 className="text-sm font-semibold">解包 .pkg / .tex 文件</h3>
+        <p className="text-xs leading-relaxed text-base-content/55">
+          直接选取本地场景资源包或贴图文件，将里面的图片与素材还原导出到指定目录。
+        </p>
       </div>
       <button
         type="button"
-        className={`btn btn-primary btn-sm shrink-0 gap-2 ${inline ? 'px-4' : 'mt-5 px-6'}`}
+        className="btn btn-primary btn-sm mt-5 shrink-0 gap-2 px-6"
         disabled={!isNative || busy}
         onClick={() => sendNativeMessage('toolbox.packages.unpack', {})}
       >
@@ -624,7 +566,7 @@ export default function SuperToolboxDialog({
       {open ? (
         <motion.div
           key="super-toolbox-backdrop"
-          className="fixed inset-0 z-55 flex items-center justify-center bg-black/48 p-4 sm:p-6 backdrop-blur-[3px]"
+          className="fixed inset-0 z-55 flex items-center justify-center bg-black/44 p-4 sm:p-6 backdrop-blur-[4px]"
           style={ANIMATED_MODAL_BACKDROP_STYLE}
           {...backdropMotion}
           onMouseDown={event => {
@@ -635,216 +577,159 @@ export default function SuperToolboxDialog({
             role="dialog"
             aria-modal="true"
             aria-label="工具箱"
-            className="flex max-h-[86vh] w-full max-w-5xl flex-col overflow-hidden rounded-[24px] border border-base-300/85 bg-base-100 text-base-content shadow-2xl"
+            className="grid h-[min(82vh,640px)] w-full max-w-[920px] grid-cols-1 overflow-hidden rounded-[22px] border border-base-300/80 bg-base-100 text-base-content shadow-2xl md:grid-cols-[200px_minmax(0,1fr)]"
             {...panelMotion}
           >
-            <header className="flex flex-wrap items-center justify-between gap-3 border-b border-base-300/70 px-6 py-4">
-              <div className="flex items-center gap-2.5">
-                <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-primary/14 text-primary">
-                  <Toolbox size={18} weight="fill" />
+            {/* Left Sidebar Rail */}
+            <aside className="flex shrink-0 flex-col border-b border-base-300/60 bg-base-200/48 md:border-r md:border-b-0">
+              <div className="flex items-center gap-2.5 px-5 pt-5 pb-3">
+                <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-primary/14 text-primary">
+                  <Toolbox size={16} weight="fill" />
                 </span>
-                <div>
-                  <h2 className="text-base font-semibold tracking-tight">工具箱</h2>
-                </div>
+                <h2 className="text-[17px] font-semibold tracking-tight">工具箱</h2>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
-                <div className="wv-segmented" role="group" aria-label="工具箱布局方案">
-                  {LAYOUT_SCHEMES.map(scheme => {
-                    const active = layoutScheme === scheme.id
-                    return (
-                      <button
-                        key={scheme.id}
-                        type="button"
-                        className="wv-segmented__item text-xs"
-                        aria-pressed={active}
-                        onClick={() => selectLayoutScheme(scheme.id)}
-                      >
-                        {active ? (
-                          <motion.span
-                            layoutId="toolbox-layout-pill"
-                            className="wv-segmented__pill"
-                            transition={{ type: 'spring', duration: 0.28, bounce: 0 }}
-                          />
-                        ) : null}
-                        <span className="relative z-10">{scheme.label}</span>
-                      </button>
-                    )
-                  })}
+              <nav
+                className="flex flex-row gap-1 overflow-x-auto px-3 pb-3 md:flex-1 md:flex-col md:overflow-x-visible md:overflow-y-auto md:pb-4"
+                role="tablist"
+                aria-label="工具箱功能分类"
+              >
+                {SIDEBAR_SECTIONS.map(sec => {
+                  const Icon = sec.icon
+                  const active = sidebarTab === sec.id
+                  const countText =
+                    sec.id === 'archive'
+                      ? liveFavoriteIds.length
+                      : sec.id === 'cleanup'
+                        ? largeVideos.length
+                        : sec.id === 'format'
+                          ? toolboxFiles.length
+                          : null
+                  return (
+                    <button
+                      key={sec.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setSidebarTab(sec.id)}
+                      className={`relative flex shrink-0 items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[13.5px] font-medium transition-colors ${
+                        active
+                          ? 'text-primary-content'
+                          : 'text-base-content/72 hover:bg-base-content/6 hover:text-base-content'
+                      }`}
+                    >
+                      {active ? (
+                        <motion.span
+                          layoutId="toolbox-sidebar-active-pill"
+                          className="absolute inset-0 rounded-xl bg-primary shadow-xs"
+                          transition={
+                            reduceMotion
+                              ? { duration: 0.08 }
+                              : { type: 'spring', stiffness: 420, damping: 34 }
+                          }
+                        />
+                      ) : null}
+                      <span className="relative z-10 flex items-center gap-2.5">
+                        <Icon size={16} weight={active ? 'fill' : 'regular'} />
+                        <span>{sec.label}</span>
+                      </span>
+                      {countText !== null && countText > 0 ? (
+                        <span
+                          className={`relative z-10 rounded-full px-1.5 py-0.5 text-[11px] leading-none tabular-nums ${
+                            active
+                              ? 'bg-primary-content/20 text-primary-content'
+                              : 'bg-base-300/75 text-base-content/70'
+                          }`}
+                        >
+                          {countText}
+                        </span>
+                      ) : null}
+                    </button>
+                  )
+                })}
+              </nav>
+            </aside>
+
+            {/* Right Pane */}
+            <div className="flex min-h-0 flex-1 flex-col">
+              <header className="flex shrink-0 items-center justify-between gap-4 border-b border-base-300/55 px-6 py-4">
+                <div className="min-w-0">
+                  <h3 className="text-[16px] font-semibold tracking-tight text-base-content">
+                    {activeSectionMeta.label}
+                  </h3>
+                  <p className="mt-0.5 truncate text-xs text-base-content/55">
+                    {activeSectionMeta.subtitle}
+                  </p>
                 </div>
                 <button
                   type="button"
-                  className="btn btn-ghost btn-sm h-8 w-8 min-w-0 rounded-full px-0"
+                  className="btn btn-ghost btn-sm h-8 w-8 min-w-0 shrink-0 rounded-full px-0"
                   onClick={onClose}
                   aria-label="关闭工具箱"
                 >
                   <X size={16} weight="bold" />
                 </button>
-              </div>
-            </header>
+              </header>
 
-            {ffmpegStatus && !ffmpegStatus.available ? (
-              <div className="shrink-0 border-b border-base-300/60 px-6 py-2.5">
-                <FfmpegStatusBanner
-                  compact
-                  status={ffmpegStatus}
-                  isNative={isNative}
-                  onRefresh={() => sendNativeMessage('ffmpeg.status.request', {})}
-                  onOpenToolsDir={() => sendNativeMessage('ffmpeg.open-tools-dir.request', {})}
-                  onPickExe={() => sendNativeMessage('ffmpeg.pick-exe.request', {})}
-                  onClearCustom={() => sendNativeMessage('ffmpeg.clear-custom.request', {})}
-                />
-              </div>
-            ) : null}
-
-            <AnimatePresence initial={false}>
-              {busy && taskProgress ? (
-                <motion.div
-                  initial={{ opacity: 0, height: 0 }}
-                  animate={{ opacity: 1, height: 'auto' }}
-                  exit={{ opacity: 0, height: 0 }}
-                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-                  className="shrink-0 overflow-hidden border-b border-base-300/60 bg-base-200/35 px-6"
-                >
-                  <div className="py-3">
-                    <FluxProgressBar
-                      progress={taskProgress}
-                      cancelling={cancelling}
-                      onCancel={onCancelTask}
-                    />
-                  </div>
-                </motion.div>
+              {ffmpegStatus && !ffmpegStatus.available ? (
+                <div className="shrink-0 border-b border-base-300/60 px-6 py-2.5">
+                  <FfmpegStatusBanner
+                    compact
+                    status={ffmpegStatus}
+                    isNative={isNative}
+                    onRefresh={() => sendNativeMessage('ffmpeg.status.request', {})}
+                    onOpenToolsDir={() => sendNativeMessage('ffmpeg.open-tools-dir.request', {})}
+                    onPickExe={() => sendNativeMessage('ffmpeg.pick-exe.request', {})}
+                    onClearCustom={() => sendNativeMessage('ffmpeg.clear-custom.request', {})}
+                  />
+                </div>
               ) : null}
-            </AnimatePresence>
 
-            {layoutScheme === 'sidebar' ? (
-              <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-                <aside
-                  className="flex shrink-0 flex-row gap-1 overflow-x-auto border-b border-base-300/60 bg-base-200/35 p-3 md:w-48 md:flex-col md:border-r md:border-b-0"
-                  role="tablist"
-                  aria-label="工具箱功能分类"
-                >
-                  {SIDEBAR_SECTIONS.map(sec => {
-                    const Icon = sec.icon
-                    const active = sidebarTab === sec.id
-                    const countText =
-                      sec.id === 'archive'
-                        ? liveFavoriteIds.length
-                        : sec.id === 'cleanup'
-                          ? largeVideos.length
-                          : sec.id === 'format'
-                            ? toolboxFiles.length
-                            : null
-                    return (
-                      <button
-                        key={sec.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        onClick={() => setSidebarTab(sec.id)}
-                        className={`flex shrink-0 items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium transition-colors ${
-                          active
-                            ? 'bg-primary text-primary-content shadow-xs'
-                            : 'text-base-content/75 hover:bg-base-content/7 hover:text-base-content'
-                        }`}
-                      >
-                        <span className="flex items-center gap-2">
-                          <Icon size={16} weight={active ? 'fill' : 'bold'} />
-                          <span>{sec.label}</span>
-                        </span>
-                        {countText !== null && countText > 0 ? (
-                          <span
-                            className={`rounded-full px-1.5 py-0.5 text-[11px] leading-none tabular-nums ${
-                              active
-                                ? 'bg-white/22 text-white'
-                                : 'bg-base-300/75 text-base-content/70'
-                            }`}
-                          >
-                            {countText}
-                          </span>
-                        ) : null}
-                      </button>
-                    )
-                  })}
-                </aside>
+              <AnimatePresence initial={false}>
+                {busy && taskProgress ? (
+                  <motion.div
+                    initial={{ opacity: 0, height: 0 }}
+                    animate={{ opacity: 1, height: 'auto' }}
+                    exit={{ opacity: 0, height: 0 }}
+                    transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                    className="shrink-0 overflow-hidden border-b border-base-300/60 bg-base-200/35 px-6"
+                  >
+                    <div className="py-3">
+                      <FluxProgressBar
+                        progress={taskProgress}
+                        cancelling={cancelling}
+                        onCancel={onCancelTask}
+                      />
+                    </div>
+                  </motion.div>
+                ) : null}
+              </AnimatePresence>
 
-                <div className="min-h-[440px] flex-1 overflow-y-auto p-6">
-                  {sidebarTab === 'archive' ? renderArchiveCard(false) : null}
-                  {sidebarTab === 'cleanup' ? (
-                    <div className="space-y-4">
-                      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                        {renderDuplicateCard(false)}
-                        {renderMigrationCard(false)}
+              <div className="wp-subtle-scroll min-h-0 flex-1 overflow-y-auto px-6 py-5">
+                <AnimatePresence mode="wait" initial={false}>
+                  <motion.div
+                    key={sidebarTab}
+                    initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
+                    transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                  >
+                    {sidebarTab === 'archive' ? renderArchiveCard() : null}
+                    {sidebarTab === 'cleanup' ? (
+                      <div className="space-y-4">
+                        <div className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-2">
+                          {renderDuplicateCard()}
+                          {renderMigrationCard()}
+                        </div>
+                        {renderVideoSlimCard()}
                       </div>
-                      {renderVideoSlimCard(false)}
-                    </div>
-                  ) : null}
-                  {sidebarTab === 'format' ? renderFormatCard(false) : null}
-                  {sidebarTab === 'unpack' ? renderUnpackCard(false) : null}
-                </div>
+                    ) : null}
+                    {sidebarTab === 'format' ? renderFormatCard() : null}
+                    {sidebarTab === 'unpack' ? renderUnpackCard() : null}
+                  </motion.div>
+                </AnimatePresence>
               </div>
-            ) : null}
-
-            {layoutScheme === 'bento' ? (
-              <div className="min-h-0 flex-1 overflow-y-auto p-5">
-                <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12 lg:items-stretch">
-                  <div className="flex flex-col gap-3.5 lg:col-span-7">
-                    {renderArchiveCard(true)}
-                    {renderFormatCard(true)}
-                    {renderUnpackCard(true)}
-                  </div>
-                  <div className="flex flex-col gap-3.5 lg:col-span-5">
-                    {renderDuplicateCard(true)}
-                    {renderMigrationCard(true)}
-                    {renderVideoSlimCard(true)}
-                  </div>
-                </div>
-              </div>
-            ) : null}
-
-            {layoutScheme === 'dual' ? (
-              <>
-                <nav
-                  className="flex flex-wrap gap-1.5 border-b border-base-300/60 bg-base-200/40 px-6 py-2.5"
-                  role="tablist"
-                >
-                  {DUAL_TABS.map(tab => {
-                    const Icon = tab.icon
-                    const active = dualTab === tab.id
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        onClick={() => setDualTab(tab.id)}
-                        className={`btn btn-sm gap-1.5 ${active ? 'btn-primary' : 'btn-ghost'}`}
-                      >
-                        <Icon size={15} weight={active ? 'fill' : 'bold'} />
-                        {tab.label}
-                      </button>
-                    )
-                  })}
-                </nav>
-                <div className="min-h-0 flex-1 overflow-y-auto p-6">
-                  {dualTab === 'library' ? (
-                    <div className="space-y-4">
-                      {renderArchiveCard(false)}
-                      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                        {renderDuplicateCard(false)}
-                        {renderMigrationCard(false)}
-                      </div>
-                      {renderVideoSlimCard(false)}
-                    </div>
-                  ) : (
-                    <div className="space-y-4">
-                      {renderFormatCard(false)}
-                      {renderUnpackCard(true)}
-                    </div>
-                  )}
-                </div>
-              </>
-            ) : null}
+            </div>
           </motion.div>
         </motion.div>
       ) : null}

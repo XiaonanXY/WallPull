@@ -11,7 +11,6 @@
   },
   "dependencies": {
     "@appica/ui-react": "^1.5.0",
-    "@hugeicons/core-free-icons": "^4.4.0",
     "@phosphor-icons/react": "^2.1.10",
     "misans": "^5.0.0",
     "motion": "^12.42.2",
@@ -20,8 +19,6 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",
-    "@types/react": "^19.2.17",
-    "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.3",
     "daisyui": "^5.6.18",
     "oxlint": "^1.71.0",

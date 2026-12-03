@@ -173,7 +173,7 @@ fn parse_properties(root: &Value) -> Vec<WorkshopUserProperty> {
         return Vec::new();
     };
 
-    let mut raw_items: Vec<(i64, i64, bool, WorkshopUserProperty)> = Vec::new();
+    let mut raw_items: Vec<(i64, i64, WorkshopUserProperty)> = Vec::new();
     for (key, val) in props {
         let Some(obj) = val.as_object() else {
             continue;
@@ -191,14 +191,18 @@ fn parse_properties(root: &Value) -> Vec<WorkshopUserProperty> {
         }
         let raw_text = obj.get("text").and_then(|v| v.as_str());
         let is_generic_scheme = key.eq_ignore_ascii_case("schemecolor")
-            && raw_text
-                .map(|t| t.eq_ignore_ascii_case("ui_browse_properties_scheme_color"))
+            || raw_text
+                .map(|t| {
+                    let trimmed = t.trim();
+                    trimmed.eq_ignore_ascii_case("ui_browse_properties_scheme_color")
+                        || trimmed.eq_ignore_ascii_case("scheme color")
+                        || trimmed == "主题配色"
+                })
                 .unwrap_or(false);
-        let clean_label = if is_generic_scheme {
-            "主题配色".to_string()
-        } else {
-            clean_label(raw_text, key)
-        };
+        if is_generic_scheme {
+            continue;
+        }
+        let clean_label = clean_label(raw_text, key);
         let default_value = obj.get("value").cloned().unwrap_or(Value::Null);
         let options = parse_options(obj);
         let min = obj.get("min").and_then(|v| v.as_f64());
@@ -209,7 +213,6 @@ fn parse_properties(root: &Value) -> Vec<WorkshopUserProperty> {
         raw_items.push((
             order,
             index,
-            is_generic_scheme,
             WorkshopUserProperty {
                 key: key.clone(),
                 label: clean_label,
@@ -222,10 +225,8 @@ fn parse_properties(root: &Value) -> Vec<WorkshopUserProperty> {
         ));
     }
 
-    let has_custom = raw_items.iter().any(|item| !item.2);
-    raw_items.retain(|item| !(has_custom && item.2));
     raw_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    raw_items.into_iter().map(|t| t.3).collect()
+    raw_items.into_iter().map(|t| t.2).collect()
 }
 
 fn parse_options(prop_obj: &Map<String, Value>) -> Vec<WorkshopPropertyOption> {
@@ -339,11 +340,8 @@ pub fn get_official_titles(workshop_ids: &[String], fetch_online: bool) -> HashM
     }
 
     if updated {
-        if let Some(dir) = titles_path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
         if let Ok(bytes) = serde_json::to_vec_pretty(&cached) {
-            let _ = fs::write(&titles_path, bytes);
+            let _ = crate::settings::atomic_write_file(&titles_path, &bytes);
         }
     }
     cached
@@ -353,34 +351,49 @@ pub fn compute_items_meta(
     items: &[WallpaperItem],
     export_dir: &str,
 ) -> HashMap<String, ItemPrecomputedMeta> {
-    let mut unique_dirs: Vec<(String, String)> = Vec::new();
-    let mut seen = HashSet::new();
+    let mut dir_map: HashMap<String, (String, String, bool)> = HashMap::new();
     let mut hint_ws_dir: Option<&str> = None;
     for item in items {
         if hint_ws_dir.is_none() && !item.workshop_directory.trim().is_empty() {
             hint_ws_dir = Some(item.workshop_directory.as_str());
         }
         let key = item.workshop_directory.to_ascii_lowercase();
-        if !key.is_empty() && seen.insert(key) {
-            unique_dirs.push((item.workshop_directory.clone(), item.workshop_id.clone()));
+        if key.is_empty() {
+            continue;
+        }
+        let entry = dir_map.entry(key).or_insert_with(|| {
+            (
+                item.workshop_directory.clone(),
+                item.workshop_id.clone(),
+                false,
+            )
+        });
+        if item.item_type == "image" {
+            entry.2 = true;
         }
     }
+    let unique_dirs: Vec<(String, String, String, bool)> = dir_map
+        .into_iter()
+        .map(|(key, (dir, ws_id, has_img))| (key, dir, ws_id, has_img))
+        .collect();
 
     let archived_ids = crate::actions::collect_archived_workshop_ids(hint_ws_dir, export_dir);
 
     unique_dirs
         .into_par_iter()
-        .map(|(dir, ws_id)| {
-            let has_scene_layers = items
-                .iter()
-                .any(|i| i.workshop_directory.eq_ignore_ascii_case(&dir) && i.item_type == "image")
-                && has_inspectable_2d_scene(&dir);
+        .map(|(key, dir, ws_id, has_img)| {
+            let has_scene_layers = has_img && has_inspectable_2d_scene(&dir);
+            let dir_path = Path::new(&dir);
+            let can_run_original = has_img
+                && dir_path.join("project.json").is_file()
+                && (dir_path.join("scene.pkg").is_file() || dir_path.join("scene.json").is_file());
             let extra = inspect_workshop_extra(&dir);
             let archived = archived_ids.contains(&ws_id);
             (
-                dir.to_ascii_lowercase(),
+                key,
                 ItemPrecomputedMeta {
                     has_scene_layers,
+                    can_run_original,
                     is_archived_offline: archived,
                     extra,
                 },
@@ -497,6 +510,7 @@ where
     let mut reused_batch_buf: Vec<WallpaperItem> = Vec::with_capacity(200);
     let mut backfill_indices: Vec<usize> = Vec::new();
     let mut upgrade_media_indices: Vec<(usize, String)> = Vec::new();
+    let mut catalog_dirty = false;
 
     for root in &roots {
         let Ok(dir_entries) = fs::read_dir(root) else {
@@ -510,6 +524,7 @@ where
                 state: "failed".to_string(),
                 message: format!("无法读取创意工坊目录：{root}"),
                 item_count: 0,
+                workshop_directory: clean_path_str(Path::new(root)),
             });
             continue;
         };
@@ -554,10 +569,12 @@ where
                                         if let Some(existing) = existing_image_thumbnail_path(src_p, &mkey) {
                                             it.preview_path = existing;
                                             it.has_preview = true;
+                                            catalog_dirty = true;
                                         } else {
                                             it.preview_path = it.source_path.clone();
                                             it.has_preview = true;
                                             needs_media_upgrade = true;
+                                            catalog_dirty = true;
                                         }
                                     }
                                 } else if it.item_type == "video" {
@@ -568,17 +585,20 @@ where
                                         .unwrap_or(false)
                                     {
                                         it.preview_video_path = None;
+                                        catalog_dirty = true;
                                     }
                                     if is_legacy_square_path(&it.preview_path)
                                         || !Path::new(&it.preview_path).is_file()
                                     {
                                         it.preview_path.clear();
                                         it.has_preview = false;
+                                        catalog_dirty = true;
                                     }
                                     if !it.preview_path.to_ascii_lowercase().ends_with("-aspect-v4.jpg") {
                                         if let Some(existing) = existing_video_preview_path(src_p, &mkey) {
                                             it.preview_path = existing;
                                             it.has_preview = true;
+                                            catalog_dirty = true;
                                         } else if has_ffmpeg {
                                             needs_media_upgrade = true;
                                         }
@@ -594,6 +614,7 @@ where
                                     if !has_v2_clip {
                                         if let Some(existing_clip) = existing_video_preview_clip_path(src_p, &mkey) {
                                             it.preview_video_path = Some(existing_clip);
+                                            catalog_dirty = true;
                                         } else if has_ffmpeg {
                                             needs_media_upgrade = true;
                                         }
@@ -610,8 +631,10 @@ where
                                         cancel,
                                     ) {
                                         it.audio_paths = Some(vec![it.source_path.clone()]);
+                                        catalog_dirty = true;
                                     } else if !is_cancelled(cancel) {
                                         it.audio_paths = Some(Vec::new());
+                                        catalog_dirty = true;
                                     }
                                 }
                                 let idx = items.len();
@@ -637,6 +660,9 @@ where
                         };
                         reused_entry.message = "已复用上次解析结果".to_string();
                         reused_entry.item_count = cached.items.len();
+                        if reused_entry.workshop_directory.is_empty() {
+                            reused_entry.workshop_directory = p_str.clone();
+                        }
                         entries.push(reused_entry);
                         continue;
                     }
@@ -682,6 +708,7 @@ where
                     if is_cancelled(cancel) {
                         return None;
                     }
+                    crate::pkg::ensure_wallpaper_materialized(&it);
                     let src_p = Path::new(&it.source_path);
                     let mut changed = false;
                     if it.item_type == "image" {
@@ -779,11 +806,15 @@ where
             }
         }
         if !is_cancelled(cancel) {
+            if !upgraded.is_empty() {
+                catalog_dirty = true;
+            }
             for (idx, it) in upgraded {
                 items[idx] = it;
             }
-            if pending.is_empty() {
+            if pending.is_empty() && catalog_dirty {
                 try_save_catalog(&items, &entries, &live_projects, &catalog_path);
+                catalog_dirty = false;
             }
         }
     }
@@ -809,6 +840,9 @@ where
                 .filter_map(|(idx, mut it)| {
                     if is_cancelled(cancel) {
                         return None;
+                    }
+                    if !Path::new(&it.preview_path).is_file() && !Path::new(&it.source_path).is_file() {
+                        crate::pkg::ensure_wallpaper_materialized(&it);
                     }
                     enrich_item_visual_profile(&mut it);
                     let done = done_counter.fetch_add(1, Ordering::SeqCst) + 1;
@@ -842,6 +876,9 @@ where
             None => run_backfill(),
         };
         if !is_cancelled(cancel) {
+            if !enriched.is_empty() {
+                catalog_dirty = true;
+            }
             let mut updated_batch = Vec::with_capacity(enriched.len());
             for (idx, it) in enriched {
                 items[idx] = it.clone();
@@ -898,6 +935,9 @@ where
                         }
                     }
                     let done = done_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    if !cfg!(test) && done.is_multiple_of(24) {
+                        crate::pkg::maybe_prune_scenes_cache_budget(Some(ws_id), false);
+                    }
                     let should_emit = done == total
                         || last_emit
                             .lock()
@@ -946,6 +986,7 @@ where
 
     if !is_cancelled(cancel) && !pending.is_empty() {
         try_save_catalog(&items, &entries, &live_projects, &catalog_path);
+        catalog_dirty = false;
     }
 
     let mut titles_updated = false;
@@ -1027,33 +1068,19 @@ where
         entries: entries.clone(),
     };
 
-    if !is_cancelled(cancel) && (titles_updated || pending.is_empty()) {
+    let removed_cached = cached_map.len() != live_projects.len()
+        || cached_map.keys().any(|k| !live_projects.contains_key(k));
+    if !is_cancelled(cancel) && (titles_updated || catalog_dirty || removed_cached) {
         try_save_catalog(&items, &entries, &live_projects, &catalog_path);
     }
 
-    if !is_cancelled(cancel) {
-        static PRUNED_LEGACY: OnceLock<()> = OnceLock::new();
-        PRUNED_LEGACY.get_or_init(|| {
-            let root = cache_root();
-            std::thread::spawn(move || {
-                for sub in ["video-previews", "video-clips"] {
-                    let dir = root.join(sub);
-                    if let Ok(rd) = fs::read_dir(&dir) {
-                        for entry in rd.flatten() {
-                            let p = entry.path();
-                            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                                let lower = name.to_ascii_lowercase();
-                                if lower.ends_with("-img-thumb-v2.jpg")
-                                    || lower.ends_with("-square-v3.jpg")
-                                    || lower.ends_with("-480p-v1.mp4")
-                                {
-                                    let _ = fs::remove_file(&p);
-                                }
-                            }
-                        }
-                    }
-                }
-            });
+    if !is_cancelled(cancel) && !cfg!(test) {
+        let live_ws_ids: HashSet<String> = live_projects
+            .values()
+            .map(|(ws_id, _)| ws_id.clone())
+            .collect();
+        std::thread::spawn(move || {
+            crate::pkg::prune_stale_cache_entries(&live_ws_ids);
         });
     }
 
@@ -1090,6 +1117,7 @@ fn try_read_project(
     use_hw_decode: bool,
     cancel: Option<&AtomicBool>,
 ) -> (Vec<WallpaperItem>, WallpaperScanEntry) {
+    let project_dir_str = clean_path_str(project_dir);
     let project_file = project_dir.join("project.json");
     if !project_file.is_file() {
         return (
@@ -1100,6 +1128,7 @@ fn try_read_project(
                 state: "failed".to_string(),
                 message: "缺少 project.json".to_string(),
                 item_count: 0,
+                workshop_directory: project_dir_str,
             },
         );
     }
@@ -1113,6 +1142,7 @@ fn try_read_project(
                 state: "failed".to_string(),
                 message: "读取 project.json 失败".to_string(),
                 item_count: 0,
+                workshop_directory: project_dir_str,
             },
         );
     };
@@ -1125,6 +1155,7 @@ fn try_read_project(
                 state: "failed".to_string(),
                 message: "project.json JSON 格式损坏".to_string(),
                 item_count: 0,
+                workshop_directory: project_dir_str,
             },
         );
     };
@@ -1147,33 +1178,35 @@ fn try_read_project(
     let loose_audio = discover_project_audio(project_dir);
 
     let rel_source = root.get("file").and_then(|v| v.as_str());
-    let source_path = rel_source
+    let initial_source = rel_source
         .and_then(|rel| resolve_existing_file(project_dir, rel))
         .or_else(|| find_primary_source(project_dir, &original_type));
 
-    let Some(source_path) = source_path else {
-        return (
-            Vec::new(),
-            WallpaperScanEntry {
-                workshop_id: workshop_id.to_string(),
-                title,
-                state: "failed".to_string(),
-                message: "没有找到可解析的原图、原视频或场景包".to_string(),
-                item_count: 0,
-            },
-        );
-    };
-
-    let detected_type = detect_media_type(&source_path);
-    let is_scene = detected_type.is_none()
-        && (original_type == "scene"
-            || source_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("pkg"))
-                .unwrap_or(false));
+    let initial_detected = initial_source.as_deref().and_then(detect_media_type);
+    let is_scene = initial_detected.is_none()
+        && initial_source.as_deref().is_some_and(|src| {
+            original_type == "scene"
+                || src
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("pkg"))
+                    .unwrap_or(false)
+        });
 
     if is_scene {
+        let Some(source_path) = initial_source else {
+            return (
+                Vec::new(),
+                WallpaperScanEntry {
+                    workshop_id: workshop_id.to_string(),
+                    title,
+                    state: "failed".to_string(),
+                    message: "没有找到可解析的场景包文件".to_string(),
+                    item_count: 0,
+                    workshop_directory: project_dir_str,
+                },
+            );
+        };
         if !parse_scenes {
             return (
                 Vec::new(),
@@ -1183,6 +1216,7 @@ fn try_read_project(
                     state: "skipped".to_string(),
                     message: "场景解析已跳过".to_string(),
                     item_count: 0,
+                    workshop_directory: project_dir_str,
                 },
             );
         }
@@ -1206,6 +1240,7 @@ fn try_read_project(
                     state: "skipped".to_string(),
                     message: "场景包含过多图层或没有可确定的主画面，未强行猜测".to_string(),
                     item_count: 0,
+                    workshop_directory: project_dir_str,
                 },
             );
         }
@@ -1235,14 +1270,44 @@ fn try_read_project(
                 }
             }
             if verified_type == "image" {
-                if let Some(thumb) = create_image_thumbnail_cancellable(
-                    Path::new(&asset.source_path),
-                    &format!("{workshop_id}-scene-img-{}", index + 1),
-                    ffmpeg,
-                    cancel,
-                ) {
-                    asset.preview_path = thumb;
+                if let Some(live_poster) =
+                    crate::live_scene::existing_scene_live_poster(workshop_id, project_dir)
+                {
+                    asset.preview_path = live_poster;
                     has_prev = true;
+                } else {
+                    // Only prefer workshop preview.* for multi-layer scenes when it is a crisp
+                    // full-frame image (never tiny 220x220 square cropped preview.gif headshots).
+                    let usable_workshop_preview = has_inspectable_2d_scene(&project_dir_str)
+                        .then(|| preview_path.as_deref())
+                        .flatten()
+                        .filter(|p| {
+                            let is_gif = p
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+                            if is_gif || !is_image_preview(p) {
+                                return false;
+                            }
+                            let (pw, ph) = crate::media::read_image_dimensions(p);
+                            pw >= 640 && ph >= 360
+                        });
+                    let thumb_source =
+                        usable_workshop_preview.unwrap_or(Path::new(&asset.source_path));
+                    let thumb_key = if usable_workshop_preview.is_some() {
+                        format!("{workshop_id}-scene-cover-{}", index + 1)
+                    } else {
+                        format!("{workshop_id}-scene-img-{}", index + 1)
+                    };
+                    if let Some(thumb) = create_image_thumbnail_cancellable(
+                        thumb_source,
+                        &thumb_key,
+                        ffmpeg,
+                        cancel,
+                    ) {
+                        asset.preview_path = thumb;
+                        has_prev = true;
+                    }
                 }
             }
             if verified_type == "video"
@@ -1302,21 +1367,38 @@ fn try_read_project(
                 state: "success".to_string(),
                 message: msg.to_string(),
                 item_count: count,
+                workshop_directory: project_dir_str,
             },
         );
     }
 
-    let Some(effective_type) = detected_type else {
-        return (
-            Vec::new(),
-            WallpaperScanEntry {
-                workshop_id: workshop_id.to_string(),
-                title,
-                state: "failed".to_string(),
-                message: "原文件不是可识别的图片或视频".to_string(),
-                item_count: 0,
-            },
-        );
+    let mut nested_assets: Option<Vec<String>> = None;
+    let (source_path, effective_type) = match (initial_source, initial_detected) {
+        (Some(src), Some(kind)) => (src, kind),
+        (fallback_src, _) => {
+            if let Some((kind, assets)) = discover_nested_media_assets(project_dir) {
+                let first = assets[0].clone();
+                nested_assets = Some(assets.iter().map(|p| clean_path_str(p)).collect());
+                (first, kind)
+            } else {
+                let msg = if fallback_src.is_some() {
+                    "原文件不是可识别的图片或视频（可能是纯脚本/网页/程序壁纸）"
+                } else {
+                    "没有找到可解析的原图、原视频或场景包"
+                };
+                return (
+                    Vec::new(),
+                    WallpaperScanEntry {
+                        workshop_id: workshop_id.to_string(),
+                        title,
+                        state: "failed".to_string(),
+                        message: msg.to_string(),
+                        item_count: 0,
+                        workshop_directory: project_dir_str,
+                    },
+                );
+            }
+        }
     };
 
     let media_info = probe_or_fallback_cancellable(&source_path, ffprobe, cancel);
@@ -1374,6 +1456,12 @@ fn try_read_project(
         }
     }
 
+    let asset_paths_list = nested_assets
+        .as_ref()
+        .cloned()
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| vec![src_str.clone()]);
+
     let item = to_wallpaper_item(
         workshop_id,
         &title,
@@ -1384,7 +1472,7 @@ fn try_read_project(
             source_path: src_str.clone(),
             preview_path: final_preview,
             media_info,
-            asset_paths: vec![src_str],
+            asset_paths: asset_paths_list,
             preview_video_path: preview_clip,
             audio_paths: None,
         },
@@ -1396,6 +1484,9 @@ fn try_read_project(
     );
 
     let mut notes = Vec::new();
+    if nested_assets.is_some() {
+        notes.push("已从子目录提取组件/模板中的原始媒体".to_string());
+    }
     if matches!(original_type.as_str(), "image" | "video")
         && !original_type.eq_ignore_ascii_case(effective_type)
     {
@@ -1442,6 +1533,7 @@ fn try_read_project(
             state: state.to_string(),
             message: msg,
             item_count: 1,
+            workshop_directory: project_dir_str,
         },
     )
 }
@@ -1567,6 +1659,130 @@ fn find_primary_source(project_dir: &Path, original_type: &str) -> Option<PathBu
         }
     }
     best.map(|b| PathBuf::from(clean_path_str(&b.1)))
+}
+
+fn is_likely_ui_chrome_asset(path: &Path, max_edge: u32) -> bool {
+    if max_edge >= 720 {
+        return false;
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    [
+        "icon", "cursor", "thumb", "favicon", "logo", "btn", "button", "checkbox", "slider",
+        "toggle", "switch", "knob", "badge", "arrow",
+    ]
+    .iter()
+    .any(|kw| stem.contains(kw))
+}
+
+fn discover_nested_media_assets(project_dir: &Path) -> Option<(&'static str, Vec<PathBuf>)> {
+    let mut videos: Vec<(u64, PathBuf)> = Vec::new();
+    let mut images: Vec<(u64, u64, PathBuf)> = Vec::new();
+    let mut stack = vec![(project_dir.to_path_buf(), 0u32)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if is_reparse_point(&p) {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() {
+                if depth < 4 && !matches!(lower.as_str(), "node_modules" | "__macosx") {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            if depth == 0 && lower.starts_with("preview.") {
+                continue;
+            }
+            let len = meta.len();
+            match detect_media_type(&p) {
+                Some("video") if len >= 64 * 1024 => {
+                    videos.push((len, PathBuf::from(clean_path_str(&p))));
+                }
+                Some("image") if len >= 16 * 1024 => {
+                    let ext = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if matches!(ext.as_str(), "ico" | "svg") {
+                        continue;
+                    }
+                    let (w, h) = image::image_dimensions(&p).unwrap_or((0, 0));
+                    let max_edge = w.max(h);
+                    let min_edge = w.min(h);
+                    if is_likely_ui_chrome_asset(&p, max_edge) {
+                        continue;
+                    }
+                    let large_enough =
+                        (max_edge >= 640 && min_edge >= 360) || (w == 0 && len >= 128 * 1024);
+                    if large_enough {
+                        let area = (w as u64) * (h as u64);
+                        images.push((area, len, PathBuf::from(clean_path_str(&p))));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !videos.is_empty() {
+        videos.sort_by(|a, b| {
+            b.0.cmp(&a.0).then_with(|| {
+                a.1.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .cmp(&b.1.to_string_lossy().to_ascii_lowercase())
+            })
+        });
+        return Some((
+            "video",
+            videos.into_iter().take(6).map(|(_, p)| p).collect(),
+        ));
+    }
+
+    if !images.is_empty() {
+        images.sort_by(|a, b| {
+            b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| {
+                a.2.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .cmp(&b.2.to_string_lossy().to_ascii_lowercase())
+            })
+        });
+        let best_area = images[0].0;
+        let kept: Vec<PathBuf> = images
+            .into_iter()
+            .filter(|(area, _, _)| {
+                best_area == 0 || area.saturating_mul(100) >= best_area.saturating_mul(35)
+            })
+            .take(12)
+            .map(|(_, _, p)| p)
+            .collect();
+        if !kept.is_empty() {
+            return Some(("image", kept));
+        }
+    }
+
+    None
 }
 
 pub fn resolve_existing_file(root_dir: &Path, relative_path: &str) -> Option<PathBuf> {
@@ -1700,13 +1916,21 @@ fn can_reuse_cached(
             return false;
         }
     }
-    if let Some(expected_src) = cached.source_sig {
-        if file_sig(Path::new(&cached.items[0].source_path)) != Some(expected_src) {
-            return false;
-        }
-    }
     if let Some(expected_pkg) = cached.pkg_sig {
         if file_sig(&proj_path.join("scene.pkg")) != Some(expected_pkg) {
+            return false;
+        }
+        let scenes_prefix = normalize_project_key(&cache_root().join("scenes").to_string_lossy());
+        return cached.items.iter().all(|item| {
+            item.workshop_id == workshop_id
+                && Path::new(&item.workshop_directory).join("scene.pkg").is_file()
+                && (Path::new(&item.source_path).is_file()
+                    || (!scenes_prefix.is_empty()
+                        && normalize_project_key(&item.source_path).starts_with(&scenes_prefix)))
+        });
+    }
+    if let Some(expected_src) = cached.source_sig {
+        if file_sig(Path::new(&cached.items[0].source_path)) != Some(expected_src) {
             return false;
         }
     }
@@ -1786,14 +2010,7 @@ fn try_save_catalog(
         projects,
     };
     if let Ok(bytes) = serde_json::to_vec(&cache) {
-        let tmp = catalog_path.with_extension(format!("{}.tmp", std::process::id()));
-        if fs::write(&tmp, bytes).is_ok() {
-            if fs::rename(&tmp, catalog_path).is_err() {
-                let _ = fs::remove_file(catalog_path);
-                let _ = fs::rename(&tmp, catalog_path);
-            }
-        }
-        let _ = fs::remove_file(tmp);
+        let _ = crate::settings::atomic_write_file(catalog_path, &bytes);
     }
 }
 
@@ -1856,7 +2073,7 @@ mod tests {
         let res2 = scan_wallpapers(
             &[ws.to_string_lossy().into_owned()],
             true,
-            true,
+            false,
             false,
             false,
             Some(&catalog),
@@ -1932,5 +2149,58 @@ mod tests {
             assert!(clip.to_ascii_lowercase().ends_with("-aspect-v2.mp4"));
             assert!(Path::new(clip).is_file());
         }
+    }
+
+    #[test]
+    fn scanner_discovers_nested_component_files_and_filters_small_ui_icons() {
+        let base = std::env::temp_dir().join(format!(
+            "wallpull_nested_component_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("3675809743");
+        let files_dir = proj.join("files");
+        fs::create_dir_all(&files_dir).unwrap();
+
+        fs::write(
+            proj.join("project.json"),
+            r#"{"title":"Day Night Toggle","type":"web","file":"files/index.html"}"#,
+        )
+        .unwrap();
+        fs::write(files_dir.join("index.html"), "<html></html>").unwrap();
+        image::RgbaImage::from_pixel(120, 120, image::Rgba([80, 80, 80, 255]))
+            .save(proj.join("preview.gif"))
+            .unwrap();
+
+        let make_noisy = |seed: u8| {
+            let mut img = image::RgbImage::new(800, 600);
+            for (x, y, px) in img.enumerate_pixels_mut() {
+                *px = image::Rgb([
+                    ((x.wrapping_mul(37) ^ y.wrapping_mul(17)) as u8).wrapping_add(seed),
+                    ((x.wrapping_mul(13) ^ y.wrapping_mul(53)) as u8)
+                        .wrapping_add(seed.wrapping_mul(3)),
+                    ((x ^ y) as u8).wrapping_add(seed.wrapping_mul(7)),
+                ]);
+            }
+            img
+        };
+        make_noisy(11).save(files_dir.join("day.png")).unwrap();
+        make_noisy(97).save(files_dir.join("night.png")).unwrap();
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([255, 255, 255, 255]))
+            .save(files_dir.join("icon_toggle.png"))
+            .unwrap();
+
+        let (items, entry) = try_read_project("3675809743", &proj, true, None, None, false, None);
+        assert_eq!(items.len(), 1, "expected 1 item, got entry={entry:?}");
+        assert_eq!(items[0].workshop_id, "3675809743");
+        assert_eq!(items[0].item_type, "image");
+        let assets = items[0].asset_paths.as_ref().expect("nested assets");
+        assert_eq!(assets.len(), 2, "expected day + night variants, got {assets:?}");
+        assert!(assets.iter().any(|p| p.ends_with("day.png")));
+        assert!(assets.iter().any(|p| p.ends_with("night.png")));
+        assert!(!assets.iter().any(|p| p.contains("icon_toggle")));
+        assert!(!entry.workshop_directory.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

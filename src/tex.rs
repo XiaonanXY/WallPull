@@ -149,6 +149,43 @@ pub fn write_rgba_to_png(
     write_rgba_to_png_with_mode(output_png_path, rgba, stride_width, out_width, out_height, false)
 }
 
+fn is_rgba_fully_opaque(rgba: &[u8], sw: usize, ow: usize, oh: usize) -> bool {
+    let row_bytes = ow * 4;
+    for y in 0..oh {
+        let src_off = y * sw * 4;
+        if src_off + row_bytes > rgba.len() {
+            return false;
+        }
+        let row = &rgba[src_off..src_off + row_bytes];
+        let (chunks, _) = row.as_chunks::<4>();
+        for px in chunks {
+            if px[3] != 255 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn pack_rgba_to_rgb(rgba: &[u8], sw: usize, ow: usize, oh: usize) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(ow * oh * 3);
+    let row_bytes = ow * 4;
+    for y in 0..oh {
+        let src_off = y * sw * 4;
+        if src_off + row_bytes <= rgba.len() {
+            let (chunks, _) = rgba[src_off..src_off + row_bytes].as_chunks::<4>();
+            for px in chunks {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            }
+        } else {
+            rgb.resize(rgb.len() + ow * 3, 0);
+        }
+    }
+    rgb
+}
+
 pub fn encode_rgba_to_png_bytes(
     rgba: &[u8],
     stride_width: i32,
@@ -174,6 +211,14 @@ pub fn encode_rgba_to_png_bytes(
     };
     let encoder = PngEncoder::new_with_quality(&mut out, compression, filter);
 
+    if !fast_preview && is_rgba_fully_opaque(rgba, sw, ow, oh) {
+        let rgb = pack_rgba_to_rgb(rgba, sw, ow, oh);
+        encoder
+            .write_image(&rgb, out_width as u32, out_height as u32, ColorType::Rgb8.into())
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        return Ok(out);
+    }
+
     if sw == ow && rgba.len() >= ow * oh * 4 {
         encoder
             .write_image(
@@ -182,7 +227,7 @@ pub fn encode_rgba_to_png_bytes(
                 out_height as u32,
                 ColorType::Rgba8.into(),
             )
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
     } else {
         let mut tight = vec![0u8; ow * oh * 4];
         let row_bytes = ow * 4;
@@ -200,7 +245,7 @@ pub fn encode_rgba_to_png_bytes(
                 out_height as u32,
                 ColorType::Rgba8.into(),
             )
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
     }
     Ok(out)
 }
@@ -235,10 +280,17 @@ pub fn write_rgba_to_png_with_mode(
         PngEncoder::new_with_quality(writer, CompressionType::Default, FilterType::Adaptive)
     };
 
+    if !fast_preview && is_rgba_fully_opaque(rgba, sw, ow, oh) {
+        let rgb = pack_rgba_to_rgb(rgba, sw, ow, oh);
+        return encoder
+            .write_image(&rgb, out_width as u32, out_height as u32, ColorType::Rgb8.into())
+            .map_err(|e| std::io::Error::other(e.to_string()));
+    }
+
     if sw == ow && rgba.len() >= ow * oh * 4 {
         encoder
             .write_image(&rgba[..ow * oh * 4], out_width as u32, out_height as u32, ColorType::Rgba8.into())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+            .map_err(|e| std::io::Error::other(e.to_string()))
     } else {
         let mut tight = vec![0u8; ow * oh * 4];
         let row_bytes = ow * 4;
@@ -251,7 +303,7 @@ pub fn write_rgba_to_png_with_mode(
         }
         encoder
             .write_image(&tight, out_width as u32, out_height as u32, ColorType::Rgba8.into())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+            .map_err(|e| std::io::Error::other(e.to_string()))
     }
 }
 

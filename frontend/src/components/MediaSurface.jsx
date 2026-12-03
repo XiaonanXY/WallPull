@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useIsPresent } from 'motion/react'
 import { Camera, Pause, Play, SpeakerHigh, SpeakerLow, SpeakerSlash } from '@phosphor-icons/react'
 import useVideoPlaybackBudget from '../hooks/useVideoPlaybackBudget.js'
+import SceneLiveSurface from './SceneLiveSurface.jsx'
 import {
   getSavedVideoTime,
   isLegacySquarePreviewUrl,
@@ -17,6 +19,16 @@ import {
 import './MediaSurface.css'
 
 const SPEED_OPTIONS = [1, 1.5, 2, 0.5]
+const GALLERY_VIDEO_PLAY_BASE_MS = 140
+const GALLERY_VIDEO_PLAY_STAGGER_MS = 38
+let nextGalleryVideoPlayAt = 0
+
+function scheduleGalleryVideoPlayDelay() {
+  const now = performance.now()
+  const target = Math.max(now + GALLERY_VIDEO_PLAY_BASE_MS, nextGalleryVideoPlayAt)
+  nextGalleryVideoPlayAt = target + GALLERY_VIDEO_PLAY_STAGGER_MS
+  return Math.max(0, Math.round(target - now))
+}
 
 function formatVideoClock(seconds) {
   if (!Number.isFinite(seconds) || seconds <= 0) return '0:00'
@@ -24,6 +36,15 @@ function formatVideoClock(seconds) {
   const mins = Math.floor(total / 60)
   const secs = total % 60
   return `${mins}:${String(secs).padStart(2, '0')}`
+}
+
+function parseSceneRatio(resolution) {
+  if (typeof resolution !== 'string') return 0
+  const m = resolution.match(/(\d+)\s*[×xX]\s*(\d+)/)
+  if (!m) return 0
+  const w = Number(m[1])
+  const h = Number(m[2])
+  return w > 0 && h > 0 ? w / h : 0
 }
 
 export default function MediaSurface({
@@ -35,6 +56,11 @@ export default function MediaSurface({
   paused = false,
   resumeSavedTime = true,
   overrideImageSrc = '',
+  livePreviewEnabled = false,
+  liveRevision = 0,
+  liveScene = null,
+  liveCanvasRef = null,
+  onLiveSceneState = null,
   videoElementRef = null,
   onIntrinsicSize = null,
   onCaptureFrame = null,
@@ -55,15 +81,46 @@ export default function MediaSurface({
   const onIntrinsicSizeRef = useRef(onIntrinsicSize)
   onIntrinsicSizeRef.current = onIntrinsicSize
 
+  const [liveStatus, setLiveStatus] = useState('idle')
+  const [imgFallbackActive, setImgFallbackActive] = useState(false)
+  const isPresent = useIsPresent()
   const validPreviewUrl = item.previewUrl && !isLegacySquarePreviewUrl(item.previewUrl) ? item.previewUrl : ''
   const validPreviewVideoUrl = item.previewVideoUrl && !isLegacySquarePreviewUrl(item.previewVideoUrl) ? item.previewVideoUrl : ''
-  const imageSrc = overrideImageSrc || (interactive
-    ? (item.mediaUrl || validPreviewUrl)
+  const liveEligible = Boolean(
+    livePreviewEnabled
+      && liveScene
+      && item.originalType === 'scene'
+      && item.canRunOriginal
+      && item.type !== 'video',
+  )
+  // For multi-layer live 2D scenes, show the complete composited poster while the live canvas boots;
+  // for static 2D scenes and single-layer scenes in detail view, always show the crisp full-res original.
+  const preferLivePosterInDetail =
+    liveEligible
+    && Boolean(item.hasSceneLayers)
+    && liveStatus !== 'static'
+    && liveStatus !== 'error'
+    && Boolean(validPreviewUrl)
+  const primaryImageSrc = overrideImageSrc || (interactive
+    ? (preferLivePosterInDetail ? validPreviewUrl : (item.mediaUrl || validPreviewUrl))
     : (validPreviewUrl || item.mediaUrl))
+  const imageSrc = imgFallbackActive && item.mediaUrl && primaryImageSrc !== item.mediaUrl
+    ? item.mediaUrl
+    : primaryImageSrc
   const videoSrc = interactive ? item.mediaUrl : (validPreviewVideoUrl || item.mediaUrl)
   const revealKey = `${item.id}:${item.type === 'video' ? videoSrc : imageSrc}`
   const [ready, setReady] = useState(() => interactive || isMediaRevealed(revealKey))
   const [fullLoaded, setFullLoaded] = useState(false)
+
+  useEffect(() => {
+    setLiveStatus('idle')
+    setImgFallbackActive(false)
+  }, [item.id, validPreviewUrl])
+
+  const handleLiveSceneStateInternal = useCallback(state => {
+    if (state?.status) setLiveStatus(state.status)
+    onLiveSceneState?.(state)
+  }, [onLiveSceneState])
 
   // Custom HUD state (active only when interactive && item.type === 'video')
   const [isPlaying, setIsPlaying] = useState(!paused)
@@ -77,11 +134,13 @@ export default function MediaSurface({
   const [isDraggingVol, setIsDraggingVol] = useState(false)
   const [hudVisible, setHudVisible] = useState(true)
   const [hudPinned, setHudPinned] = useState(false)
+  const sceneRatio = parseSceneRatio(item.resolution)
 
   const mayPlay = useVideoPlaybackBudget(
     surfaceRootRef,
     interactive ? 100 : priority,
-    item.type === 'video' && !paused ? item.id : '',
+    !paused && isPresent && (liveEligible || item.type === 'video') ? item.id : '',
+    liveEligible && !interactive,
   )
 
   const clearHideHudTimer = useCallback(() => {
@@ -436,6 +495,15 @@ export default function MediaSurface({
       }
     }
 
+    if (!interactive) {
+      const delayMs = scheduleGalleryVideoPlayDelay()
+      const timerId = globalThis.setTimeout(() => startPlayback(), delayMs)
+      return () => {
+        cancelled = true
+        globalThis.clearTimeout(timerId)
+      }
+    }
+
     startPlayback()
     return () => {
       cancelled = true
@@ -614,7 +682,7 @@ export default function MediaSurface({
             <img
               ref={imgRef}
               src={imageSrc}
-              alt={item.title}
+              alt={interactive ? item.title : ''}
               className="fusion-image fusion-still relative z-[1]"
               style={{ objectFit: fit }}
               onLoad={event => {
@@ -625,7 +693,13 @@ export default function MediaSurface({
                 setFullLoaded(true)
                 markReady()
               }}
-              onError={markReady}
+              onError={() => {
+                if (!imgFallbackActive && item.mediaUrl && imageSrc !== item.mediaUrl) {
+                  setImgFallbackActive(true)
+                } else {
+                  markReady()
+                }
+              }}
               draggable="false"
               loading="eager"
               decoding="async"
@@ -633,6 +707,23 @@ export default function MediaSurface({
           </>
         )}
       </div>
+
+      {liveEligible ? (
+        <SceneLiveSurface
+          key={item.id}
+          id={item.id}
+          active={interactive ? !paused : mayPlay}
+          suspended={paused}
+          highPriority={Boolean(item.hasSceneLayers)}
+          revision={liveRevision}
+          fit={fit}
+          ratio={sceneRatio}
+          interactive={interactive}
+          transport={liveScene}
+          canvasRef={liveCanvasRef}
+          onState={handleLiveSceneStateInternal}
+        />
+      ) : null}
 
       {showFloatingHud ? (
         <div

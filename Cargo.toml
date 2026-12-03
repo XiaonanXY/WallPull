@@ -1,6 +1,6 @@
 [package]
 name = "WallPull"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2024"
 authors = ["Xiaonan"]
 license = "GPL-3.0-only"
@@ -14,10 +14,14 @@ name = "WallPull"
 path = "src/main.rs"
 
 [dependencies]
+apolline-scene = { path = "vendor/apolline-scene" }
+glow = "0.16"
+glutin = { version = "0.32", default-features = false, features = ["wgl"] }
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico"] }
 include_dir = "0.7"
 lewton = "0.10"
+raw-window-handle = "0.6"
 rayon = "1.10"
 regex = "1.11"
 rfd = "0.18"
@@ -28,7 +32,7 @@ sha2 = "0.10"
 ureq = { version = "2.12", features = ["json"] }
 urlencoding = "2.1"
 webview2-com = "0.39.1"
-windows-core = "0.62"
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 winreg = "0.56"
 
 [dependencies.windows]
@@ -36,20 +40,18 @@ version = "0.62"
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
-    "Win32_System_Ole",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",

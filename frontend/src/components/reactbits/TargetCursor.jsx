@@ -118,12 +118,41 @@ const TargetCursor = ({
       if (style.textContent !== rule) style.textContent = rule;
     };
 
+    let cachedTargetRect = null;
+    let targetIsDynamic = false;
+    let lastCornerSize = -1;
+    let lastThickness = -1;
+    let lastDotSize = -1;
+    let lastRadiusKey = '';
+    let lastOpacityStr = '';
+
+    const isDynamicTarget = el =>
+      Boolean(
+        el &&
+          (el.classList.contains('holo-card__rotor') ||
+            el.classList.contains('fusion-magnet-inner') ||
+            el.classList.contains('wp-sek-skin') ||
+            el.closest?.('.wp-sek-skin') ||
+            el.closest?.('.is-spring-active')),
+      );
+
+    let targetResizeObserver = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      targetResizeObserver = new ResizeObserver(() => {
+        if (!alive || !target) return;
+        cachedTargetRect = null;
+        wake();
+      });
+    }
+
     const findTarget = (x, y, element) => {
-      if (document.querySelector('[data-lens-active="true"]')) return null;
+      if (document.documentElement.dataset.wpLensActive === '1') return null;
+      if (document.documentElement.dataset.wpSpringDragging === '1' || document.documentElement.dataset.wpSpringActive === '1') return null;
 
       const s = settingsRef.current;
       const node = element || document.elementFromPoint(x, y);
       const found = node?.closest?.(s.targetSelector) || null;
+      if (found && found.closest('.is-spring-active')) return null;
       const scope = scopeOf();
       if (found && scope && !scope.contains(found)) return null;
       return found;
@@ -131,12 +160,21 @@ const TargetCursor = ({
 
     const lockOn = next => {
       if (next === target) return;
+      if (target && targetResizeObserver) {
+        try { targetResizeObserver.unobserve(target); } catch { /* */ }
+      }
       target = next;
+      cachedTargetRect = null;
+      targetIsDynamic = isDynamicTarget(target);
       if (target) {
+        if (targetResizeObserver) {
+          try { targetResizeObserver.observe(target); } catch { /* */ }
+        }
         const angle = turn.x;
         quarter = Math.round(angle / QUARTER);
         const corner = parseFloat(getComputedStyle(target).borderTopLeftRadius) || 0;
         targetRadius = corner;
+        cachedTargetRect = target.getBoundingClientRect();
         spinSpeed = 0;
       }
     };
@@ -148,7 +186,13 @@ const TargetCursor = ({
       last = now;
 
       if (target && !target.isConnected) lockOn(null);
-      let rect = target ? target.getBoundingClientRect() : null;
+      let rect = null;
+      if (target) {
+        if (targetIsDynamic || !cachedTargetRect) {
+          cachedTargetRect = target.getBoundingClientRect();
+        }
+        rect = cachedTargetRect;
+      }
       if (
         target &&
         rect &&
@@ -162,10 +206,15 @@ const TargetCursor = ({
           pointer.y > rect.bottom + 8)
       ) {
         lockOn(findTarget(pointer.x, pointer.y, null));
-        rect = target ? target.getBoundingClientRect() : null;
+        rect = target ? cachedTargetRect || target.getBoundingClientRect() : null;
       }
-      const lensActive = Boolean(document.querySelector('[data-lens-active="true"]'));
-      const locked = !!rect && pointer.inside && !lensActive;
+      const lensActive = document.documentElement.dataset.wpLensActive === '1';
+      const springDragging = document.documentElement.dataset.wpSpringDragging === '1' || document.documentElement.dataset.wpSpringActive === '1';
+      if (springDragging && target) {
+        lockOn(null);
+        rect = null;
+      }
+      const locked = !!rect && pointer.inside && !lensActive && !springDragging;
       const snapW = 4.6 / s.hoverDuration;
       const snapK = snapW * snapW;
       const snapC = 2 * 0.62 * snapW;
@@ -182,9 +231,15 @@ const TargetCursor = ({
       if (locked) {
         const cx = rect.left + rect.width / 2;
         const cy = rect.top + rect.height / 2;
-        const lean = s.parallaxOn ? 0.08 : 0;
-        goalX = cx + (pointer.x - cx) * lean;
-        goalY = cy + (pointer.y - cy) * lean;
+        const disableParallax =
+          target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            rect.width > 220);
+        const lean = s.parallaxOn && !disableParallax ? 0.06 : 0;
+        const maxLean = 3.5;
+        goalX = cx + Math.max(-maxLean, Math.min(maxLean, (pointer.x - cx) * lean));
+        goalY = cy + Math.max(-maxLean, Math.min(maxLean, (pointer.y - cy) * lean));
         const odd = Math.abs(quarter) % 2 === 1;
         const w = rect.width / 2 + s.padding;
         const h = rect.height / 2 + s.padding;
@@ -231,6 +286,10 @@ const TargetCursor = ({
         [-w, h]
       ];
       const r = Math.max(0, Math.min(radius.x, s.cornerSize));
+      const radiusKey = r.toFixed(2);
+      const cornerDimsChanged = s.cornerSize !== lastCornerSize;
+      const borderChanged = s.thickness !== lastThickness;
+      const radiusChanged = radiusKey !== lastRadiusKey;
       const degrees = (turn.x * 180) / Math.PI;
       let left = Infinity;
       let top = Infinity;
@@ -242,18 +301,30 @@ const TargetCursor = ({
         left = Math.min(left, x);
         top = Math.min(top, y);
         corner.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0) rotate(${(CORNER_ANGLES[i] + degrees).toFixed(2)}deg)`;
-        corner.style.width = `${s.cornerSize}px`;
-        corner.style.height = `${s.cornerSize}px`;
-        corner.style.borderWidth = `${s.thickness}px 0 0 ${s.thickness}px`;
-        corner.style.borderTopLeftRadius = `${r.toFixed(2)}px`;
+        if (cornerDimsChanged) {
+          corner.style.width = `${s.cornerSize}px`;
+          corner.style.height = `${s.cornerSize}px`;
+        }
+        if (borderChanged) {
+          corner.style.borderWidth = `${s.thickness}px 0 0 ${s.thickness}px`;
+        }
+        if (radiusChanged) {
+          corner.style.borderTopLeftRadius = `${radiusKey}px`;
+        }
       });
+      if (cornerDimsChanged) lastCornerSize = s.cornerSize;
+      if (borderChanged) lastThickness = s.thickness;
+      if (radiusChanged) lastRadiusKey = radiusKey;
 
       const dot = dotRef.current;
       if (dot) {
         const dotScale = 1 - press.x * 0.35;
         dot.style.transform = `translate3d(${pointer.x}px, ${pointer.y}px, 0) translate(-50%, -50%) scale(${dotScale.toFixed(3)})`;
-        dot.style.width = `${s.dotSize}px`;
-        dot.style.height = `${s.dotSize}px`;
+        if (s.dotSize !== lastDotSize) {
+          dot.style.width = `${s.dotSize}px`;
+          dot.style.height = `${s.dotSize}px`;
+          lastDotSize = s.dotSize;
+        }
       }
 
       const label = labelRef.current;
@@ -272,7 +343,11 @@ const TargetCursor = ({
         root.style.setProperty('--target-cursor-color', color);
         lastColor = color;
       }
-      root.style.opacity = Math.max(0, Math.min(1, presence.x)).toFixed(3);
+      const opacityStr = Math.max(0, Math.min(1, presence.x)).toFixed(3);
+      if (opacityStr !== lastOpacityStr) {
+        root.style.opacity = opacityStr;
+        lastOpacityStr = opacityStr;
+      }
 
       const resting =
         !pointer.inside &&
@@ -319,10 +394,12 @@ const TargetCursor = ({
     };
 
     const syncTargetAfterEvent = () => {
+      cachedTargetRect = null;
       if (clickRaf) cancelAnimationFrame(clickRaf);
       clickRaf = requestAnimationFrame(() => {
         clickRaf = 0;
         if (!alive || !pointer.inside) return;
+        cachedTargetRect = null;
         lockOn(findTarget(pointer.x, pointer.y));
         wake();
       });
@@ -350,6 +427,7 @@ const TargetCursor = ({
     };
 
     const onScrollOrResize = () => {
+      cachedTargetRect = null;
       if (!pointer.inside) return;
       lockOn(findTarget(pointer.x, pointer.y));
       wake();
@@ -367,6 +445,7 @@ const TargetCursor = ({
       alive = false;
       cancelAnimationFrame(raf);
       if (clickRaf) cancelAnimationFrame(clickRaf);
+      targetResizeObserver?.disconnect();
       wakeRef.current = null;
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerdown', onPointerDown);

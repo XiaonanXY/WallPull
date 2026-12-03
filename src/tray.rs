@@ -82,23 +82,6 @@ impl TrayManager {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn show_context_menu(
-        &self,
-        is_dark: bool,
-        spark_color: &str,
-        has_favorites: bool,
-        has_wallpapers: bool,
-    ) -> Option<u32> {
-        crate::tray_menu::show_tray_popup_menu(
-            self.hwnd,
-            is_dark,
-            spark_color,
-            has_favorites,
-            has_wallpapers,
-        )
-    }
-
     pub fn recreate(&mut self) {
         self.added = false;
         self.ensure_added();

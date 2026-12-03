@@ -2,19 +2,55 @@ use crate::models::{AppSettings, GpuAdapterInfo, TrustedLanPeer, default_export_
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+use windows::Win32::Storage::FileSystem::{
+    GetDriveTypeW, GetLogicalDrives, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    MoveFileExW,
+};
 use windows::core::PCWSTR;
 
 static SETTINGS_RAND_SEQ: AtomicU64 = AtomicU64::new(1);
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn next_entropy_bytes() -> [u8; 32] {
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(
+        h_algorithm: *mut core::ffi::c_void,
+        pb_buffer: *mut u8,
+        cb_buffer: u32,
+        dw_flags: u32,
+    ) -> i32;
+}
+
+pub fn fill_os_random(buf: &mut [u8]) -> bool {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let Ok(len) = u32::try_from(buf.len()) else {
+        return false;
+    };
+    let status = unsafe {
+        BCryptGenRandom(
+            core::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            len,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    status == 0
+}
+
+pub fn next_entropy_bytes() -> [u8; 32] {
+    let mut out = [0u8; 32];
+    if fill_os_random(&mut out) {
+        return out;
+    }
     let seq = SETTINGS_RAND_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -59,8 +95,32 @@ pub fn local_app_data_root() -> PathBuf {
     base.join("WallpaperVault")
 }
 
-pub fn cache_root() -> PathBuf {
+static CUSTOM_CACHE_ROOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+
+pub fn default_cache_root() -> PathBuf {
     local_app_data_root().join("Cache")
+}
+
+pub fn set_custom_cache_override(path: Option<&str>) {
+    let normalized = path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| PathBuf::from(normalize_path_str(s)));
+    let cell = CUSTOM_CACHE_ROOT.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = cell.write() {
+        *guard = normalized;
+    }
+}
+
+pub fn cache_root() -> PathBuf {
+    if let Some(cell) = CUSTOM_CACHE_ROOT.get() {
+        if let Ok(guard) = cell.read() {
+            if let Some(custom) = guard.as_ref() {
+                return custom.clone();
+            }
+        }
+    }
+    default_cache_root()
 }
 
 pub fn imported_wallpapers_root() -> PathBuf {
@@ -129,40 +189,55 @@ pub fn load_settings_from(path: &Path) -> AppSettings {
     }
 }
 
-pub fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
+pub fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), String> {
     let dir = path
         .parent()
-        .ok_or_else(|| "设置文件目录无效。".to_string())?;
-    fs::create_dir_all(dir).map_err(|e| format!("无法创建设置目录：{e}"))?;
+        .ok_or_else(|| "目标文件目录无效。".to_string())?;
+    fs::create_dir_all(dir).map_err(|e| format!("无法创建目标目录：{e}"))?;
 
-    let tmp_name = format!(
-        ".settings.{}.{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let tmp_path = dir.join(tmp_name);
-    let json = serde_json::to_vec_pretty(settings)
-        .map_err(|e| format!("序列化设置失败：{e}"))?;
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{base_name}.{}.{seq}.tmp", std::process::id()));
     {
-        let mut f = File::create(&tmp_path).map_err(|e| format!("创建临时设置文件失败：{e}"))?;
-        f.write_all(&json)
+        let mut f = File::create(&tmp_path).map_err(|e| format!("创建临时文件失败：{e}"))?;
+        f.write_all(data)
             .and_then(|_| f.sync_all())
             .map_err(|e| {
                 let _ = fs::remove_file(&tmp_path);
-                format!("写入设置失败：{e}")
+                format!("写入临时文件失败：{e}")
             })?;
     }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(path);
-        if let Err(err2) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("保存设置失败：{err} / {err2}"));
+
+    let src_wide: Vec<u16> = OsStr::new(&tmp_path).encode_wide().chain(Some(0)).collect();
+    let dst_wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+    let mut last_err = String::new();
+    for attempt in 0..4 {
+        let res = unsafe {
+            MoveFileExW(
+                PCWSTR(src_wide.as_ptr()),
+                PCWSTR(dst_wide.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if res.is_ok() {
+            return Ok(());
+        }
+        last_err = res.err().map(|e| e.to_string()).unwrap_or_default();
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1) as u64));
         }
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!("原子替换文件失败：{last_err}"))
+}
+
+pub fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(settings)
+        .map_err(|e| format!("序列化设置失败：{e}"))?;
+    atomic_write_file(path, &json).map_err(|e| format!("保存设置失败：{e}"))
 }
 
 pub fn sanitize_settings(updated: AppSettings) -> AppSettings {
@@ -204,6 +279,11 @@ pub fn sanitize_settings(updated: AppSettings) -> AppSettings {
             updated.card_mode
         } else {
             "tilt".to_string()
+        },
+        card_drag_mode: if matches!(updated.card_drag_mode.as_str(), "spline" | "slingshot") {
+            updated.card_drag_mode
+        } else {
+            "spline".to_string()
         },
         spark_size_percent: updated.spark_size_percent.max(0),
         spark_color,
@@ -297,12 +377,20 @@ pub fn sanitize_settings(updated: AppSettings) -> AppSettings {
                     alias: p.alias.trim().chars().take(48).collect(),
                     incoming_token: p.incoming_token.trim().to_string(),
                     outgoing_token: p.outgoing_token.trim().to_string(),
+                    last_ip: p.last_ip.trim().to_string(),
+                    last_port: p.last_port,
                 });
             }
             out
         },
         custom_ffmpeg_path: updated
             .custom_ffmpeg_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_path_str),
+        custom_cache_directory: updated
+            .custom_cache_directory
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -363,9 +451,17 @@ pub fn calculate_directory_bytes(dir: &Path) -> u64 {
 }
 
 pub fn clear_media_cache() -> (f64, i64) {
-    let root = cache_root();
-    let before = calculate_cache_size_bytes();
+    clear_media_cache_at(&cache_root())
+}
+
+pub fn clear_media_cache_at(root: &Path) -> (f64, i64) {
+    let before = if root.exists() {
+        calculate_directory_bytes(root) as i64
+    } else {
+        0
+    };
     for sub in [
+        "scenes",
         "frame-captures",
         "layer-studio",
         "drag-staging",
@@ -381,19 +477,29 @@ pub fn clear_media_cache() -> (f64, i64) {
     ] {
         let sub_dir = root.join(sub);
         if sub_dir.exists() && !crate::models::is_reparse_point(&sub_dir) {
-            remove_files_in_dir(&sub_dir, 0);
+            remove_dir_contents(&sub_dir, 0);
+        }
+    }
+    for legacy in ["scene-clips", "scene-streams", "lan-thumbs"] {
+        let legacy_dir = root.join(legacy);
+        if legacy_dir.exists() && !crate::models::is_reparse_point(&legacy_dir) {
+            let _ = fs::remove_dir_all(&legacy_dir);
         }
     }
     let catalog = root.join("wallpaper-catalog.json");
     if catalog.exists() {
         let _ = fs::remove_file(&catalog);
     }
-    let after = calculate_cache_size_bytes();
+    let after = if root.exists() {
+        calculate_directory_bytes(root) as i64
+    } else {
+        0
+    };
     let freed_mb = ((before - after).max(0) as f64) / (1024.0 * 1024.0);
     (freed_mb, after)
 }
 
-fn remove_files_in_dir(dir: &Path, depth: u32) {
+fn remove_dir_contents(dir: &Path, depth: u32) {
     if depth > 16 {
         return;
     }
@@ -409,7 +515,8 @@ fn remove_files_in_dir(dir: &Path, depth: u32) {
             continue;
         };
         if meta.is_dir() {
-            remove_files_in_dir(&path, depth + 1);
+            remove_dir_contents(&path, depth + 1);
+            let _ = fs::remove_dir(&path);
         } else if meta.is_file() {
             let _ = fs::remove_file(&path);
         }

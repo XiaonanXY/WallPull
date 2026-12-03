@@ -94,41 +94,85 @@ pub fn send_control_command(command: &str, extra_args: &[&str]) -> bool {
     let mut args = vec!["-control".to_string(), command.to_string()];
     args.extend(extra_args.iter().map(|s| s.to_string()));
     std::thread::spawn(move || {
-        dispatch_control_command(&we_exe, &args);
+        let _ = dispatch_control_command(&we_exe, &args);
     });
     true
 }
 
+fn is_wallpaper_currently_active(exe_path: &Path, workshop_dir: &str) -> bool {
+    let trimmed = workshop_dir.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(config_path) = exe_path.parent().map(|d| d.join("config.json")) else {
+        return false;
+    };
+    let Ok(bytes) = fs::read(&config_path) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let norm_dir = trimmed
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let mut files = Vec::new();
+    collect_selected_wallpaper_files(&doc, &mut files);
+    files.into_iter().any(|f| {
+        let norm_file = f.replace('\\', "/").to_ascii_lowercase();
+        norm_file == norm_dir || norm_file.starts_with(&format!("{norm_dir}/"))
+    })
+}
+
+fn collect_selected_wallpaper_files(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if k.eq_ignore_ascii_case("wallpaperconfigrecent") {
+                    continue;
+                }
+                if k.eq_ignore_ascii_case("selectedwallpapers") {
+                    if let Some(mon_map) = v.as_object() {
+                        for mon_val in mon_map.values() {
+                            if let Some(file) = mon_val.get("file").and_then(|f| f.as_str()) {
+                                out.push(file.to_string());
+                            }
+                        }
+                    }
+                } else {
+                    collect_selected_wallpaper_files(v, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_selected_wallpaper_files(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Syncs user properties to Wallpaper Engine WITHOUT hijacking the active desktop wallpaper.
+/// Returns `Ok(true)` if the wallpaper is currently active on desktop and received live `applyProperties`,
+/// or `Ok(false)` if it is not currently set as desktop wallpaper (so desktop remains untouched).
 pub fn apply_wallpaper_properties(
     wallpaper: &WallpaperItem,
     raw_json_object: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let we_exe = try_find_running_executable(Some(&wallpaper.workshop_directory))
         .ok_or_else(|| "请先启动 Wallpaper Engine，再同步壁纸隐藏属性开关。".to_string())?;
 
-    let project_json = if wallpaper.workshop_directory.trim().is_empty() {
-        None
-    } else {
-        let p = Path::new(&wallpaper.workshop_directory).join("project.json");
-        if p.is_file() {
-            Some(p)
-        } else {
-            None
-        }
-    };
+    if !is_wallpaper_currently_active(&we_exe, &wallpaper.workshop_directory) {
+        return Ok(false);
+    }
+
     let escaped_json = raw_json_object.replace(")~END", "\\u0029~END");
     let props_arg = format!("RAW~({escaped_json})~END");
 
     std::thread::spawn(move || {
-        if let Some(pj) = project_json {
-            let full = std::path::absolute(&pj)
-                .unwrap_or(pj)
-                .to_string_lossy()
-                .into_owned();
-            dispatch_control_command(&we_exe, &["-control".into(), "openWallpaper".into(), "-file".into(), full]);
-            std::thread::sleep(std::time::Duration::from_millis(220));
-        }
-        dispatch_control_command(
+        let _ = dispatch_control_command(
             &we_exe,
             &[
                 "-control".into(),
@@ -138,7 +182,7 @@ pub fn apply_wallpaper_properties(
             ],
         );
     });
-    Ok(())
+    Ok(true)
 }
 
 fn extract_full_video_desktop_frame(wallpaper: &WallpaperItem) -> Option<PathBuf> {
@@ -266,7 +310,7 @@ pub fn apply_wallpaper_item(
             if is_dynamic_scene {
                 let project_json = Path::new(&wallpaper.workshop_directory).join("project.json");
                 if project_json.is_file() {
-                    run_open_wallpaper(&we_exe, &project_json);
+                    run_open_wallpaper(&we_exe, &project_json)?;
                     return Ok(true);
                 }
             }
@@ -277,7 +321,7 @@ pub fn apply_wallpaper_item(
             }
             if img_path.is_file() && is_we_live_image_file(&img_path) {
                 let wrapper_json = materialize_live_desktop_project(&img_path, &wallpaper.title)?;
-                run_open_wallpaper(&we_exe, &wrapper_json);
+                run_open_wallpaper(&we_exe, &wrapper_json)?;
                 return Ok(true);
             }
             return Err("当前壁纸缺少可用的原画面文件，无法在 Wallpaper Engine 中打开。".to_string());
@@ -288,7 +332,7 @@ pub fn apply_wallpaper_item(
         if asset_index.unwrap_or(0) == 0 && !wallpaper.workshop_directory.trim().is_empty() {
             let project_json = Path::new(&wallpaper.workshop_directory).join("project.json");
             if project_json.is_file() {
-                run_open_wallpaper(&we_exe, &project_json);
+                run_open_wallpaper(&we_exe, &project_json)?;
                 return Ok(true);
             }
         }
@@ -296,7 +340,7 @@ pub fn apply_wallpaper_item(
         if wallpaper.item_type == "video" && Path::new(&wallpaper.source_path).is_file() {
             let wrapper_json =
                 materialize_live_video_project(Path::new(&wallpaper.source_path), &wallpaper.title)?;
-            run_open_wallpaper(&we_exe, &wrapper_json);
+            run_open_wallpaper(&we_exe, &wrapper_json)?;
             return Ok(true);
         }
 
@@ -331,7 +375,7 @@ pub fn apply_custom_image(image_path: &Path, title: &str) -> Result<bool, String
     apply_desktop_wallpaper_path(image_path)?;
     if let Some(we_exe) = try_find_running_executable(None) {
         let wrapper = materialize_live_desktop_project(image_path, title)?;
-        run_open_wallpaper(&we_exe, &wrapper);
+        run_open_wallpaper(&we_exe, &wrapper)?;
         return Ok(true);
     }
     Ok(false)
@@ -352,7 +396,11 @@ pub fn apply_desktop_wallpaper_path(target_path: &Path) -> Result<(), String> {
     } else if target_path.is_file() {
         let dir = local_app_data_root().join("AppliedDesktop");
         let _ = fs::create_dir_all(&dir);
-        let conv = dir.join("static-converted.png");
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let conv = dir.join(format!("static-converted-{ts}.png"));
         let img = image::ImageReader::open(target_path)
             .map_err(|e| format!("无法读取图片设为桌面：{e}"))?
             .with_guessed_format()
@@ -361,6 +409,19 @@ pub fn apply_desktop_wallpaper_path(target_path: &Path) -> Result<(), String> {
             .map_err(|e| format!("无法解码图片为静态桌面：{e}"))?;
         img.save(&conv)
             .map_err(|e| format!("转换桌面图片为 PNG 失败：{e}"))?;
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p != conv
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("static-converted") && n.ends_with(".png"))
+                        .unwrap_or(false)
+                {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
         conv
     } else {
         return Err("Windows 原生静态桌面壁纸仅支持常见图片格式。".to_string());
@@ -394,7 +455,7 @@ fn try_apply_windows_static_wallpaper(path: &Path) {
     let _ = apply_desktop_wallpaper_path(path);
 }
 
-fn run_open_wallpaper(exe_path: &Path, project_json_path: &Path) {
+fn run_open_wallpaper(exe_path: &Path, project_json_path: &Path) -> Result<(), String> {
     let full_pj = std::path::absolute(project_json_path)
         .unwrap_or_else(|_| project_json_path.to_path_buf())
         .to_string_lossy()
@@ -409,10 +470,12 @@ fn run_open_wallpaper(exe_path: &Path, project_json_path: &Path) {
                 "-file".into(),
                 full_pj,
             ],
-        );
+        )?;
     } else {
+        let mut any_ok = false;
+        let mut last_err = None;
         for m in monitors {
-            dispatch_control_command(
+            match dispatch_control_command(
                 exe_path,
                 &[
                     "-control".into(),
@@ -422,14 +485,27 @@ fn run_open_wallpaper(exe_path: &Path, project_json_path: &Path) {
                     "-monitor".into(),
                     m.to_string(),
                 ],
-            );
+            ) {
+                Ok(()) => any_ok = true,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if !any_ok {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
         }
     }
+    Ok(())
 }
 
-fn dispatch_control_command(exe_path: &Path, args: &[String]) {
+fn dispatch_control_command(exe_path: &Path, args: &[String]) -> Result<(), String> {
     let os = os_args(args);
-    let _ = run_status(exe_path, &os, exe_path.parent(), Duration::from_secs(3), None);
+    match run_status(exe_path, &os, exe_path.parent(), Duration::from_secs(3), None) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("Wallpaper Engine 拒绝或未能执行应用壁纸命令。".to_string()),
+        Err(e) => Err(format!("调用 Wallpaper Engine 控制命令失败：{e}")),
+    }
 }
 
 fn get_active_monitor_indices(exe_path: &Path) -> Vec<usize> {

@@ -208,7 +208,7 @@ export default function CardContextMenu({
               }}
             >
               <Stack size={15} weight="bold" className="shrink-0" />
-              <span>透视拆解台</span>
+              <span>图层拆解</span>
             </button>
           ) : null}
           <div className="my-0.5 h-px bg-base-300/70" />

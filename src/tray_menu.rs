@@ -29,7 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetClientRect, GetCursorPos, GetWindowLongPtrW, GWLP_USERDATA, IDC_ARROW,
     LoadCursorW, PeekMessageW, PM_REMOVE, PostMessageW, PostQuitMessage, RegisterClassExW,
     SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WA_INACTIVE,
-    WM_ACTIVATE, WM_CANCELMODE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL,
+    WM_ACTIVATE, WM_CANCELMODE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NULL,
     WM_PAINT, WM_QUIT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     WaitMessage,
 };
@@ -395,7 +396,7 @@ fn step_focus_row(state: &PopupState, dir: isize) -> Option<usize> {
         return Some(if dir >= 0 {
             enabled_indices[0]
         } else {
-            *enabled_indices.last().unwrap()
+            enabled_indices[enabled_indices.len() - 1]
         });
     };
     let pos = enabled_indices.iter().position(|&i| i == cur).unwrap_or(0) as isize;
@@ -660,7 +661,7 @@ unsafe extern "system" fn tray_menu_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_CANCELMODE | WM_RBUTTONUP => {
+        WM_CANCELMODE | WM_RBUTTONUP | WM_DESTROY => {
             state.done = true;
             LRESULT(0)
         }

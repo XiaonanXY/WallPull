@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 const MAX_PLAYING_VIDEOS = 16
 const entries = new Map()
@@ -32,34 +32,18 @@ function updatePlaybackBudget() {
   })
 }
 
-export default function useVideoPlaybackBudget(surfaceRef, priority = 0, identity = '') {
-  const [allowed, setAllowed] = useState(() => Boolean(identity))
+export default function useVideoPlaybackBudget(surfaceRef, priority = 0, identity = '', waitForVisibility = false) {
+  const [allowed, setAllowed] = useState(() => Boolean(identity) && !waitForVisibility)
   const priorityRef = useRef(priority)
   priorityRef.current = priority
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     const element = surfaceRef.current
     if (!element || !identity) {
       setAllowed(false)
       return undefined
     }
-    const initiallyVisible = observer === null
-      ? true
-      : typeof element.getBoundingClientRect === 'function'
-        ? (() => {
-            const rect = element.getBoundingClientRect()
-            const vw = globalThis.innerWidth || 0
-            const vh = globalThis.innerHeight || 0
-            return (
-              rect.width > 0 &&
-              rect.height > 0 &&
-              rect.bottom > 0 &&
-              rect.right > 0 &&
-              (vh <= 0 || rect.top < vh) &&
-              (vw <= 0 || rect.left < vw)
-            )
-          })()
-        : false
+    const initiallyVisible = observer === null ? true : !waitForVisibility
     const entry = {
       order: sequence++,
       priority: priorityRef.current,
@@ -75,7 +59,7 @@ export default function useVideoPlaybackBudget(surfaceRef, priority = 0, identit
       entries.delete(element)
       updatePlaybackBudget()
     }
-  }, [identity, surfaceRef])
+  }, [identity, surfaceRef, waitForVisibility])
 
   return allowed
 }

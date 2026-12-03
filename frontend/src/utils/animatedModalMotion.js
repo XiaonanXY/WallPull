@@ -29,7 +29,7 @@ export function getAnimatedBackdropMotion(reduceMotion = false) {
   return {
     initial: { opacity: 0 },
     animate: { opacity: 1, transition: { duration: 0.34, ease: [0.22, 1, 0.36, 1] } },
-    exit: { opacity: 0, transition: { duration: 0.24, ease: [0.4, 0, 1, 1] } },
+    exit: { opacity: 0, transition: { duration: 0.25, ease: [0.32, 0.72, 0, 1] } },
   }
 }
 

@@ -7,13 +7,28 @@ use crate::scene_studio::{PkgSlice, try_composite_2d_scene, try_read_pkg_header}
 use crate::settings::cache_root;
 use crate::tex::{is_sprite_sheet_tex, try_decode_to_png};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const EXTRACTOR_VERSION: i32 = 7;
 const DOTNET_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
+const MAX_SCENES_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const TARGET_SCENES_CACHE_BYTES: u64 = 1_536 * 1024 * 1024;
+static LAST_SCENES_PRUNE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn scene_extract_lock(safe_id: &str) -> Arc<Mutex<()>> {
+    static EXTRACT_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map_mtx = EXTRACT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mtx.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(safe_id.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
 
 const AUXILIARY_TERMS: &[&str] = &[
     "mask", "particle", "effect", "noise", "lut", "gradient", "displace",
@@ -97,25 +112,6 @@ pub fn unpack_pkg_file(
         extracted_files: extracted,
         decoded_textures: decoded_tex,
     })
-}
-
-pub fn extract_scene_assets(
-    workshop_id: &str,
-    scene_pkg_path: &Path,
-    fallback_preview_path: &Path,
-    ffmpeg_path: Option<&Path>,
-    ffprobe_path: Option<&Path>,
-    use_hw_decode: bool,
-) -> Vec<ResolvedMediaAsset> {
-    extract_scene_assets_cancellable(
-        workshop_id,
-        scene_pkg_path,
-        fallback_preview_path,
-        ffmpeg_path,
-        ffprobe_path,
-        use_hw_decode,
-        None,
-    )
 }
 
 pub fn extract_scene_assets_cancellable(
@@ -232,6 +228,15 @@ pub fn extract_scene_assets_cancellable(
         variants.push(best_str.clone());
     }
 
+    // Prune unselected extracted images so multi-texture scenes never leave wasted 4K PNGs on disk
+    let keep_lower: HashSet<String> = variants.iter().map(|s| s.to_ascii_lowercase()).collect();
+    for img_path in all_files.iter().filter(|p| is_image_ext(p)) {
+        let norm = clean_path_str(img_path).to_ascii_lowercase();
+        if !keep_lower.contains(&norm) {
+            let _ = fs::remove_file(img_path);
+        }
+    }
+
     vec![ResolvedMediaAsset {
         media_type: "image".to_string(),
         source_path: best_str.clone(),
@@ -248,12 +253,232 @@ pub fn extract_scene_assets_cancellable(
     }]
 }
 
+fn touch_marker_mtime(marker_path: &Path) {
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(marker_path) {
+        let _ = f.set_modified(SystemTime::now());
+    }
+}
+
+pub fn ensure_scene_dir_materialized(workshop_id: &str, scene_pkg: &Path) -> Option<PathBuf> {
+    if !scene_pkg.is_file() {
+        return None;
+    }
+    let scenes_root = cache_root().join("scenes");
+    let dir = ensure_extracted(workshop_id, scene_pkg, &scenes_root)?;
+    maybe_prune_scenes_cache_budget(Some(workshop_id), false);
+    Some(dir)
+}
+
+pub fn ensure_wallpaper_materialized(item: &crate::models::WallpaperItem) {
+    let missing_primary = !Path::new(&item.source_path).is_file();
+    let missing_assets = item
+        .asset_paths
+        .as_ref()
+        .map(|list| list.iter().any(|p| !Path::new(p).is_file()))
+        .unwrap_or(false);
+    let missing_audio = item
+        .audio_paths
+        .as_ref()
+        .map(|list| list.iter().any(|p| !Path::new(p).is_file()))
+        .unwrap_or(false);
+    if !missing_primary && !missing_assets && !missing_audio {
+        return;
+    }
+    if item.workshop_directory.trim().is_empty() {
+        return;
+    }
+    let scene_pkg = Path::new(&item.workshop_directory).join("scene.pkg");
+    if scene_pkg.is_file() {
+        let _ = ensure_scene_dir_materialized(&item.workshop_id, &scene_pkg);
+    }
+}
+
+pub fn ensure_scene_file_materialized(workshop_id: &str, workshop_dir: &str, target_path: &Path) {
+    if target_path.is_file() || workshop_dir.trim().is_empty() {
+        return;
+    }
+    let scene_pkg = Path::new(workshop_dir).join("scene.pkg");
+    if scene_pkg.is_file() {
+        let _ = ensure_scene_dir_materialized(workshop_id, &scene_pkg);
+    }
+}
+
+pub fn maybe_prune_scenes_cache_budget(exclude_workshop_id: Option<&str>, force: bool) {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if !force {
+        let prev = LAST_SCENES_PRUNE_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) < 3_000 {
+            return;
+        }
+        if LAST_SCENES_PRUNE_MS
+            .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+    } else {
+        LAST_SCENES_PRUNE_MS.store(now_ms, Ordering::SeqCst);
+    }
+
+    let scenes_root = cache_root().join("scenes");
+    let Ok(rd) = fs::read_dir(&scenes_root) else {
+        return;
+    };
+    let exclude_safe: Option<String> = exclude_workshop_id
+        .map(|id| id.chars().filter(|c| c.is_ascii_digit()).collect::<String>())
+        .filter(|s| !s.is_empty());
+
+    let mut entries: Vec<(SystemTime, u64, String, PathBuf)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for item in rd.flatten() {
+        let path = item.path();
+        if !path.is_dir() || crate::models::is_reparse_point(&path) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(ToString::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let dir_bytes = crate::settings::calculate_directory_bytes(&path);
+        total_bytes = total_bytes.saturating_add(dir_bytes);
+        if exclude_safe.as_deref() == Some(name.as_str()) {
+            continue;
+        }
+        let marker = path.join(".native-source.json");
+        let mtime = fs::metadata(&marker)
+            .or_else(|_| fs::metadata(&path))
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(UNIX_EPOCH);
+        entries.push((mtime, dir_bytes, name, path));
+    }
+
+    if total_bytes <= MAX_SCENES_CACHE_BYTES {
+        return;
+    }
+
+    entries.sort_by_key(|(mtime, _, _, _)| *mtime);
+    for (_, bytes, safe_id, path) in entries {
+        if total_bytes <= TARGET_SCENES_CACHE_BYTES {
+            break;
+        }
+        let lock = scene_extract_lock(&safe_id);
+        let Ok(_guard) = lock.try_lock() else {
+            continue;
+        };
+        if fs::remove_dir_all(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(bytes);
+        }
+    }
+}
+
+pub fn prune_stale_cache_entries(live_workshop_ids: &HashSet<String>) {
+    let root = cache_root();
+    // 1. Remove obsolete cache folders left behind by older releases
+    for legacy in ["scene-clips", "scene-streams", "lan-thumbs"] {
+        let legacy_dir = root.join(legacy);
+        if legacy_dir.exists() && !crate::models::is_reparse_point(&legacy_dir) {
+            let _ = fs::remove_dir_all(&legacy_dir);
+        }
+    }
+
+    // 2. Keep at most the 2 newest files in drag-staging
+    let drag_dir = root.join("drag-staging");
+    if let Ok(rd) = fs::read_dir(&drag_dir) {
+        let mut drag_files: Vec<(SystemTime, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_file() {
+                    return None;
+                }
+                let mt = e
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(UNIX_EPOCH);
+                Some((mt, p))
+            })
+            .collect();
+        drag_files.sort_by_key(|(mt, _)| std::cmp::Reverse(*mt));
+        for (_, p) in drag_files.into_iter().skip(2) {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    // 3. Remove orphaned Cache\scenes\<id> directories for unsubscribed/deleted wallpapers
+    if !live_workshop_ids.is_empty() {
+        let scenes_root = root.join("scenes");
+        if let Ok(rd) = fs::read_dir(&scenes_root) {
+            for item in rd.flatten() {
+                let p = item.path();
+                if !p.is_dir() || crate::models::is_reparse_point(&p) {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') || !name.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                if !live_workshop_ids.contains(name) {
+                    let lock = scene_extract_lock(name);
+                    if let Ok(_guard) = lock.try_lock() {
+                        let _ = fs::remove_dir_all(&p);
+                    }
+                }
+            }
+        }
+
+        // 4. Remove orphaned preview thumbnails / clips whose leading numeric workshop ID is no longer installed
+        for sub in ["video-previews", "video-clips"] {
+            let dir = root.join(sub);
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let lower = name.to_ascii_lowercase();
+                    if lower.ends_with("-img-thumb-v2.jpg")
+                        || lower.ends_with("-square-v3.jpg")
+                        || lower.ends_with("-480p-v1.mp4")
+                    {
+                        let _ = fs::remove_file(&p);
+                        continue;
+                    }
+                    if let Some((prefix, _)) = name.split_once('-')
+                        && !prefix.is_empty()
+                        && prefix.chars().all(|c| c.is_ascii_digit())
+                        && !live_workshop_ids.contains(prefix)
+                    {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Enforce the 2 GiB LRU cap on Cache\scenes
+    maybe_prune_scenes_cache_budget(None, true);
+}
+
 fn ensure_extracted(workshop_id: &str, scene_pkg: &Path, cache_base: &Path) -> Option<PathBuf> {
     fs::create_dir_all(cache_base).ok()?;
     let safe_id: String = workshop_id.chars().filter(|c| c.is_ascii_digit()).collect();
     if safe_id.is_empty() {
         return None;
     }
+    let lock = scene_extract_lock(&safe_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let project_root = cache_base.join(&safe_id);
     let marker_path = project_root.join(".native-source.json");
 
@@ -273,6 +498,7 @@ fn ensure_extracted(workshop_id: &str, scene_pkg: &Path, cache_base: &Path) -> O
         if let Ok(bytes) = fs::read(&marker_path) {
             if let Ok(existing) = serde_json::from_slice::<ExtractionMarker>(&bytes) {
                 if existing == expected {
+                    touch_marker_mtime(&marker_path);
                     return Some(project_root);
                 }
             }
@@ -654,7 +880,16 @@ fn resolve_safe_sub_path(output_root: &Path, relative_entry_path: &str) -> Optio
     let mut clean = output_root.to_path_buf();
     for comp in Path::new(&normalized).components() {
         match comp {
-            std::path::Component::Normal(s) => clean.push(s),
+            std::path::Component::Normal(s) => {
+                let seg = s.to_str()?;
+                if seg.contains(':')
+                    || seg.chars().any(|c| c.is_control())
+                    || crate::actions::is_windows_reserved_name(seg)
+                {
+                    return None;
+                }
+                clean.push(s);
+            }
             _ => return None,
         }
     }

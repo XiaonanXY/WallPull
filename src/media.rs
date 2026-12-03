@@ -603,6 +603,7 @@ pub fn video_has_audio_stream_cancellable(
         .any(|line| line.trim().eq_ignore_ascii_case("audio"))
 }
 
+#[cfg(test)]
 pub fn video_has_audio_stream(path: &Path, ffprobe_path: Option<&Path>) -> bool {
     video_has_audio_stream_cancellable(path, ffprobe_path, None)
 }
@@ -663,7 +664,7 @@ fn finalize_temp_cache_file(
         .is_ok();
     if renamed {
         if let Some(mt) = src_mtime {
-            if let Ok(sf) = File::open(dest) {
+            if let Ok(sf) = fs::OpenOptions::new().write(true).open(dest) {
                 let _ = sf.set_modified(mt);
             }
         }

@@ -103,7 +103,7 @@ const TechText = ({
   useEffect(() => {
     const container = containerRef.current;
     const canvas = canvasRef.current;
-    const ctx = canvas?.getContext('2d');
+    let ctx = canvas?.getContext('2d');
     const scratch = document.createElement('canvas');
     const scratchCtx = scratch.getContext('2d');
     if (!container || !canvas || !ctx || !scratchCtx) return undefined;
@@ -139,7 +139,17 @@ const TechText = ({
     const lens = { x: 0, y: 0 };
     const frame = { x1: 0, y1: 0, x2: 0, y2: 0, alpha: 0, index: -1 };
 
+    let cachedColor = '#000000';
+    let cachedFontFamily = 'sans-serif';
+    const refreshComputedStyles = () => {
+      const cs = getComputedStyle(container);
+      cachedColor = cs.color || '#000000';
+      cachedFontFamily = cs.fontFamily || 'sans-serif';
+    };
+    refreshComputedStyles();
+
     const invalidateLayout = () => {
+      refreshComputedStyles();
       layoutKey = '';
       wakeRef.current();
     };
@@ -149,12 +159,11 @@ const TechText = ({
       invalidateLayout();
     };
 
-    const family = s => s.fontFamily || getComputedStyle(container).fontFamily || 'sans-serif';
+    const family = s => s.fontFamily || cachedFontFamily;
     const fontFor = (s, size) => `${s.fontWeight} ${size}px ${family(s)}`;
 
     const palette = s => {
-      const current = getComputedStyle(container).color || '#000000';
-      const pick = value => (!value || INHERIT.test(String(value).trim()) ? current : value);
+      const pick = value => (!value || INHERIT.test(String(value).trim()) ? cachedColor : value);
       return { ink: pick(s.color), accent: pick(s.accentColor) };
     };
 
@@ -870,6 +879,34 @@ const TechText = ({
         ctx.globalAlpha = 1;
       });
       if (presence > 0.001) drawReveal(s);
+      // Mirror live glyphs + selection frame into any active theme-ripple wave clones so the
+      // wordmark never freezes or time-jumps while theme ripples sweep over the header.
+      const mirrors = globalThis.__wpTechTextMirrors;
+      if (mirrors && mirrors.size > 0) {
+        const mainCtx = ctx;
+        for (const mirror of mirrors) {
+          const mCanvas = mirror?.canvas;
+          if (!mCanvas || !mCanvas.isConnected) continue;
+          if (mCanvas.width !== canvas.width) mCanvas.width = canvas.width;
+          if (mCanvas.height !== canvas.height) mCanvas.height = canvas.height;
+          const mCtx = mCanvas.getContext('2d');
+          if (!mCtx) continue;
+          mCtx.setTransform(1, 0, 0, 1, 0, 0);
+          mCtx.globalCompositeOperation = 'source-over';
+          mCtx.globalAlpha = 1;
+          mCtx.clearRect(0, 0, mCanvas.width, mCanvas.height);
+          mCtx.drawImage(canvas, 0, 0);
+          if (mirror.ink && mirror.ink !== ink) {
+            mCtx.globalCompositeOperation = 'source-in';
+            mCtx.fillStyle = mirror.ink;
+            mCtx.fillRect(0, 0, mCanvas.width, mCanvas.height);
+            mCtx.globalCompositeOperation = 'source-over';
+          }
+          ctx = mCtx;
+          drawFrame(s, mirror.accent || accent);
+        }
+        ctx = mainCtx;
+      }
       drawFrame(s, accent);
 
       const settling =
@@ -965,20 +1002,29 @@ const TechText = ({
       wake();
     });
     intersectionObserver.observe(container);
-    const themeObserver = new MutationObserver(wake);
+    const onThemeRefresh = () => {
+      refreshComputedStyles();
+      wake();
+    };
+    const themeObserver = new MutationObserver(onThemeRefresh);
     for (const node of [document.documentElement, document.body]) {
       if (node) themeObserver.observe(node, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
     }
     const schemeQuery = window.matchMedia?.('(prefers-color-scheme: dark)');
-    schemeQuery?.addEventListener?.('change', wake);
+    schemeQuery?.addEventListener?.('change', onThemeRefresh);
     if (document.fonts) document.fonts.ready.then(fontsLoaded, fontsLoaded);
 
     const onSyncPaint = () => {
       if (!alive || !visible) return;
+      refreshComputedStyles();
+      const prevRaf = raf;
       cancelAnimationFrame(raf);
       raf = 0;
-      last = performance.now();
-      tick(last);
+      const now = performance.now();
+      tick(now);
+      if (!raf && (prevRaf || (settingsRef.current?.sweep && !reducedMotion)) && visible && alive) {
+        raf = requestAnimationFrame(tick);
+      }
     };
     window.addEventListener('wp-theme-sync', onSyncPaint);
 
@@ -993,7 +1039,7 @@ const TechText = ({
       window.removeEventListener('resize', resize);
       intersectionObserver.disconnect();
       themeObserver.disconnect();
-      schemeQuery?.removeEventListener?.('change', wake);
+      schemeQuery?.removeEventListener?.('change', onThemeRefresh);
       container.style.cursor = '';
       container.removeEventListener('pointermove', onMove);
       container.removeEventListener('pointerenter', onMove);

@@ -13,6 +13,7 @@ import ArcSegmentedControl from './arc/ArcSegmentedControl.jsx'
 import { arcMotion } from './arc/arcMotion.js'
 import LatticeLoader from './reactbits/LatticeLoader.jsx'
 import CrispColorSwatches from './ui/CrispColorSwatches.jsx'
+import AspectPresetSelector from './ui/AspectPresetSelector.jsx'
 
 export default function FilterPopover({
   open,
@@ -84,11 +85,12 @@ export default function FilterPopover({
         >
           <section className="filter-popover__section">
             <h3 className="filter-popover__title">卡片比例</h3>
-            <ArcSegmentedControl
-              label="卡片比例"
+            <AspectPresetSelector
+              ariaLabel="卡片比例"
               options={GALLERY_CARD_LAYOUTS}
               value={galleryCardLayout}
-              onValueChange={onChangeCardLayout}
+              compact
+              onChange={onChangeCardLayout}
             />
           </section>
 

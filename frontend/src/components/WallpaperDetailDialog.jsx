@@ -23,10 +23,12 @@ import {
   X,
 } from '@phosphor-icons/react'
 import GlideSelect from './reactbits/GlideSelect.jsx'
+import LiquidToggle from './ui/LiquidToggle.jsx'
 import PulseHeart from './reactbits/PulseHeart.jsx'
 import ShinyText from './reactbits/ShinyText.jsx'
 import RollingDigits from './ui/RollingDigits.jsx'
 import MediaSurface from './MediaSurface.jsx'
+import { getCachedScenePosterUrl } from '../utils/sceneFrameCache.js'
 import {
   IMAGE_EXPORT_FORMATS,
   VIDEO_EXPORT_FORMATS,
@@ -81,6 +83,7 @@ export default function WallpaperDetailDialog({
   prevItem = null,
   nextItem = null,
   wePropertiesState = { loading: false, properties: [] },
+  projectPreview = null,
   isNative,
   sendNativeMessage,
   globalAudio = null,
@@ -110,6 +113,7 @@ export default function WallpaperDetailDialog({
   const [exportFormat, setExportFormat] = useState('original')
   const [assetIndex, setAssetIndex] = useState(0)
   const [intrinsicRatioState, setIntrinsicRatioState] = useState({ id: null, ratio: null })
+  const [liveSceneRatioState, setLiveSceneRatioState] = useState({ id: null, ratio: null })
   const [navState, setNavState] = useState({ dir: 0, count: 0 })
   const [trackIndex, setTrackIndex] = useState(0)
   const [audioPlaying, setAudioPlaying] = useState(false)
@@ -117,10 +121,13 @@ export default function WallpaperDetailDialog({
   const [zoom, setZoom] = useState(1)
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const [propsOpen, setPropsOpen] = useState(false)
+  const [titleExpanded, setTitleExpanded] = useState(false)
   const [propValues, setPropValues] = useState({})
+  const propPreviewTimerRef = useRef(null)
   const [copiedNotice, setCopiedNotice] = useState(false)
   const copyTimerRef = useRef(null)
   const panDragRef = useRef(null)
+  const panStageRef = useRef(null)
   const stageRef = useRef(null)
   const audioRef = useRef(null)
   const detailVideoRef = useRef(null)
@@ -131,21 +138,30 @@ export default function WallpaperDetailDialog({
   const flipControlRef = useRef(null)
   const animTokenRef = useRef(0)
   const itemType = item?.type
+  const isDialogOpen = Boolean(item)
 
   useEffect(() => {
+    setTitleExpanded(false)
+  }, [item?.id])
+
+  useEffect(() => {
+    if (!isDialogOpen) return undefined
     const onResize = () => {
       setViewport({
         w: globalThis.innerWidth || 1280,
         h: globalThis.innerHeight || 860,
       })
     }
+    onResize()
     globalThis.addEventListener('resize', onResize)
     return () => globalThis.removeEventListener('resize', onResize)
-  }, [])
+  }, [isDialogOpen])
 
   const activeIntrinsicRatio = intrinsicRatioState.id === item?.id ? intrinsicRatioState.ratio : null
+  const activeLiveRatio =
+    assetIndex === 0 && liveSceneRatioState.id === item?.id ? liveSceneRatioState.ratio : null
   const layoutMetrics = useMemo(() => {
-    const rawRatio = parseResolutionRatio(item?.resolution) || activeIntrinsicRatio
+    const rawRatio = activeLiveRatio || parseResolutionRatio(item?.resolution) || activeIntrinsicRatio
     const effectiveRatio = Math.max(
       0.25,
       Math.min(4.5, Number.isFinite(rawRatio) && rawRatio > 0 ? rawRatio : 16 / 9),
@@ -188,7 +204,7 @@ export default function WallpaperDetailDialog({
       chromeY,
       isNarrowStage,
     }
-  }, [activeIntrinsicRatio, item?.assetUrls, item?.audioTracks, item?.mediaUrl, item?.resolution, viewport.h, viewport.w])
+  }, [activeIntrinsicRatio, activeLiveRatio, item?.assetUrls, item?.audioTracks, item?.mediaUrl, item?.resolution, viewport.h, viewport.w])
 
   const flipMetrics = useMemo(() => {
     const vw = viewport.w || 1280
@@ -221,6 +237,21 @@ export default function WallpaperDetailDialog({
       )
     }
   }, [item?.id])
+
+  const handleLiveSceneState = useCallback(state => {
+    if (
+      state?.status === 'playing' &&
+      Number.isFinite(state.aspectRatio) &&
+      state.aspectRatio > 0 &&
+      state.id
+    ) {
+      setLiveSceneRatioState(prev =>
+        prev.id === state.id && prev.ratio && Math.abs(prev.ratio - state.aspectRatio) < 0.005
+          ? prev
+          : { id: state.id, ratio: state.aspectRatio },
+      )
+    }
+  }, [])
 
   const flipProgress = useMotionValue(0)
   const cardX = useTransform(flipProgress, [0, 1], [flipMetrics.dx, 0])
@@ -273,6 +304,7 @@ export default function WallpaperDetailDialog({
     setCopiedNotice(false)
     setExportFormat('original')
     setAssetIndex(0)
+    setLiveSceneRatioState({ id: null, ratio: null })
     setTrackIndex(0)
     setAudioPlaying(false)
     setAudioTime({ current: 0, duration: 0 })
@@ -286,12 +318,13 @@ export default function WallpaperDetailDialog({
     return () => cancelAnimationFrame(frame)
   }, [flipProgress, itemId])
 
-  // Preload immediate neighbors (both imagery & off-DOM video decoders!) so left/right arrow switching is 0ms instant
+  // Preload immediate neighbors once the 3D flip settles so clicking 2D 4K art never drops opening frames
   useEffect(() => {
     if (!itemId) {
       clearDetailVideoPool()
       return undefined
     }
+    if (!settled) return undefined
     const timer = globalThis.setTimeout(() => {
       for (const neighbor of [nextItem, prevItem]) {
         if (!neighbor) continue
@@ -302,9 +335,9 @@ export default function WallpaperDetailDialog({
           preloadImageUrl(neighbor.mediaUrl)
         }
       }
-    }, 90)
+    }, 60)
     return () => globalThis.clearTimeout(timer)
-  }, [itemId, nextItem, prevItem])
+  }, [itemId, nextItem, prevItem, settled])
 
   useEffect(() => () => {
     clearDetailVideoPool()
@@ -409,6 +442,13 @@ export default function WallpaperDetailDialog({
     return () => stageEl.removeEventListener('wheel', onWheel)
   }, [item?.id, itemType])
 
+  useEffect(() => () => {
+    if (propPreviewTimerRef.current) {
+      globalThis.clearTimeout(propPreviewTimerRef.current)
+      propPreviewTimerRef.current = null
+    }
+  }, [])
+
   if (!item) return null
 
   const formatOptions = item.type === 'video' ? VIDEO_EXPORT_FORMATS : IMAGE_EXPORT_FORMATS
@@ -485,16 +525,23 @@ export default function WallpaperDetailDialog({
       pointerId: event.pointerId,
       startX: event.clientX - pan.x,
       startY: event.clientY - pan.y,
+      curX: pan.x,
+      curY: pan.y,
+      moved: false,
     }
   }
 
   const movePan = event => {
     const drag = panDragRef.current
     if (!drag || drag.pointerId !== event.pointerId) return
-    setPan({
-      x: event.clientX - drag.startX,
-      y: event.clientY - drag.startY,
-    })
+    const nextX = event.clientX - drag.startX
+    const nextY = event.clientY - drag.startY
+    drag.curX = nextX
+    drag.curY = nextY
+    drag.moved = true
+    if (panStageRef.current) {
+      panStageRef.current.style.transform = `translate3d(${nextX}px, ${nextY}px, 0) scale(${zoom})`
+    }
   }
 
   const endPan = event => {
@@ -507,11 +554,36 @@ export default function WallpaperDetailDialog({
       }
     }
     panDragRef.current = null
+    if (drag?.moved) {
+      setPan({ x: drag.curX, y: drag.curY })
+    }
   }
 
   const resetZoom = () => {
     setZoom(1)
     setPan({ x: 0, y: 0 })
+  }
+
+  const updatePropertyValue = (propKey, nextVal, immediate = false) => {
+    setPropValues(prev => {
+      const merged = { ...prev, [propKey]: nextVal }
+      if (isNative && item?.id) {
+        if (propPreviewTimerRef.current) {
+          globalThis.clearTimeout(propPreviewTimerRef.current)
+          propPreviewTimerRef.current = null
+        }
+        const dispatch = () => {
+          propPreviewTimerRef.current = null
+          sendNativeMessage('wallpapers.we-properties.preview', {
+            id: item.id,
+            properties: merged,
+          })
+        }
+        if (immediate) dispatch()
+        else propPreviewTimerRef.current = globalThis.setTimeout(dispatch, 180)
+      }
+      return merged
+    })
   }
 
   const toggleHiddenPropertiesPanel = () => {
@@ -524,6 +596,10 @@ export default function WallpaperDetailDialog({
 
   const pushHiddenProperties = () => {
     if (!isNative || !item) return
+    if (propPreviewTimerRef.current) {
+      globalThis.clearTimeout(propPreviewTimerRef.current)
+      propPreviewTimerRef.current = null
+    }
     sendNativeMessage('wallpapers.we-properties.apply', {
       id: item.id,
       properties: propValues,
@@ -531,6 +607,10 @@ export default function WallpaperDetailDialog({
   }
 
   const weProps = wePropertiesState?.id === item.id ? (wePropertiesState.properties ?? []) : []
+  const cachedLiveScenePoster =
+    item.originalType === 'scene' && item.type !== 'video' ? getCachedScenePosterUrl(item.id) : ''
+  const flipFrontSrc =
+    cachedLiveScenePoster || item.previewUrl || (item.type !== 'video' ? item.mediaUrl : '')
 
   return createPortal(
     <motion.div
@@ -577,9 +657,9 @@ export default function WallpaperDetailDialog({
               transform: 'rotateY(0deg) translateZ(1px)',
             }}
           >
-            {item.previewUrl || (item.type !== 'video' ? item.mediaUrl : '') ? (
+            {flipFrontSrc ? (
               <img
-                src={item.previewUrl || item.mediaUrl}
+                src={flipFrontSrc}
                 alt=""
                 className="h-full w-full object-cover"
                 decoding="async"
@@ -634,13 +714,14 @@ export default function WallpaperDetailDialog({
             cursor: zoom > 1 ? 'grab' : undefined,
           }}
         >
-          {layoutMetrics.isNarrowStage && (item.type === 'video' ? item.previewUrl : (activeImageSrc || item.previewUrl || item.mediaUrl)) ? (
+          {layoutMetrics.isNarrowStage && (item.type === 'video' ? item.previewUrl : (assetIndex === 0 && (cachedLiveScenePoster || item.previewUrl) ? (cachedLiveScenePoster || item.previewUrl) : (activeImageSrc || item.previewUrl || item.mediaUrl))) ? (
             <>
               <img
-                src={item.type === 'video' ? item.previewUrl : (activeImageSrc || item.previewUrl || item.mediaUrl)}
+                src={item.type === 'video' ? item.previewUrl : (assetIndex === 0 && (cachedLiveScenePoster || item.previewUrl) ? (cachedLiveScenePoster || item.previewUrl) : (activeImageSrc || item.previewUrl || item.mediaUrl))}
                 alt=""
                 aria-hidden="true"
                 draggable={false}
+                decoding="async"
                 className="pointer-events-none absolute inset-0 h-full w-full scale-115 object-cover opacity-45 blur-2xl saturate-125 select-none"
               />
               <div aria-hidden="true" className="pointer-events-none absolute inset-0 bg-base-300/35" />
@@ -662,6 +743,7 @@ export default function WallpaperDetailDialog({
           ) : null}
 
           <motion.div
+            ref={panStageRef}
             className={`relative z-[1] mx-auto max-w-full shrink-0 overflow-hidden rounded-[14px] ${
               layoutMetrics.isNarrowStage ? 'shadow-xl' : ''
             }`}
@@ -703,6 +785,17 @@ export default function WallpaperDetailDialog({
                   interactive
                   paused={closing}
                   resumeSavedTime={navState.count === 0}
+                  livePreviewEnabled={Boolean(
+                    isNative
+                      && item.originalType === 'scene'
+                      && item.canRunOriginal
+                      && item.type !== 'video'
+                      && projectPreview?.liveScene
+                      && assetIndex === 0,
+                  )}
+                  liveRevision={projectPreview?.revisionById?.get(item.id) || 0}
+                  liveScene={projectPreview?.liveScene || null}
+                  onLiveSceneState={handleLiveSceneState}
                   videoElementRef={detailVideoRef}
                   overrideImageSrc={activeImageSrc}
                   onIntrinsicSize={handleIntrinsicSize}
@@ -874,7 +967,22 @@ export default function WallpaperDetailDialog({
         <div className="mt-4 shrink-0">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <h2 id={titleId} className="truncate text-lg font-semibold tracking-tight">
+              <h2
+                id={titleId}
+                role="button"
+                tabIndex={0}
+                aria-expanded={titleExpanded}
+                onClick={() => setTitleExpanded(prev => !prev)}
+                onKeyDown={event => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault()
+                    setTitleExpanded(prev => !prev)
+                  }
+                }}
+                className={`cursor-pointer select-text text-lg font-semibold tracking-tight transition-opacity hover:opacity-80 ${
+                  titleExpanded ? 'whitespace-normal break-words leading-snug' : 'truncate'
+                }`}
+              >
                 <ShinyText
                   text={item.title}
                   color={isDark ? '#e4e4ee' : '#18181b'}
@@ -882,7 +990,7 @@ export default function WallpaperDetailDialog({
                   speed={2.8}
                   delay={1.2}
                   shineWidth={38}
-                  className="block truncate"
+                  className={titleExpanded ? 'block whitespace-normal break-words' : 'block truncate'}
                 />
               </h2>
               <p className="mt-1 text-sm text-base-content/70">
@@ -932,7 +1040,7 @@ export default function WallpaperDetailDialog({
                   onClick={toggleHiddenPropertiesPanel}
                 >
                   <SlidersHorizontal size={14} weight="bold" />
-                  <span>隐藏开关 ({item.customizableCount})</span>
+                  <span>壁纸选项 ({item.customizableCount})</span>
                   <CaretDown
                     size={12}
                     weight="bold"
@@ -973,7 +1081,7 @@ export default function WallpaperDetailDialog({
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
                   <div>
-                    <p className="text-xs font-semibold">作者隐藏开关与换装差分面板</p>
+                    <p className="text-xs font-semibold">壁纸自定义选项</p>
                   </div>
                   <button
                     type="button"
@@ -1001,17 +1109,17 @@ export default function WallpaperDetailDialog({
                             {prop.label}
                           </span>
                           {prop.type === 'bool' ? (
-                            <input
-                              type="checkbox"
-                              className="toggle toggle-primary toggle-xs"
+                            <LiquidToggle
+                              size="sm"
                               checked={Boolean(val)}
-                              onChange={e => setPropValues(prev => ({ ...prev, [prop.key]: e.target.checked }))}
+                              ariaLabel={prop.label || prop.key}
+                              onChange={nextVal => updatePropertyValue(prop.key, nextVal, true)}
                             />
                           ) : prop.type === 'combo' && prop.options?.length > 0 ? (
                             <select
                               className="select select-xs max-w-36"
                               value={String(val ?? '')}
-                              onChange={e => setPropValues(prev => ({ ...prev, [prop.key]: e.target.value }))}
+                              onChange={e => updatePropertyValue(prop.key, e.target.value, true)}
                             >
                               {prop.options.map(opt => (
                                 <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -1025,14 +1133,14 @@ export default function WallpaperDetailDialog({
                               max={prop.max ?? 100}
                               step="any"
                               value={Number(val) || 0}
-                              onChange={e => setPropValues(prev => ({ ...prev, [prop.key]: Number(e.target.value) }))}
+                              onChange={e => updatePropertyValue(prop.key, Number(e.target.value), false)}
                             />
                           ) : (
                             <input
                               type="text"
                               className="input input-xs w-36"
                               value={String(val ?? '')}
-                              onChange={e => setPropValues(prev => ({ ...prev, [prop.key]: e.target.value }))}
+                              onChange={e => updatePropertyValue(prop.key, e.target.value, false)}
                             />
                           )}
                         </div>
@@ -1122,7 +1230,7 @@ export default function WallpaperDetailDialog({
                   onClick={() => onOpenLayerStudio?.(item)}
                 >
                   <Stack size={15} weight="bold" />
-                  透视拆解台
+                  图层拆解
                 </button>
               ) : null}
               {!isLocalImported && item.workshopId ? (
@@ -1194,9 +1302,6 @@ export default function WallpaperDetailDialog({
                 )}
               >
                 导出
-              </button>
-              <button className="btn btn-ghost btn-sm" type="button" onClick={triggerClose}>
-                关闭
               </button>
             </div>
           </div>

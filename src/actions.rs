@@ -84,6 +84,35 @@ pub fn format_byte_size(bytes: i64) -> String {
     }
 }
 
+pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.trim().split('.').next().unwrap_or("").trim();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn get_safe_file_name(value: &str, fallback: &str) -> String {
     let safe: String = value
         .chars()
@@ -104,7 +133,14 @@ pub fn get_safe_file_name(value: &str, fallback: &str) -> String {
     } else {
         safe
     };
-    base.chars().take(90).collect::<String>().trim().to_string()
+    let mut out = base.chars().take(90).collect::<String>().trim().to_string();
+    if out.is_empty() {
+        out = fallback.to_string();
+    }
+    if is_windows_reserved_name(&out) {
+        out = format!("wp_{out}");
+    }
+    out
 }
 
 pub fn get_unique_destination_path(directory: &Path, file_name: &str) -> PathBuf {
@@ -375,6 +411,7 @@ where
         if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
             return Err("导出任务已被新任务取消。".to_string());
         }
+        crate::pkg::ensure_wallpaper_materialized(wallpaper);
         let type_folder = export_root.join(if wallpaper.item_type == "video" {
             "视频"
         } else {
@@ -422,10 +459,11 @@ where
             let base_name = if assets.len() == 1 {
                 get_safe_file_name(&wallpaper.title, &wallpaper.workshop_id)
             } else {
-                src.file_stem()
+                let raw_stem = src
+                    .file_stem()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("asset")
-                    .to_string()
+                    .unwrap_or("asset");
+                get_safe_file_name(raw_stem, "asset")
             };
             let dest_path = get_unique_destination_path(&dest_dir, &format!("{base_name}.{target_ext}"));
 
@@ -552,6 +590,7 @@ pub fn export_wallpaper_audio(
     track_index: Option<usize>,
     export_directory: &str,
 ) -> Result<(usize, Option<String>), String> {
+    crate::pkg::ensure_wallpaper_materialized(wallpaper);
     let mut tracks: Vec<String> = wallpaper
         .audio_paths
         .as_ref()
@@ -1070,7 +1109,8 @@ pub fn try_send_to_recycle_bin(path: &Path) -> bool {
         return false;
     }
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut from_wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    let clean = strip_verbatim_prefix(&abs.to_string_lossy());
+    let mut from_wide: Vec<u16> = OsStr::new(&clean).encode_wide().collect();
     from_wide.push(0);
     from_wide.push(0);
 
@@ -1179,26 +1219,26 @@ where
         return Err("目标文件夹不能位于原 431960 目录内部。".to_string());
     }
 
-    let root_anc = dst_base
+    let src_root_anc = src
         .ancestors()
         .last()
-        .ok_or_else(|| "无法识别目标磁盘驱动器。".to_string())?;
-    let mut root_str = root_anc.to_string_lossy().into_owned();
-    if !root_str.ends_with('\\') {
-        root_str.push('\\');
+        .ok_or_else(|| "无法识别原工坊所在磁盘驱动器。".to_string())?;
+    let mut src_root_str = strip_verbatim_prefix(&src_root_anc.to_string_lossy());
+    if !src_root_str.ends_with('\\') {
+        src_root_str.push('\\');
     }
-    let drive_wide: Vec<u16> = OsStr::new(&root_str).encode_wide().chain(Some(0)).collect();
+    let src_drive_wide: Vec<u16> = OsStr::new(&src_root_str).encode_wide().chain(Some(0)).collect();
     let mut fs_name_buf = [0u16; 32];
     unsafe {
         GetVolumeInformationW(
-            PCWSTR(drive_wide.as_ptr()),
+            PCWSTR(src_drive_wide.as_ptr()),
             None,
             None,
             None,
             None,
             Some(&mut fs_name_buf),
         )
-        .map_err(|e| format!("读取目标磁盘分区信息失败：{e}"))?;
+        .map_err(|e| format!("读取原工坊磁盘分区信息失败：{e}"))?;
     }
     let end = fs_name_buf
         .iter()
@@ -1206,9 +1246,18 @@ where
         .unwrap_or(fs_name_buf.len());
     let fs_name = String::from_utf16_lossy(&fs_name_buf[..end]);
     if !fs_name.eq_ignore_ascii_case("NTFS") {
-        return Err(format!("目标磁盘为 {fs_name} 格式，NTFS 目录联接需要 NTFS 分区。"));
+        return Err(format!("原工坊所在磁盘为 {fs_name} 格式，NTFS 目录联接需要原盘为 NTFS 分区。"));
     }
 
+    let root_anc = dst_base
+        .ancestors()
+        .last()
+        .ok_or_else(|| "无法识别目标磁盘驱动器。".to_string())?;
+    let mut root_str = strip_verbatim_prefix(&root_anc.to_string_lossy());
+    if !root_str.ends_with('\\') {
+        root_str.push('\\');
+    }
+    let drive_wide: Vec<u16> = OsStr::new(&root_str).encode_wide().chain(Some(0)).collect();
     let mut avail = 0u64;
     unsafe {
         GetDiskFreeSpaceExW(PCWSTR(drive_wide.as_ptr()), Some(&mut avail), None, None)
@@ -1226,10 +1275,10 @@ where
     if target_ws_dir.exists()
         && fs::read_dir(&target_ws_dir)
             .map(|mut d| d.next().is_some())
-            .unwrap_or(false)
+            .unwrap_or(true)
     {
         return Err(format!(
-            "目标目录 {} 已存在且非空，请换一个空文件夹。",
+            "目标目录 {} 已存在且非空（或无法访问），请换一个空文件夹。",
             target_ws_dir.display()
         ));
     }
@@ -1268,9 +1317,21 @@ where
     if let Err(err) = create_ntfs_junction(&src, &target_ws_dir) {
         let _ = fs::remove_dir(&src);
         if !src.exists() && backup_orig.exists() {
-            let _ = fs::rename(&backup_orig, &src);
+            match fs::rename(&backup_orig, &src) {
+                Ok(()) => {
+                    let _ = fs::remove_dir_all(&target_ws_dir);
+                }
+                Err(rb_err) => {
+                    return Err(format!(
+                        "{err}；且自动回滚原目录失败（{rb_err}）。原备份已保留于 {}，目标副本保留于 {}，请手动恢复。",
+                        backup_orig.display(),
+                        target_ws_dir.display()
+                    ));
+                }
+            }
+        } else {
+            let _ = fs::remove_dir_all(&target_ws_dir);
         }
-        let _ = fs::remove_dir_all(&target_ws_dir);
         return Err(err);
     }
 
@@ -1521,11 +1582,9 @@ where
             remove_file_with_retry(&tmp);
             continue;
         }
-        if !try_send_to_recycle_bin(&bak) {
-            // Keep backup file untouched if OS recycle bin failed or declined, instead of permanent delete
-            let _ = std::fs::File::open(&bak);
+        if try_send_to_recycle_bin(&bak) {
+            saved += old_bytes - new_bytes;
         }
-        saved += old_bytes - new_bytes;
         slimmed += 1;
     }
 
@@ -1640,10 +1699,15 @@ where
             continue;
         }
 
-        if matches!(fmt.as_str(), "png" | "jpg" | "webp") && !trim_transparency {
+        if matches!(fmt.as_str(), "png" | "jpg" | "webp") {
             if let Ok(reader) = image::ImageReader::open(src) {
                 if let Ok(guessed) = reader.with_guessed_format() {
-                    if let Ok(img) = guessed.decode() {
+                    if let Ok(decoded) = guessed.decode() {
+                        let img = if trim_transparency {
+                            trim_transparent_edges(decoded)
+                        } else {
+                            decoded
+                        };
                         let (ext, img_fmt) = match fmt.as_str() {
                             "jpg" => ("jpg", ImageFormat::Jpeg),
                             "webp" => ("webp", ImageFormat::WebP),
@@ -1729,6 +1793,45 @@ where
     }
 
     Ok((success_count, out_folder.to_string_lossy().into_owned()))
+}
+
+fn trim_transparent_edges(img: image::DynamicImage) -> image::DynamicImage {
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return img;
+    }
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+    for (x, y, px) in rgba.enumerate_pixels() {
+        if px.0[3] > 0 {
+            found = true;
+            if x < min_x {
+                min_x = x;
+            }
+            if y < min_y {
+                min_y = y;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+        }
+    }
+    if !found {
+        return img;
+    }
+    let crop_w = max_x - min_x + 1;
+    let crop_h = max_y - min_y + 1;
+    if crop_w == w && crop_h == h {
+        return img;
+    }
+    img.crop_imm(min_x, min_y, crop_w, crop_h)
 }
 
 fn build_ffmpeg_args(
@@ -2080,6 +2183,15 @@ mod tests {
             extract_release_tag_from_location("https://github.com/XiaonanXY/WallPull/releases"),
             None
         );
+    }
+
+    #[test]
+    fn safe_file_name_escapes_windows_reserved_names() {
+        assert_eq!(get_safe_file_name("CON", "fb"), "wp_CON");
+        assert_eq!(get_safe_file_name("nul", "fb"), "wp_nul");
+        assert_eq!(get_safe_file_name("COM1.txt", "fb"), "wp_COM1.txt");
+        assert_eq!(get_safe_file_name("LPT9", "fb"), "wp_LPT9");
+        assert_eq!(get_safe_file_name("Normal_Name", "fb"), "Normal_Name");
     }
 
     #[test]

@@ -3,13 +3,14 @@ import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { ANIMATED_MODAL_BACKDROP_STYLE, getAnimatedBackdropMotion, getAnimatedModalMotion } from '../utils/animatedModalMotion.js'
 import { ArrowsLeftRight, Copy, Crop, DownloadSimple, FolderOpen, X } from '@phosphor-icons/react'
+import AspectPresetSelector from './ui/AspectPresetSelector.jsx'
 
 const CROP_PRESETS = [
-  { id: 'free', label: '自由比例', ratio: null },
-  { id: '1:1', label: '1:1 头像', ratio: 1 },
-  { id: '4:3', label: '4:3 iPad', ratio: 4 / 3 },
-  { id: '16:9', label: '16:9 桌面', ratio: 16 / 9 },
-  { id: '9:19.5', label: '9:19.5 手机', ratio: 9 / 19.5 },
+  { id: 'free', value: 'free', kind: 'free', label: '自由', ratio: null },
+  { id: '1:1', value: '1:1', kind: '1:1', label: '1:1', ratio: 1 },
+  { id: '4:3', value: '4:3', kind: '4:3', label: '4:3', ratio: 4 / 3 },
+  { id: '16:9', value: '16:9', kind: '16:9', label: '16:9', ratio: 16 / 9 },
+  { id: '9:19.5', value: '9:19.5', kind: '9:19.5', label: '手机', ratio: 9 / 19.5 },
 ]
 
 function clamp(v, min, max) {
@@ -53,6 +54,7 @@ export default function ImageCropDialog({
   const [presetId, setPresetId] = useState('free')
   const [swapped, setSwapped] = useState(false)
   const [cropRect, setCropRect] = useState({ x: 0, y: 0, w: 1, h: 1 })
+  const [draggingCrop, setDraggingCrop] = useState(false)
   const [busyMode, setBusyMode] = useState(null)
 
   const activeRatio = useMemo(() => {
@@ -81,6 +83,7 @@ export default function ImageCropDialog({
     setPresetId('free')
     setSwapped(false)
     setCropRect({ x: 0, y: 0, w: 1, h: 1 })
+    setDraggingCrop(false)
     setBusyMode(null)
     if (busyTimerRef.current) {
       globalThis.clearTimeout(busyTimerRef.current)
@@ -119,7 +122,15 @@ export default function ImageCropDialog({
     }
   }, [effectiveSize.h, effectiveSize.w])
 
+  useEffect(() => () => {
+    if (busyTimerRef.current) {
+      globalThis.clearTimeout(busyTimerRef.current)
+      busyTimerRef.current = null
+    }
+  }, [])
+
   useEffect(() => {
+    if (!open) return undefined
     const onPointerMove = event => {
       const drag = dragRef.current
       const box = frameRef.current
@@ -167,46 +178,36 @@ export default function ImageCropDialog({
 
       if (activeRatio && imgRatio > 0) {
         const normRatio = activeRatio / imgRatio
-        if (Math.abs(dx) >= Math.abs(dy)) {
+        const anchorRight = drag.mode.includes('w') ? r0.x + r0.w : null
+        const anchorBottom = drag.mode.includes('n') ? r0.y + r0.h : null
+        const maxW = anchorRight !== null ? anchorRight : 1 - r0.x
+        const maxH = anchorBottom !== null ? anchorBottom : 1 - r0.y
+        const boundW = Math.min(maxW, maxH * normRatio)
+        const desiredW = Math.abs(dx) >= Math.abs(dy) ? w : h * normRatio
+        w = clamp(desiredW, minFrac, boundW)
+        h = w / normRatio
+        if (h < minFrac) {
+          h = Math.min(minFrac, maxH)
+          w = Math.min(h * normRatio, maxW)
           h = w / normRatio
-          if (drag.mode.includes('n')) {
-            y = r0.y + r0.h - h
-            if (y < 0) {
-              h = r0.y + r0.h
-              y = 0
-              w = h * normRatio
-              if (drag.mode.includes('w')) x = r0.x + r0.w - w
-            }
-          } else if (y + h > 1) {
-            h = 1 - y
-            w = h * normRatio
-            if (drag.mode.includes('w')) x = r0.x + r0.w - w
-          }
-        } else {
-          w = h * normRatio
-          if (drag.mode.includes('w')) {
-            x = r0.x + r0.w - w
-            if (x < 0) {
-              w = r0.x + r0.w
-              x = 0
-              h = w / normRatio
-              if (drag.mode.includes('n')) y = r0.y + r0.h - h
-            }
-          } else if (x + w > 1) {
-            w = 1 - x
-            h = w / normRatio
-            if (drag.mode.includes('n')) y = r0.y + r0.h - h
-          }
         }
+        x = anchorRight !== null ? anchorRight - w : r0.x
+        y = anchorBottom !== null ? anchorBottom - h : r0.y
       }
 
       if (w >= minFrac && h >= minFrac) {
-        setCropRect({ x, y, w, h })
+        setCropRect({
+          x: clamp(x, 0, 1 - w),
+          y: clamp(y, 0, 1 - h),
+          w,
+          h,
+        })
       }
     }
 
     const onPointerUp = () => {
       dragRef.current = null
+      setDraggingCrop(false)
     }
 
     globalThis.addEventListener('pointermove', onPointerMove)
@@ -217,7 +218,7 @@ export default function ImageCropDialog({
       globalThis.removeEventListener('pointerup', onPointerUp)
       globalThis.removeEventListener('pointercancel', onPointerUp)
     }
-  }, [activeRatio, effectiveSize.h, effectiveSize.w])
+  }, [activeRatio, effectiveSize.h, effectiveSize.w, open])
 
   const outputPixels = useMemo(() => {
     if (effectiveSize.w <= 0 || effectiveSize.h <= 0) return { x: 0, y: 0, w: 0, h: 0 }
@@ -283,6 +284,7 @@ export default function ImageCropDialog({
       startY: event.clientY,
       startRect: { ...cropRect },
     }
+    setDraggingCrop(true)
   }
 
   const reduceMotion = useReducedMotion()
@@ -323,23 +325,18 @@ export default function ImageCropDialog({
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
-                {CROP_PRESETS.map(preset => {
-                  const active = presetId === preset.id
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      className={`btn btn-xs h-7 px-2.5 ${active ? 'btn-primary' : 'btn-ghost'}`}
-                      onClick={() => {
-                        setPresetId(preset.id)
-                        applyPreset(preset.id, swapped)
-                      }}
-                    >
-                      {preset.label}
-                    </button>
-                  )
-                })}
+              <div className="flex flex-wrap items-center gap-2">
+                <AspectPresetSelector
+                  options={CROP_PRESETS}
+                  value={presetId}
+                  swapped={swapped}
+                  compact
+                  ariaLabel="裁切比例预设"
+                  onChange={nextId => {
+                    setPresetId(nextId)
+                    applyPreset(nextId, swapped)
+                  }}
+                />
                 <button
                   type="button"
                   disabled={!activeRatio}
@@ -394,7 +391,7 @@ export default function ImageCropDialog({
                       boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.54)',
                     }}
                     onPointerDown={event => startDrag(event, 'move')}
-                    className="absolute cursor-move border-2 border-white shadow-sm"
+                    className={`absolute cursor-move border-2 border-white shadow-sm${draggingCrop ? '' : ' wp-crop-frame--morph'}`}
                   >
                     <span className="pointer-events-none absolute inset-x-0 top-1/3 h-px bg-white/30" />
                     <span className="pointer-events-none absolute inset-x-0 top-2/3 h-px bg-white/30" />

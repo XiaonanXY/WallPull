@@ -5,12 +5,14 @@ mod bridge;
 mod clipboard;
 mod duplicates;
 mod image_capture;
+mod live_scene;
 mod localsend;
 mod media;
 mod models;
 mod pkg;
 mod process_runner;
 mod scanner;
+mod scene_preview;
 mod scene_studio;
 mod settings;
 mod tex;
@@ -89,6 +91,37 @@ fn run_bench_studio(target: &str) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--render-live-scene") {
+        let result = args
+            .get(2)
+            .ok_or_else(|| "缺少壁纸项目目录。".to_owned())
+            .and_then(|directory| {
+                let directory = std::path::Path::new(directory);
+                let mut assets: Option<&std::path::Path> = None;
+                let mut props_file: Option<&std::path::Path> = None;
+                let mut idx = 3;
+                while idx < args.len() {
+                    if args[idx] == "--props-file" {
+                        if let Some(p) = args.get(idx + 1) {
+                            props_file = Some(std::path::Path::new(p));
+                            idx += 2;
+                            continue;
+                        }
+                    } else if assets.is_none() {
+                        assets = Some(std::path::Path::new(&args[idx]));
+                    }
+                    idx += 1;
+                }
+                let input = std::io::stdin().lock();
+                let output = std::io::stdout().lock();
+                scene_preview::render_live_frames(directory, assets, props_file, input, output)
+            });
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(pos) = args.iter().position(|a| a == "--bench-studio") {
         let Some(target) = args.get(pos + 1) else {
             eprintln!("Usage: WallPull --bench-studio <workshop_dir_or_scene_pkg>");

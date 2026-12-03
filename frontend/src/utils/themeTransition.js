@@ -8,20 +8,45 @@ import { readableAccentInk, readableTextColor } from '../appConfig.js'
  * - Zero `anim.cancel()` mid-session (prevents 1-frame compositor fallback flashes when older waves finish).
  * - Zero global outside-click teardown (prevents rapid click jitter around the icon from snapping waves).
  * - `.wp-ripple-root` preserves exact `100% x 100%` viewport sizing so footer/pagination never shifts.
- * - Rounded `15.5px` SVG even-odd cutouts over visible unoccluded playing `<video>` cards so live
- *   wallpaper videos shine straight through with zero pause.
+ * - Rounded `15.5px` SVG cutouts keep visible, unoccluded videos and live scene canvases animating.
  */
-const DEFAULT_RIPPLE_DURATION_MS = 860
-const RIPPLE_EASING = 'cubic-bezier(0.3, 0.08, 0.22, 1)'
+const DEFAULT_RIPPLE_DURATION_MS = 640
+const RIPPLE_EASING = 'cubic-bezier(0.28, 0.08, 0.22, 1)'
+const MAX_ACTIVE_WAVES = 2
 
 const activeWaves = []
 let overlayContainer = null
 let sessionTemplate = null
 let sessionBaseMode = null
 let sessionBaseSparkColor = null
+let reactCommittedMode = null
+let reactCommittedSparkColor = null
 let trackedTargetMode = null
 let trackedSparkColor = null
 let latestCommitFn = null
+
+function getWordmarkMirrors() {
+  if (!globalThis.__wpTechTextMirrors) {
+    globalThis.__wpTechTextMirrors = new Set()
+  }
+  return globalThis.__wpTechTextMirrors
+}
+
+function registerWordmarkMirror(canvas, targetMode, sparkColor) {
+  if (!canvas) return null
+  const entry = {
+    canvas,
+    ink: targetMode === 'dark' ? '#f4f4f8' : '#18181b',
+    accent: sparkColor || '#7c3aed',
+  }
+  getWordmarkMirrors().add(entry)
+  return entry
+}
+
+function unregisterWordmarkMirror(entry) {
+  if (!entry || !globalThis.__wpTechTextMirrors) return
+  globalThis.__wpTechTextMirrors.delete(entry)
+}
 
 export function isThemeRippleActive() {
   return activeWaves.length > 0
@@ -134,7 +159,7 @@ function rectsOverlap(a, b) {
   return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
-function updateContainerVideoCutoutMask(container, vw, vh) {
+function updateContainerMediaCutoutMask(container, vw, vh) {
   const rootEl = document.getElementById('root')
   if (!rootEl) {
     container.style.webkitMaskImage = ''
@@ -142,7 +167,7 @@ function updateContainerVideoCutoutMask(container, vw, vh) {
     return
   }
 
-  if (rootEl.querySelector('[role="dialog"][aria-modal="true"]')) {
+  if (document.querySelector('[role="dialog"][aria-modal="true"]')) {
     container.style.webkitMaskImage = ''
     container.style.maskImage = ''
     return
@@ -163,7 +188,7 @@ function updateContainerVideoCutoutMask(container, vw, vh) {
   }
 
   const occluderRects = []
-  for (const occ of rootEl.querySelectorAll('.settings-page, .filter-popover, .card-context-menu')) {
+  for (const occ of document.querySelectorAll('.settings-page, .filter-popover, .card-context-menu, [role="menu"]')) {
     const r = occ.getBoundingClientRect()
     if (r.width > 4 && r.height > 4) {
       occluderRects.push(r)
@@ -171,14 +196,15 @@ function updateContainerVideoCutoutMask(container, vw, vh) {
   }
 
   const viewportBox = { left: 0, top: 0, right: vw, bottom: vh }
-  const videos = stage.querySelectorAll('video')
+  const liveMedia = stage.querySelectorAll('video, canvas.scene-live-frame:not(.invisible)')
   const rects = []
 
-  for (const vid of videos) {
-    if (vid.paused || vid.readyState < 2) continue
-    const vr = vid.getBoundingClientRect()
-    if (vr.width < 24 || vr.height < 24) continue
-    const clippedStage = intersectRect(vr, stageRect)
+  for (const el of liveMedia) {
+    if (el instanceof HTMLVideoElement && (el.paused || el.readyState < 2)) continue
+    if (el instanceof HTMLCanvasElement && (el.width <= 0 || el.height <= 0)) continue
+    const mediaRect = el.getBoundingClientRect()
+    if (mediaRect.width < 24 || mediaRect.height < 24) continue
+    const clippedStage = intersectRect(mediaRect, stageRect)
     if (!clippedStage) continue
     const clipped = intersectRect(
       {
@@ -248,18 +274,6 @@ function copySmallCanvas(srcCanvas) {
   return buf
 }
 
-function captureWordmarkBitmap(rootEl, targetMode, sparkColor, baseMode, baseSparkColor) {
-  const srcTech = rootEl.querySelector('.tech-text-canvas')
-  if (!srcTech || srcTech.width <= 0 || srcTech.height <= 0) return null
-  if (targetMode === baseMode && sparkColor === baseSparkColor) {
-    return copySmallCanvas(srcTech)
-  }
-  applyThemeDomSync(targetMode, sparkColor)
-  const bmp = copySmallCanvas(srcTech)
-  applyThemeDomSync(baseMode, baseSparkColor)
-  return bmp
-}
-
 function ensureSessionTemplate(baseMode, baseSparkColor) {
   if (sessionTemplate) return sessionTemplate
   const rootEl = document.getElementById('root')
@@ -326,27 +340,10 @@ function ensureSessionTemplate(baseMode, baseSparkColor) {
     tpl,
     smallCanvasData,
     scrollOffsets,
-    wordmarkCache: new Map(),
     baseMode,
     baseSparkColor,
   }
   return sessionTemplate
-}
-
-function getWordmarkForWave(tplState, mode, sparkColor) {
-  const key = `${mode}|${sparkColor || ''}`
-  if (tplState.wordmarkCache.has(key)) {
-    return tplState.wordmarkCache.get(key)
-  }
-  const bmp = captureWordmarkBitmap(
-    tplState.rootEl,
-    mode,
-    sparkColor,
-    tplState.baseMode,
-    tplState.baseSparkColor,
-  )
-  tplState.wordmarkCache.set(key, bmp)
-  return bmp
 }
 
 function instantiateWaveElement(tplState, targetMode, targetSparkColor, cx, cy) {
@@ -359,11 +356,22 @@ function instantiateWaveElement(tplState, targetMode, targetSparkColor, cx, cy) 
   const clone = tplState.tpl.cloneNode(true)
 
   const dstTech = clone.querySelector('.tech-text-canvas')
-  const wordmarkBmp = getWordmarkForWave(tplState, targetMode, targetSparkColor)
-  if (dstTech && wordmarkBmp) {
-    dstTech.width = wordmarkBmp.width
-    dstTech.height = wordmarkBmp.height
-    dstTech.getContext('2d')?.drawImage(wordmarkBmp, 0, 0)
+  const wordmarkMirror = registerWordmarkMirror(dstTech, targetMode, targetSparkColor)
+  // Paint initial frame synchronously from live TechText canvas (recolored without flipping <html>!)
+  const srcTech = tplState.rootEl?.querySelector('.tech-text-canvas')
+  if (dstTech && srcTech && srcTech.width > 0 && srcTech.height > 0) {
+    dstTech.width = srcTech.width
+    dstTech.height = srcTech.height
+    const dCtx = dstTech.getContext('2d')
+    if (dCtx) {
+      dCtx.drawImage(srcTech, 0, 0)
+      if (targetMode !== tplState.baseMode) {
+        dCtx.globalCompositeOperation = 'source-in'
+        dCtx.fillStyle = isDark ? '#f4f4f8' : '#18181b'
+        dCtx.fillRect(0, 0, dstTech.width, dstTech.height)
+        dCtx.globalCompositeOperation = 'source-over'
+      }
+    }
   }
 
   if (tplState.smallCanvasData.length > 0) {
@@ -380,14 +388,12 @@ function instantiateWaveElement(tplState, targetMode, targetSparkColor, cx, cy) 
 
   for (const optBtn of clone.querySelectorAll('[data-wp-theme-option]')) {
     const active = optBtn.getAttribute('data-wp-theme-option') === targetMode
-    optBtn.classList.toggle('btn-primary', active)
-    optBtn.classList.toggle('btn-ghost', !active)
     optBtn.setAttribute('aria-pressed', String(active))
   }
 
   waveEl.style.clipPath = `circle(0px at ${cx.toFixed(1)}px ${cy.toFixed(1)}px)`
   waveEl.appendChild(clone)
-  return { waveEl, clone }
+  return { waveEl, clone, wordmarkMirror }
 }
 
 function applyScrollOffsets(clone, scrollOffsets) {
@@ -404,6 +410,7 @@ function applyScrollOffsets(clone, scrollOffsets) {
 
 function finalizeRippleSession() {
   for (const w of activeWaves) {
+    unregisterWordmarkMirror(w.wordmarkMirror)
     try {
       w.anim?.cancel()
     } catch {
@@ -417,17 +424,22 @@ function finalizeRippleSession() {
   const finalSpark = trackedSparkColor
   const baseMode = sessionBaseMode
   const baseSpark = sessionBaseSparkColor
+  const committedMode = reactCommittedMode
+  const committedSpark = reactCommittedSparkColor
   const commit = latestCommitFn
 
   sessionTemplate = null
   sessionBaseMode = null
   sessionBaseSparkColor = null
+  reactCommittedMode = null
+  reactCommittedSparkColor = null
   trackedTargetMode = null
   trackedSparkColor = null
   latestCommitFn = null
 
-  const changed = finalMode && (finalMode !== baseMode || finalSpark !== baseSpark)
-  if (changed) {
+  const domChanged = finalMode && (finalMode !== baseMode || finalSpark !== baseSpark)
+  const reactChanged = finalMode && (finalMode !== committedMode || finalSpark !== committedSpark)
+  if (domChanged || reactChanged) {
     const docRoot = document.documentElement
     docRoot.dataset.wpThemeFreeze = '1'
     flushSync(() => {
@@ -454,12 +466,10 @@ function onWaveFinished(waveEntry) {
   const idx = activeWaves.indexOf(waveEntry)
   if (idx === -1) return
 
-  // IMPORTANT: Do NOT cancel `waveEntry.anim` here! `fill: 'forwards'` holds `circle(maxRadius)`
-  // natively on the GPU Compositor Thread without any 1-frame fallback to `circle(0px)`.
-  // Safe to prune strictly older waves underneath `waveEntry` since `waveEntry` now covers 100% of screen.
   if (idx > 0) {
     for (let i = 0; i < idx; i += 1) {
       const older = activeWaves[i]
+      unregisterWordmarkMirror(older.wordmarkMirror)
       try {
         older.anim?.cancel()
       } catch {
@@ -529,10 +539,37 @@ export function runAnimatedThemeToggle({
   const vh = Math.max(1, globalThis.innerHeight || 1)
   const { cx, cy, maxRadius } = resolveTriggerCenter(triggerElement, vw, vh)
 
-  const isFirstWaveInSession = activeWaves.length === 0
-  if (isFirstWaveInSession) {
+  // Allow up to MAX_ACTIVE_WAVES (2) concentric ripples so rapid clicks flow smoothly
+  // like ripples on water without abrupt snaps OR WebView2 DirectComposition tile exhaustion.
+  if (activeWaves.length === 0) {
     sessionBaseMode = baseMode
     sessionBaseSparkColor = baseSpark
+    reactCommittedMode = baseMode
+    reactCommittedSparkColor = baseSpark
+  } else if (activeWaves.length >= MAX_ACTIVE_WAVES) {
+    // Quietly fold the oldest finished/outermost wave into the base DOM under wpThemeFreeze
+    const oldest = activeWaves.shift()
+    if (oldest) {
+      unregisterWordmarkMirror(oldest.wordmarkMirror)
+      const docRoot = document.documentElement
+      docRoot.dataset.wpThemeFreeze = '1'
+      applyThemeDomSync(oldest.targetMode, oldest.targetSparkColor)
+      sessionBaseMode = oldest.targetMode
+      sessionBaseSparkColor = oldest.targetSparkColor
+      if (sessionTemplate) {
+        sessionTemplate.baseMode = oldest.targetMode
+        sessionTemplate.baseSparkColor = oldest.targetSparkColor
+      }
+      try {
+        oldest.anim?.cancel()
+      } catch {
+        // ignore
+      }
+      oldest.el.remove()
+      requestAnimationFrame(() => {
+        delete docRoot.dataset.wpThemeFreeze
+      })
+    }
   }
 
   const tplState = ensureSessionTemplate(sessionBaseMode, sessionBaseSparkColor)
@@ -544,15 +581,13 @@ export function runAnimatedThemeToggle({
   }
 
   const container = ensureOverlayContainer()
-  if (isFirstWaveInSession) {
-    updateContainerVideoCutoutMask(container, vw, vh)
-  }
+  updateContainerMediaCutoutMask(container, vw, vh)
 
   trackedTargetMode = resolvedTargetMode
   trackedSparkColor = resolvedTargetSpark
   latestCommitFn = onCommit ?? onPreview
 
-  const { waveEl, clone } = instantiateWaveElement(
+  const { waveEl, clone, wordmarkMirror } = instantiateWaveElement(
     tplState,
     resolvedTargetMode,
     resolvedTargetSpark,
@@ -578,6 +613,9 @@ export function runAnimatedThemeToggle({
     el: waveEl,
     anim,
     finished: false,
+    targetMode: resolvedTargetMode,
+    targetSparkColor: resolvedTargetSpark,
+    wordmarkMirror,
   }
   activeWaves.push(waveEntry)
   anim.onfinish = () => onWaveFinished(waveEntry)

@@ -7,20 +7,20 @@ export const TYPE_FILTERS = [
 
 export const SPEC_FILTERS = [
   { value: 'all', label: '全部规格' },
-  { value: '4k', label: '4K+ 超清' },
-  { value: 'landscape', label: '横屏宽幅' },
-  { value: 'portrait', label: '竖屏立绘' },
-  { value: 'audio', label: '♪ 含配乐' },
-  { value: 'layered', label: '✦ 可拆图层' },
+  { value: '4k', label: '4K 及以上' },
+  { value: 'landscape', label: '横屏' },
+  { value: 'portrait', label: '竖屏' },
+  { value: 'audio', label: '含配乐' },
+  { value: 'layered', label: '可拆图层' },
 ]
 
 export const COLOR_BUCKETS = [
-  { value: 'dark', label: '曜石暗色', swatch: '#23232f' },
-  { value: 'light', label: '纯净浅白', swatch: '#f1f1f7' },
-  { value: 'blue', label: '冰川冷蓝', swatch: '#3b82f6' },
-  { value: 'purple', label: '赛博紫粉', swatch: '#a855f7' },
-  { value: 'green', label: '森系青绿', swatch: '#10b981' },
-  { value: 'warm', label: '落日暖色', swatch: '#f97316' },
+  { value: 'dark', label: '深色', swatch: '#23232f' },
+  { value: 'light', label: '浅白', swatch: '#f1f1f7' },
+  { value: 'blue', label: '蓝色', swatch: '#3b82f6' },
+  { value: 'purple', label: '紫粉', swatch: '#a855f7' },
+  { value: 'green', label: '绿色', swatch: '#10b981' },
+  { value: 'warm', label: '暖色', swatch: '#f97316' },
 ]
 
 export const SORT_MODES = [
@@ -65,8 +65,13 @@ export const THEME_MODES = [
 ]
 
 export const CARD_MODES = [
-  { value: 'magnet', label: '磁铁' },
-  { value: 'tilt', label: '全息' },
+  { value: 'magnet', label: '磁吸跟随' },
+  { value: 'tilt', label: '3D 倾斜' },
+]
+
+export const CARD_DRAG_MODES = [
+  { value: 'spline', label: '自由拖拽' },
+  { value: 'slingshot', label: '台球弹射' },
 ]
 
 export const IMAGE_EXPORT_FORMATS = [
@@ -83,11 +88,6 @@ export const VIDEO_EXPORT_FORMATS = [
   { value: 'gif', label: 'GIF', tag: '动图' },
 ]
 
-export const NAVIGATION_STYLES = [
-  { value: 'island', label: '胶囊工具岛 + 居中弹窗（默认）' },
-  { value: 'drawer', label: '分立按钮 + 右侧抽屉' },
-]
-
 export const THEME_COLORS = [
   '#7c3aed',
   '#2563eb',
@@ -98,7 +98,7 @@ export const THEME_COLORS = [
 ]
 
 export const SELECTION_BORDER_MODES = [
-  { value: 'snake', label: '环绕流光' },
+  { value: 'snake', label: '流光边框' },
   { value: 'orbit', label: '旋转边框' },
 ]
 
@@ -111,8 +111,8 @@ export const GALLERY_CARD_LAYOUTS = [
 export const HARDWARE_ACCELERATION_MODES = [
   {
     value: 'gpu',
-    label: '独立显卡（GPU）',
-    description: '默认强制调用独立显卡进行界面渲染、视频解码与特效合成。',
+    label: 'GPU 硬件加速',
+    description: '默认调用独立显卡进行界面渲染、视频解码与特效合成。',
   },
   {
     value: 'cpu',
@@ -123,7 +123,7 @@ export const HARDWARE_ACCELERATION_MODES = [
 
 export const APP_INFO = {
   name: 'WallPull',
-  version: '1.0.5',
+  version: '1.0.6',
   author: 'Xiaonan',
   license: 'GNU GPL-3.0',
   repoUrl: 'https://github.com/XiaonanXY/WallPull',
@@ -163,8 +163,10 @@ export const DEFAULT_CARD_SIZE = 230
 export const DEFAULT_SETTINGS = {
   workshopRoot: '',
   exportDirectory: '',
+  customCacheDirectory: '',
   parseScenes: true,
   cardMode: 'tilt',
+  cardDragMode: 'spline',
   sparkSizePercent: 100,
   sparkColor: '#7c3aed',
   selectionBorderMode: 'snake',

@@ -147,11 +147,13 @@ export function prewarmDetailVideo(src, poster = '') {
 }
 
 export function acquireDetailVideo({ src, poster = '', fit = 'cover', title = '', cursor = '' }) {
-  let entry = detailVideoPool.get(src)
-  if (entry && !entry.inUse) {
+  const existing = detailVideoPool.get(src)
+  let entry
+  if (existing && !existing.inUse) {
     detailVideoPool.delete(src)
-    detailVideoPool.set(src, entry)
-    entry.inUse = true
+    detailVideoPool.set(src, existing)
+    existing.inUse = true
+    entry = existing
   } else {
     const video = document.createElement('video')
     video.crossOrigin = 'anonymous'
@@ -164,9 +166,13 @@ export function acquireDetailVideo({ src, poster = '', fit = 'cover', title = ''
     video.setAttribute('controlsList', 'nodownload noplaybackrate noremoteplayback')
     video.preload = 'auto'
     video.src = src
-    entry = { src, video, inUse: true }
-    detailVideoPool.set(src, entry)
-    evictDetailOverflowIfNeeded()
+    // Keep detached entry unpooled if another live holder owns `src` (e.g. StrictMode double-mount)
+    const ephemeral = Boolean(existing?.inUse)
+    entry = { src, video, inUse: true, ephemeral }
+    if (!ephemeral) {
+      detailVideoPool.set(src, entry)
+      evictDetailOverflowIfNeeded()
+    }
   }
 
   const { video } = entry
@@ -185,6 +191,10 @@ export function releaseDetailVideo(src, entryRef = null) {
   const entry = entryRef || detailVideoPool.get(src)
   if (!entry) return
   entry.inUse = false
+  if (entry.ephemeral) {
+    cleanupVideoElement(entry.video)
+    return
+  }
   try {
     entry.video.pause()
     entry.video.muted = true

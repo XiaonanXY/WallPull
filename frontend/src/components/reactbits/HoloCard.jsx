@@ -21,6 +21,7 @@ export default function HoloCard({
 }) {
   const rootRef = useRef(null);
   const rotorRef = useRef(null);
+  const glareRef = useRef(null);
   const pointerRef = useRef({ x: 0.5, y: 0.5, inside: false });
   const wakeRef = useRef(null);
   const configRef = useRef({ tiltMax, hoverScale });
@@ -29,6 +30,7 @@ export default function HoloCard({
   useEffect(() => {
     const root = rootRef.current;
     const rotor = rotorRef.current;
+    const glare = glareRef.current;
     if (!root || !rotor) return undefined;
 
     const state = {
@@ -75,9 +77,10 @@ export default function HoloCard({
 
       rotor.style.transform =
         `perspective(${PERSPECTIVE}px) scale(${state.lift}) rotateX(${state.tiltX}deg) rotateY(${state.tiltY}deg)`;
-      root.style.setProperty('--hc-gx', `${(state.lx * 100).toFixed(1)}%`);
-      root.style.setProperty('--hc-gy', `${(state.ly * 100).toFixed(1)}%`);
-      root.style.setProperty('--hc-angle', `${(110 + (state.lx - 0.5) * 80).toFixed(1)}deg`);
+      if (glare) {
+        glare.style.transform =
+          `translate3d(${((state.lx - 0.5) * 50).toFixed(2)}%, ${((state.ly - 0.5) * 50).toFixed(2)}%, 0)`;
+      }
 
       const motion =
         Math.abs(state.tiltVX) +
@@ -89,28 +92,75 @@ export default function HoloCard({
       if (!pointer.inside && calm > 0.25) {
         rotor.style.transform = '';
         rotor.style.willChange = 'auto';
+        if (glare) {
+          glare.style.transform = '';
+          glare.style.willChange = 'auto';
+        }
         return;
       }
       raf = requestAnimationFrame(tick);
     };
 
+    const flattenImmediately = () => {
+      pointerRef.current = { ...pointerRef.current, inside: false };
+      cancelAnimationFrame(raf);
+      raf = 0;
+      state.tiltX = 0;
+      state.tiltVX = 0;
+      state.tiltY = 0;
+      state.tiltVY = 0;
+      state.lift = 1;
+      state.liftV = 0;
+      state.lx = 0.5;
+      state.lxV = 0;
+      state.ly = 0.5;
+      state.lyV = 0;
+      rotor.style.transition = 'transform 110ms cubic-bezier(0.22, 1, 0.36, 1)';
+      rotor.style.transform = '';
+      rotor.style.willChange = 'auto';
+      if (glare) {
+        glare.style.transform = '';
+        glare.style.willChange = 'auto';
+      }
+    };
+
     const wake = () => {
       if (raf || !alive) return;
       calm = 0;
+      rotor.style.transition = '';
       rotor.style.willChange = 'transform';
+      if (glare) glare.style.willChange = 'transform';
       last = performance.now();
       raf = requestAnimationFrame(tick);
     };
     wakeRef.current = wake;
 
+    const onLensChange = event => {
+      if (event.detail?.active) {
+        flattenImmediately();
+      }
+    };
+    globalThis.addEventListener('wp-lens-active-change', onLensChange);
+
     return () => {
       alive = false;
       cancelAnimationFrame(raf);
       wakeRef.current = null;
+      globalThis.removeEventListener('wp-lens-active-change', onLensChange);
     };
   }, []);
 
   const track = e => {
+    if (
+      document.documentElement.dataset.wpLensActive === '1' ||
+      rootRef.current?.closest('.is-spring-active')
+    ) {
+      if (pointerRef.current.inside) {
+        pointerRef.current = { ...pointerRef.current, inside: false };
+        wakeRef.current?.();
+      }
+      return;
+    }
     if (globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
     const rect = e.currentTarget.getBoundingClientRect();
     pointerRef.current = {
@@ -144,7 +194,9 @@ export default function HoloCard({
       <div ref={rotorRef} className="holo-card__rotor">
         <div className="holo-card__face">
           {children}
-          <div className="holo-card__glare" aria-hidden="true" />
+          <div className="holo-card__glare-clip" aria-hidden="true">
+            <div ref={glareRef} className="holo-card__glare" />
+          </div>
         </div>
       </div>
     </div>

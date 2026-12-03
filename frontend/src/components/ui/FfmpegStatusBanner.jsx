@@ -67,7 +67,7 @@ export default function FfmpegStatusBanner({
       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
         <button
           type="button"
-          className="btn btn-ghost btn-xs h-7 px-2.5"
+          className="btn btn-xs wp-action-btn h-7 px-2.5"
           disabled={!isNative}
           onClick={onOpenToolsDir}
         >
@@ -75,7 +75,7 @@ export default function FfmpegStatusBanner({
         </button>
         <button
           type="button"
-          className={`btn btn-xs h-7 px-2.5 ${available ? 'btn-ghost' : 'btn-primary'}`}
+          className={`btn btn-xs h-7 px-2.5 ${available ? 'wp-action-btn' : 'btn-primary'}`}
           disabled={!isNative}
           onClick={onPickExe}
         >
@@ -84,7 +84,7 @@ export default function FfmpegStatusBanner({
         {hasCustom ? (
           <button
             type="button"
-            className="btn btn-ghost btn-xs h-7 px-2 text-base-content/70"
+            className="btn btn-xs wp-action-btn h-7 px-2 text-base-content/75"
             disabled={!isNative}
             onClick={onClearCustom}
           >
@@ -94,7 +94,7 @@ export default function FfmpegStatusBanner({
         ) : null}
         <button
           type="button"
-          className="btn btn-ghost btn-xs h-7 w-7 min-w-0 px-0"
+          className="btn btn-xs wp-action-btn h-7 w-7 min-w-0 px-0"
           aria-label="重新检测 FFmpeg"
           disabled={!isNative}
           onClick={onRefresh}

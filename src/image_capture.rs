@@ -102,6 +102,8 @@ pub fn sanitize_png_stem(raw: &str) -> String {
     let truncated: String = trimmed.chars().take(64).collect();
     if truncated.is_empty() {
         "wallpull-capture".to_string()
+    } else if crate::actions::is_windows_reserved_name(&truncated) {
+        format!("wp_{truncated}")
     } else {
         truncated
     }
@@ -144,7 +146,33 @@ pub fn copy_png_bytes_to_clipboard(png_bytes: &[u8], stem: &str) -> Result<PathB
     let file_path = unique_png_path(&staging, &format!("{safe}_{ts}"));
     fs::write(&file_path, png_bytes).map_err(|e| format!("写入暂存 PNG 失败：{e}"))?;
     copy_media_to_clipboard(&file_path, true)?;
+    prune_staging_captures(&staging, &file_path, 5);
     Ok(file_path)
+}
+
+fn prune_staging_captures(dir: &Path, keep_path: &Path, max_keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() || p == keep_path {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(UNIX_EPOCH);
+            Some((mtime, p))
+        })
+        .collect();
+    files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+    for (_, p) in files.into_iter().skip(max_keep.saturating_sub(1)) {
+        let _ = fs::remove_file(p);
+    }
 }
 
 pub fn compute_pixel_crop_rect(img_w: u32, img_h: u32, x: f64, y: f64, w: f64, h: f64) -> (u32, u32, u32, u32) {

@@ -2,7 +2,10 @@ use crate::actions::{clean_track_title, format_byte_size, get_safe_file_name, ge
 use crate::clipboard::copy_media_to_clipboard;
 use crate::models::{SceneLayerManifest, TrustedLanPeer, WallpaperItem};
 use crate::scene_studio::{SceneStudioSession, has_inspectable_2d_scene, open_studio_session};
-use crate::settings::{cache_root, generate_lan_device_id, generate_lan_pair_pin, is_valid_pair_pin};
+use crate::settings::{
+    cache_root, generate_lan_device_id, generate_lan_pair_pin, is_valid_pair_pin,
+    next_entropy_bytes,
+};
 use crate::we_bridge::resolve_wallpaper_asset_path;
 use image::GenericImageView;
 use image::codecs::jpeg::JpegEncoder;
@@ -25,7 +28,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Networking::WinSock::{
     AF_INET, IN_ADDR, INVALID_SOCKET, IPPROTO_UDP, SO_REUSEADDR, SOCK_DGRAM, SOCKADDR,
-    SOCKADDR_IN, SOL_SOCKET, WSADATA, WSAStartup, bind, gethostname, setsockopt, socket,
+    SOCKADDR_IN, SOL_SOCKET, WSADATA, WSAStartup, bind, closesocket, gethostname, setsockopt,
+    socket,
 };
 
 pub const LOCALSEND_MULTICAST_IP: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 88);
@@ -36,9 +40,15 @@ const PEER_TTL_MS: u64 = 95_000;
 const PEER_HEARTBEAT_STALE_MS: u64 = 25_000;
 const PEER_MAX_MISSED_PROBES: u8 = 3;
 const SESSION_TTL_MS: u64 = 1_800_000;
+const MAX_ACTIVE_SESSIONS: usize = 32;
+const MAX_SESSION_FILES: usize = 256;
 const MAX_LAN_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_LAN_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_HTTP_THREADS: usize = 32;
+const MAX_UDP_REPLY_THREADS: usize = 4;
 static ACTIVE_HTTP_THREADS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_UDP_REPLY_THREADS: AtomicUsize = AtomicUsize::new(0);
+static LAST_LAN_CACHE_PRUNE_MS: AtomicU64 = AtomicU64::new(0);
 static TOK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +240,7 @@ struct PrepareUploadResponse {
 struct PendingUploadFile {
     dto: IncomingFileDto,
     token: String,
+    claimed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -403,7 +414,9 @@ impl LocalSendHub {
         for w in items {
             let resolved = resolve_wallpaper_asset_path(w, None);
             let path = Path::new(&resolved);
-            if !path.is_file() {
+            let has_scene_pkg = !w.workshop_directory.is_empty()
+                && Path::new(&w.workshop_directory).join("scene.pkg").is_file();
+            if !path.is_file() && !has_scene_pkg {
                 continue;
             }
             let raw_file_name = path
@@ -443,7 +456,12 @@ impl LocalSendHub {
             let asset_paths: Vec<String> = w
                 .asset_paths
                 .as_ref()
-                .map(|list| list.iter().filter(|p| Path::new(p).is_file()).cloned().collect())
+                .map(|list| {
+                    list.iter()
+                        .filter(|p| has_scene_pkg || Path::new(p).is_file())
+                        .cloned()
+                        .collect()
+                })
                 .filter(|v: &Vec<String>| !v.is_empty())
                 .unwrap_or_else(|| vec![resolved.clone()]);
             let asset_count = asset_paths.len();
@@ -461,11 +479,7 @@ impl LocalSendHub {
             if let Some(tracks) = &w.audio_paths {
                 for (t_idx, raw_p) in tracks.iter().enumerate() {
                     let tp = Path::new(raw_p);
-                    if !tp.is_file() {
-                        continue;
-                    }
-                    let is_video_audio = crate::media::detect_media_type(tp) == Some("video");
-                    if is_video_audio && !has_ffmpeg {
+                    if !tp.is_file() && !has_scene_pkg {
                         continue;
                     }
                     let ext = tp
@@ -473,6 +487,11 @@ impl LocalSendHub {
                         .and_then(|e| e.to_str())
                         .map(|s| s.to_ascii_lowercase())
                         .unwrap_or_default();
+                    let is_video_audio = crate::media::detect_media_type(tp) == Some("video")
+                        || matches!(ext.as_str(), "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v");
+                    if is_video_audio && !has_ffmpeg {
+                        continue;
+                    }
                     let track_title_buf = clean_track_title(raw_p);
                     let safe_title = get_safe_file_name(
                         if is_video_audio { &w.title } else { &track_title_buf },
@@ -889,6 +908,8 @@ impl LocalSendHub {
             alias: clean_alias(&remote_alias),
             incoming_token: client_token,
             outgoing_token: server_token,
+            last_ip: peer.ip.clone(),
+            last_port: peer.port,
         };
         let list = {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -1292,7 +1313,7 @@ fn run_http_accept_loop(hub: Arc<LocalSendHub>, listener: TcpListener) {
         // CRITICAL: Always force blocking I/O + TCP_NODELAY so large media never hits WouldBlock
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         let hub_clone = hub.clone();
         std::thread::spawn(move || {
@@ -1319,7 +1340,7 @@ fn handle_http_connection(
     let header_start = Instant::now();
     let header_end;
     loop {
-        if header_start.elapsed() > Duration::from_secs(15) {
+        if header_start.elapsed() > Duration::from_secs(5) {
             write_json_error(&mut stream, 408, "Header read timeout")?;
             return Ok(());
         }
@@ -1337,6 +1358,7 @@ fn handle_http_connection(
             break;
         }
     }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
 
     let head_str = String::from_utf8_lossy(&header_buf[..header_end]);
     let mut lines = head_str.lines();
@@ -1403,7 +1425,12 @@ fn handle_http_connection(
             let my_fp = hub.state.read().map(|g| g.fingerprint.clone()).unwrap_or_default();
             if peer_info.fingerprint != my_fp {
                 let peer_ip = remote_addr.ip().to_string();
-                let auth_ok = is_request_authorized(&hub.state, &headers, &query);
+                let auth_ok = is_request_authorized_for_peer(
+                    &hub.state,
+                    &headers,
+                    &query,
+                    Some(&peer_info.fingerprint),
+                );
                 let changed = upsert_peer(&hub.state, peer_info, peer_ip, None, None, auth_ok);
                 if changed {
                     emit_event(&hub.event_cb, LocalSendEvent::PeersChanged);
@@ -1456,6 +1483,8 @@ fn handle_http_connection(
                 alias: clean_alias(&req.info.alias),
                 incoming_token: server_token.clone(),
                 outgoing_token: req.client_token.trim().to_string(),
+                last_ip: sender_ip.clone(),
+                last_port: req.info.port.filter(|&p| p > 0).unwrap_or(LOCALSEND_DEFAULT_PORT),
             };
             let (my_fp, my_alias, trust_list) = {
                 let mut guard = hub.state.write().unwrap_or_else(|e| e.into_inner());
@@ -1498,27 +1527,40 @@ fn handle_http_connection(
                 write_status_empty(&mut stream, 204, "No Content")?;
                 return Ok(());
             }
+            if req.files.len() > MAX_SESSION_FILES {
+                write_json_error(&mut stream, 413, "Too many files in single upload session")?;
+                return Ok(());
+            }
             for dto in req.files.values() {
                 if dto.size == 0 || dto.size > MAX_LAN_UPLOAD_BYTES {
                     write_json_error(&mut stream, 413, "File size exceeds limit or is empty")?;
                     return Ok(());
                 }
             }
+            cleanup_expired_sessions(&hub.state, now_ms());
             let session_id = format!("wp-{}", generate_token());
             let mut file_tokens = HashMap::new();
             let mut session_files = HashMap::new();
             for (fid, dto) in req.files {
                 let tok = generate_token();
                 file_tokens.insert(fid.clone(), tok.clone());
-                session_files.insert(fid, PendingUploadFile { dto, token: tok });
+                session_files.insert(
+                    fid,
+                    PendingUploadFile {
+                        dto,
+                        token: tok,
+                        claimed: false,
+                    },
+                );
             }
             let sender_ip = remote_addr.ip().to_string();
             let sender_alias = req.info.alias.clone();
-            upsert_peer(&hub.state, req.info, sender_ip, None, None, true);
-            emit_event(&hub.event_cb, LocalSendEvent::PeersChanged);
-
             {
                 let mut guard = hub.state.write().unwrap_or_else(|e| e.into_inner());
+                if guard.sessions.len() >= MAX_ACTIVE_SESSIONS {
+                    write_json_error(&mut stream, 503, "Too many concurrent upload sessions")?;
+                    return Ok(());
+                }
                 guard.sessions.insert(
                     session_id.clone(),
                     UploadSession {
@@ -1529,6 +1571,8 @@ fn handle_http_connection(
                     },
                 );
             }
+            upsert_peer(&hub.state, req.info, sender_ip, None, None, true);
+            emit_event(&hub.event_cb, LocalSendEvent::PeersChanged);
             write_json_response(
                 &mut stream,
                 200,
@@ -1553,20 +1597,27 @@ fn handle_http_connection(
             };
 
             let (pending, sender_alias, managed_root) = {
-                let guard = hub.state.read().unwrap_or_else(|e| e.into_inner());
-                let Some(sess) = guard.sessions.get(&session_id) else {
+                let mut guard = hub.state.write().unwrap_or_else(|e| e.into_inner());
+                let imported_dir = guard.imported_dir.clone();
+                let Some(sess) = guard.sessions.get_mut(&session_id) else {
                     write_json_error(&mut stream, 403, "Invalid session")?;
                     return Ok(());
                 };
-                let Some(item) = sess.files.get(&file_id) else {
+                let sender_alias = sess.sender_alias.clone();
+                let Some(item) = sess.files.get_mut(&file_id) else {
                     write_json_error(&mut stream, 403, "Invalid fileId")?;
                     return Ok(());
                 };
-                if item.token != token {
+                if !constant_time_eq(item.token.as_bytes(), token.as_bytes()) {
                     write_json_error(&mut stream, 403, "Invalid token")?;
                     return Ok(());
                 }
-                (item.clone(), sess.sender_alias.clone(), guard.imported_dir.clone())
+                if item.claimed {
+                    write_json_error(&mut stream, 409, "File already uploading or completed")?;
+                    return Ok(());
+                }
+                item.claimed = true;
+                (item.clone(), sender_alias, imported_dir)
             };
 
             let max_expected = pending.dto.size.min(MAX_LAN_UPLOAD_BYTES);
@@ -1658,10 +1709,44 @@ fn handle_http_connection(
                     return Ok(());
                 }
                 prune_older_clipboard_files(&clip_dir, &staged_file, 2);
-                if let Err(err) = copy_media_to_clipboard(&staged_file, true) {
-                    let _ = fs::remove_file(&staged_file);
-                    write_json_error(&mut stream, 500, &err)?;
-                    return Ok(());
+                if let Err(img_err) = copy_media_to_clipboard(&staged_file, true) {
+                    // HEIC / HEIF / AVIF may not be natively decodable by the `image` crate:
+                    // try ffmpeg PNG transcode first, otherwise fall back to CF_HDROP file copy.
+                    let mut clip_ok = false;
+                    if let Some(ffmpeg) = crate::media::find_executable("ffmpeg.exe") {
+                        let png_fallback = clip_dir.join(format!("clip-{}.png", generate_token()));
+                        let args = crate::process_runner::os_args([
+                            "-y",
+                            "-i",
+                            staged_file.to_str().unwrap_or_default(),
+                            "-frames:v",
+                            "1",
+                            png_fallback.to_str().unwrap_or_default(),
+                        ]);
+                        if matches!(
+                            crate::process_runner::run_status(
+                                &ffmpeg,
+                                &args,
+                                None,
+                                Duration::from_secs(15),
+                                None,
+                            ),
+                            Ok(true)
+                        ) && png_fallback.is_file()
+                            && copy_media_to_clipboard(&png_fallback, true).is_ok()
+                        {
+                            let _ = fs::remove_file(&staged_file);
+                            prune_older_clipboard_files(&clip_dir, &png_fallback, 2);
+                            clip_ok = true;
+                        } else {
+                            let _ = fs::remove_file(&png_fallback);
+                        }
+                    }
+                    if !clip_ok && copy_media_to_clipboard(&staged_file, false).is_err() {
+                        let _ = fs::remove_file(&staged_file);
+                        write_json_error(&mut stream, 500, &img_err)?;
+                        return Ok(());
+                    }
                 }
                 complete_session_file(&hub.state, &session_id, &file_id);
                 touch_peer_by_ip(&hub.state, &remote_addr.ip().to_string());
@@ -1827,6 +1912,11 @@ fn handle_http_connection(
             } else {
                 (PathBuf::from(&entry.source_path), mime_for_path(Path::new(&entry.source_path), &entry.media_type))
             };
+            crate::pkg::ensure_scene_file_materialized(
+                &entry.workshop_id,
+                &entry.workshop_directory,
+                &raw_path,
+            );
             let (serve_path, serve_mime) = if entry.media_type == "video" {
                 let cache_id = match asset_idx {
                     Some(idx) if idx > 0 => format!("{}_a{idx}", entry.id),
@@ -1879,6 +1969,11 @@ fn handle_http_connection(
                 return Ok(());
             };
             let src_path = Path::new(&track.source_path);
+            crate::pkg::ensure_scene_file_materialized(
+                &entry.workshop_id,
+                &entry.workshop_directory,
+                src_path,
+            );
             let is_ogg = src_path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1986,6 +2081,7 @@ fn run_udp_multicast_loop(hub: Arc<LocalSendHub>) {
     let _ = sock.set_multicast_loop_v4(false);
 
     let mut last_join_check = Instant::now() - Duration::from_secs(30);
+    let mut last_reply_by_endpoint: HashMap<(String, u16), Instant> = HashMap::new();
     let mut buf = [0u8; 8192];
 
     while !hub.stop.load(Ordering::SeqCst) {
@@ -2018,17 +2114,52 @@ fn run_udp_multicast_loop(hub: Arc<LocalSendHub>) {
         let peer_ip = src_addr.ip().to_string();
         let should_reply = peer_info.announce.unwrap_or(false);
         let peer_port = peer_info.port.unwrap_or(LOCALSEND_DEFAULT_PORT);
-        let peer_proto = peer_info.protocol.clone().unwrap_or_else(|| "https".to_string());
+        let peer_proto_raw = peer_info.protocol.clone().unwrap_or_else(|| "http".to_string());
+        let peer_proto = if peer_proto_raw.eq_ignore_ascii_case("https") {
+            "https"
+        } else if peer_proto_raw.eq_ignore_ascii_case("http") {
+            "http"
+        } else {
+            continue;
+        };
+        if !(LOCALSEND_DEFAULT_PORT..=LOCALSEND_DEFAULT_PORT + 5).contains(&peer_port) {
+            continue;
+        }
         let changed = upsert_peer(&hub.state, peer_info, peer_ip.clone(), None, None, false);
         if changed {
             emit_event(&hub.event_cb, LocalSendEvent::PeersChanged);
         }
 
         if should_reply {
+            let now = Instant::now();
+            if last_reply_by_endpoint.len() >= 64 {
+                last_reply_by_endpoint.retain(|_, t| now.duration_since(*t) < Duration::from_secs(30));
+            }
+            let key = (peer_ip.clone(), peer_port);
+            let recently_replied = last_reply_by_endpoint
+                .get(&key)
+                .map(|t| now.duration_since(*t) < Duration::from_secs(3))
+                .unwrap_or(false);
+            if recently_replied {
+                continue;
+            }
+            let active = ACTIVE_UDP_REPLY_THREADS.fetch_add(1, Ordering::SeqCst);
+            if active >= MAX_UDP_REPLY_THREADS {
+                ACTIVE_UDP_REPLY_THREADS.fetch_sub(1, Ordering::SeqCst);
+                continue;
+            }
+            last_reply_by_endpoint.insert(key, now);
             let reply_info = hub.device_info(None);
             let udp_reply_info = hub.device_info(Some(false));
             std::thread::spawn(move || {
-                let sent_ok = if peer_proto.eq_ignore_ascii_case("http") {
+                struct UdpReplyGuard;
+                impl Drop for UdpReplyGuard {
+                    fn drop(&mut self) {
+                        ACTIVE_UDP_REPLY_THREADS.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _guard = UdpReplyGuard;
+                let sent_ok = if peer_proto == "http" {
                     peer_ip
                         .parse::<Ipv4Addr>()
                         .ok()
@@ -2088,6 +2219,7 @@ fn create_reuseaddr_udp_socket(port: u16) -> Result<UdpSocket, String> {
             size_of::<SOCKADDR_IN>() as i32,
         ) != 0
         {
+            let _ = closesocket(sock);
             return Err("UDP bind failed".to_string());
         }
         Ok(UdpSocket::from_raw_socket(sock.0 as std::os::windows::io::RawSocket))
@@ -2214,6 +2346,11 @@ fn cleanup_expired_sessions(state: &Arc<RwLock<HubRuntimeState>>, now_ms: u64) {
                 paths.extend(sess.temp_paths);
             }
         }
+        let now_inst = Instant::now();
+        guard.pair_failures.retain(|_, list| {
+            list.retain(|t| now_inst.duration_since(*t) <= Duration::from_secs(60));
+            !list.is_empty()
+        });
         paths
     } else {
         Vec::new()
@@ -2277,10 +2414,24 @@ fn upsert_peer(
     };
     let mut guard = state.write().unwrap_or_else(|e| e.into_inner());
     // Prevent unauthenticated LAN peer IP hijacking against an already-trusted peer fingerprint
-    if !auth_verified && guard.trusted_peers.contains_key(&peer.fingerprint) {
-        if let Some(prev) = guard.peers.get(&peer.fingerprint) {
-            if prev.ip != peer.ip || prev.port != peer.port {
-                return false;
+    // (including after the trusted peer temporarily went offline and was evicted from `guard.peers`).
+    {
+        let g = &mut *guard;
+        if let Some(trusted) = g.trusted_peers.get_mut(&peer.fingerprint) {
+            if !auth_verified {
+                if let Some(prev) = g.peers.get(&peer.fingerprint) {
+                    if prev.ip != peer.ip || prev.port != peer.port {
+                        return false;
+                    }
+                } else if !trusted.last_ip.is_empty()
+                    && (trusted.last_ip != peer.ip
+                        || (trusted.last_port != 0 && trusted.last_port != peer.port))
+                {
+                    return false;
+                }
+            } else {
+                trusted.last_ip = peer.ip.clone();
+                trusted.last_port = peer.port;
             }
         }
     }
@@ -2421,7 +2572,16 @@ fn get_or_build_lan_thumb(entry: &CatalogEntry) -> Result<Vec<u8>, String> {
     } else if !entry.preview_path.is_empty() && Path::new(&entry.preview_path).is_file() {
         Path::new(&entry.preview_path)
     } else {
-        return Err("No preview image".to_string());
+        crate::pkg::ensure_scene_file_materialized(
+            &entry.workshop_id,
+            &entry.workshop_directory,
+            Path::new(&entry.source_path),
+        );
+        if Path::new(&entry.source_path).is_file() {
+            Path::new(&entry.source_path)
+        } else {
+            return Err("No preview image".to_string());
+        }
     };
 
     let safe_id = get_safe_file_name(&entry.id, "thumb");
@@ -2488,8 +2648,63 @@ fn get_or_build_lan_thumb(entry: &CatalogEntry) -> Result<Vec<u8>, String> {
             let _ = fs::rename(&tmp_path, &cache_path);
         }
         let _ = fs::remove_file(&tmp_path);
+        maybe_prune_lan_disk_caches();
     }
     Ok(out)
+}
+
+fn maybe_prune_lan_disk_caches() {
+    let now = now_ms();
+    let prev = LAST_LAN_CACHE_PRUNE_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 60_000 {
+        return;
+    }
+    if LAST_LAN_CACHE_PRUNE_MS
+        .compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let root = cache_root();
+    let dirs = [
+        root.join("lan-thumbs-v2"),
+        root.join("lan-audio"),
+        root.join("lan_ios_mp4_v2"),
+        root.join("lan_preview_mp4_v3"),
+    ];
+    let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for dir in &dirs {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            let path = item.path();
+            let Ok(meta) = item.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            total_bytes = total_bytes.saturating_add(len);
+            entries.push((mtime, len, path));
+        }
+    }
+    if total_bytes <= MAX_LAN_CACHE_BYTES {
+        return;
+    }
+    let target_bytes = (MAX_LAN_CACHE_BYTES * 4) / 5;
+    entries.sort_by_key(|(mtime, _, _)| *mtime);
+    for (_, len, path) in entries {
+        if total_bytes <= target_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -2590,6 +2805,7 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+#[cfg(test)]
 fn write_wav_pcm16_from_samples(
     dest: &Path,
     channels: u16,
@@ -2601,8 +2817,12 @@ fn write_wav_pcm16_from_samples(
     let mut f = std::io::BufWriter::new(File::create(&tmp).map_err(|e| e.to_string())?);
     let ch = channels.max(1);
     let sr = sample_rate.max(8000);
-    let byte_rate = sr * (ch as u32) * 2;
-    let block_align = ch * 2;
+    let block_align = ch
+        .checked_mul(2)
+        .ok_or_else(|| "WAV 声道参数溢出".to_string())?;
+    let byte_rate = sr
+        .checked_mul(block_align as u32)
+        .ok_or_else(|| "WAV 采样率参数溢出".to_string())?;
     let mut hdr = [0u8; 44];
     hdr[0..4].copy_from_slice(b"RIFF");
     hdr[8..12].copy_from_slice(b"WAVE");
@@ -2619,15 +2839,18 @@ fn write_wav_pcm16_from_samples(
 
     let mut data_bytes: u32 = 0;
     for s in samples_iter {
+        data_bytes = data_bytes
+            .checked_add(2)
+            .filter(|&b| b <= u32::MAX - 36)
+            .ok_or_else(|| "WAV 音频长度超出 4GB 上限".to_string())?;
         f.write_all(&s.to_le_bytes()).map_err(|e| e.to_string())?;
-        data_bytes = data_bytes.saturating_add(2);
     }
     f.flush().map_err(|e| e.to_string())?;
     drop(f);
 
     let mut raw = fs::OpenOptions::new().write(true).open(&tmp).map_err(|e| e.to_string())?;
     raw.seek(SeekFrom::Start(4)).map_err(|e| e.to_string())?;
-    raw.write_all(&data_bytes.saturating_add(36).to_le_bytes()).map_err(|e| e.to_string())?;
+    raw.write_all(&(data_bytes + 36).to_le_bytes()).map_err(|e| e.to_string())?;
     raw.seek(SeekFrom::Start(40)).map_err(|e| e.to_string())?;
     raw.write_all(&data_bytes.to_le_bytes()).map_err(|e| e.to_string())?;
     drop(raw);
@@ -2659,16 +2882,66 @@ fn ensure_wav_from_ogg(item_id: &str, track_idx: usize, src_ogg: &Path) -> Resul
     let file = File::open(src_ogg).map_err(|e| e.to_string())?;
     let mut srr = lewton::inside_ogg::OggStreamReader::new(file)
         .map_err(|e| format!("解析 OGG 音频失败：{e:?}"))?;
-    let channels = srr.ident_hdr.audio_channels as u16;
-    let sample_rate = srr.ident_hdr.audio_sample_rate;
-    let mut samples: Vec<i16> = Vec::new();
+    let ch = (srr.ident_hdr.audio_channels as u16).max(1);
+    let sr = srr.ident_hdr.audio_sample_rate.max(8000);
+    let block_align = ch
+        .checked_mul(2)
+        .ok_or_else(|| "WAV 声道参数溢出".to_string())?;
+    let byte_rate = sr
+        .checked_mul(block_align as u32)
+        .ok_or_else(|| "WAV 采样率参数溢出".to_string())?;
+
+    let tmp = dest.with_extension(format!("wav.{}.part", generate_token()));
+    let mut tmp_guard = TempFileGuard::new(tmp.clone());
+    let mut out = std::io::BufWriter::with_capacity(
+        64 * 1024,
+        File::create(&tmp).map_err(|e| e.to_string())?,
+    );
+    let mut hdr = [0u8; 44];
+    hdr[0..4].copy_from_slice(b"RIFF");
+    hdr[8..12].copy_from_slice(b"WAVE");
+    hdr[12..16].copy_from_slice(b"fmt ");
+    hdr[16..20].copy_from_slice(&16u32.to_le_bytes());
+    hdr[20..22].copy_from_slice(&1u16.to_le_bytes());
+    hdr[22..24].copy_from_slice(&ch.to_le_bytes());
+    hdr[24..28].copy_from_slice(&sr.to_le_bytes());
+    hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    hdr[32..34].copy_from_slice(&block_align.to_le_bytes());
+    hdr[34..36].copy_from_slice(&16u16.to_le_bytes());
+    hdr[36..40].copy_from_slice(b"data");
+    out.write_all(&hdr).map_err(|e| e.to_string())?;
+
+    let mut data_bytes: u32 = 0;
     while let Some(pkt) = srr
         .read_dec_packet_itl()
         .map_err(|e| format!("解码 OGG 音频帧失败：{e:?}"))?
     {
-        samples.extend_from_slice(&pkt);
+        let pkt_bytes = pkt
+            .len()
+            .checked_mul(2)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "WAV 音频长度超出 4GB 上限".to_string())?;
+        data_bytes = data_bytes
+            .checked_add(pkt_bytes)
+            .filter(|&b| b <= u32::MAX - 36)
+            .ok_or_else(|| "WAV 音频长度超出 4GB 上限".to_string())?;
+        for sample in pkt {
+            out.write_all(&sample.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
     }
-    write_wav_pcm16_from_samples(&dest, channels, sample_rate, samples.into_iter())?;
+    out.flush().map_err(|e| e.to_string())?;
+    drop(out);
+
+    let mut raw = fs::OpenOptions::new().write(true).open(&tmp).map_err(|e| e.to_string())?;
+    raw.seek(SeekFrom::Start(4)).map_err(|e| e.to_string())?;
+    raw.write_all(&(data_bytes + 36).to_le_bytes()).map_err(|e| e.to_string())?;
+    raw.seek(SeekFrom::Start(40)).map_err(|e| e.to_string())?;
+    raw.write_all(&data_bytes.to_le_bytes()).map_err(|e| e.to_string())?;
+    drop(raw);
+
+    commit_temp_file_strict(&tmp, &dest)?;
+    tmp_guard.disarm();
+    maybe_prune_lan_disk_caches();
     Ok(dest)
 }
 
@@ -2717,6 +2990,7 @@ fn ensure_m4a_from_video(item_id: &str, track_idx: usize, src_video: &Path) -> R
     }
     commit_temp_file_strict(&tmp, &dest)?;
     tmp_guard.disarm();
+    maybe_prune_lan_disk_caches();
     Ok(dest)
 }
 
@@ -2942,6 +3216,7 @@ pub fn ensure_ios_compatible_mp4(
             if tmp.is_file() && fs::metadata(&tmp).map(|m| m.len() > 1024).unwrap_or(false) {
                 if commit_temp_file_strict(&tmp, &dest).is_ok() && dest.is_file() {
                     tmp_guard.disarm();
+                    maybe_prune_lan_disk_caches();
                     return Ok(dest);
                 }
             }
@@ -2970,6 +3245,7 @@ fn ensure_lan_preview_video(entry: &CatalogEntry) -> Result<PathBuf, String> {
         }
     }
     let src = Path::new(&entry.source_path);
+    crate::pkg::ensure_scene_file_materialized(&entry.workshop_id, &entry.workshop_directory, src);
     if !src.is_file() {
         if let Some(p) = existing_prev {
             return Ok(p.to_path_buf());
@@ -3023,6 +3299,7 @@ fn ensure_lan_preview_video(entry: &CatalogEntry) -> Result<PathBuf, String> {
             if tmp.is_file() && fs::metadata(&tmp).map(|m| m.len() > 1024).unwrap_or(false) {
                 if commit_temp_file_strict(&tmp, &dest).is_ok() && dest.is_file() {
                     tmp_guard.disarm();
+                    maybe_prune_lan_disk_caches();
                     return Ok(dest);
                 }
             }
@@ -3133,6 +3410,19 @@ fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
+fn read_bounded_line<R: std::io::BufRead>(reader: &mut R, max_len: usize) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(64);
+    let n = std::io::BufRead::read_until(&mut reader.take((max_len + 1) as u64), b'\n', &mut buf)
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err("Unexpected EOF while reading chunk header".to_string());
+    }
+    if buf.len() > max_len {
+        return Err("Chunk header line too long".to_string());
+    }
+    String::from_utf8(buf).map_err(|_| "Invalid UTF-8 in chunk header".to_string())
+}
+
 fn stream_body_to_file(
     stream: &mut TcpStream,
     leftover: &[u8],
@@ -3149,15 +3439,18 @@ fn stream_body_to_file(
     if is_chunked {
         let mut buf_reader = BufReader::new(reader);
         loop {
-            let mut size_line = String::new();
-            std::io::BufRead::read_line(&mut buf_reader, &mut size_line).map_err(|e| e.to_string())?;
+            let size_line = read_bounded_line(&mut buf_reader, 128)?;
             let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
             let chunk_size = usize::from_str_radix(hex_part, 16)
                 .map_err(|_| "Invalid chunk size".to_string())?;
             if chunk_size == 0 {
                 break;
             }
-            if received.saturating_add(chunk_size as u64) > max_bytes {
+            if received
+                .checked_add(chunk_size as u64)
+                .map(|total| total > max_bytes)
+                .unwrap_or(true)
+            {
                 return Err("Upload exceeds declared/maximum byte limit".to_string());
             }
             let mut rem = chunk_size;
@@ -3211,18 +3504,21 @@ fn read_small_body(
     if is_chunked {
         let mut buf_reader = BufReader::new(reader);
         loop {
-            let mut size_line = String::new();
-            std::io::BufRead::read_line(&mut buf_reader, &mut size_line).map_err(|e| e.to_string())?;
+            let size_line = read_bounded_line(&mut buf_reader, 128)?;
             let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
             let chunk_size = usize::from_str_radix(hex_part, 16).map_err(|_| "Invalid chunk".to_string())?;
             if chunk_size == 0 {
                 break;
             }
-            if data.len() + chunk_size > max_bytes {
+            let next_len = data
+                .len()
+                .checked_add(chunk_size)
+                .ok_or_else(|| "Payload too large".to_string())?;
+            if next_len > max_bytes {
                 return Err("Payload too large".to_string());
             }
             let start = data.len();
-            data.resize(start + chunk_size, 0);
+            data.resize(next_len, 0);
             buf_reader.read_exact(&mut data[start..]).map_err(|e| e.to_string())?;
             let mut crlf = [0u8; 2];
             buf_reader.read_exact(&mut crlf).map_err(|e| e.to_string())?;
@@ -3272,11 +3568,24 @@ impl ServerCertVerifier for AcceptLanSelfSignedCert {
         &self,
         _end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
+        server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
+        let allowed = match server_name {
+            ServerName::IpAddress(rustls::pki_types::IpAddr::V4(v4)) => {
+                let ip = Ipv4Addr::from(*v4);
+                ip.is_private() || ip.is_link_local() || ip.is_loopback()
+            }
+            _ => false,
+        };
+        if allowed {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName,
+            ))
+        }
     }
 
     fn verify_tls12_signature(
@@ -3451,10 +3760,17 @@ fn read_http_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), String> 
     let mut buf = [0u8; 4096];
     let mut header_end: Option<usize> = None;
     let mut expected_content_len: Option<usize> = None;
+    const MAX_RESP_BYTES: usize = 8 * 1024 * 1024;
     loop {
         if let Some(end) = header_end {
             if let Some(cl) = expected_content_len {
-                if raw.len() >= end + cl {
+                let target_len = end
+                    .checked_add(cl)
+                    .ok_or_else(|| "Response too large".to_string())?;
+                if target_len > MAX_RESP_BYTES {
+                    return Err("Response too large".to_string());
+                }
+                if raw.len() >= target_len {
                     break;
                 }
             }
@@ -3477,13 +3793,19 @@ fn read_http_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), String> 
                     }
                 }
                 if let Some(cl) = expected_content_len {
-                    if raw.len() >= end + cl {
+                    let target_len = end
+                        .checked_add(cl)
+                        .ok_or_else(|| "Response too large".to_string())?;
+                    if target_len > MAX_RESP_BYTES {
+                        return Err("Response too large".to_string());
+                    }
+                    if raw.len() >= target_len {
                         break;
                     }
                 }
             }
         }
-        if raw.len() > 8 * 1024 * 1024 {
+        if raw.len() > MAX_RESP_BYTES {
             return Err("Response too large".to_string());
         }
     }
@@ -3496,7 +3818,7 @@ fn read_http_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), String> 
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| "Missing HTTP status".to_string())?;
     let body_end = expected_content_len
-        .map(|cl| (split + cl).min(raw.len()))
+        .map(|cl| split.saturating_add(cl).min(raw.len()))
         .unwrap_or(raw.len());
     Ok((status, raw[split..body_end].to_vec()))
 }
@@ -3564,6 +3886,15 @@ fn is_request_authorized(
     headers: &HashMap<String, String>,
     query: &HashMap<String, String>,
 ) -> bool {
+    is_request_authorized_for_peer(state, headers, query, None)
+}
+
+fn is_request_authorized_for_peer(
+    state: &Arc<RwLock<HubRuntimeState>>,
+    headers: &HashMap<String, String>,
+    query: &HashMap<String, String>,
+    expected_fp: Option<&str>,
+) -> bool {
     let token = headers
         .get("x-wallpull-token")
         .map(String::as_str)
@@ -3576,22 +3907,20 @@ fn is_request_authorized(
     let Ok(guard) = state.read() else {
         return false;
     };
+    if let Some(fp) = expected_fp {
+        return guard
+            .trusted_peers
+            .get(fp)
+            .map(|t| !t.incoming_token.is_empty() && constant_time_eq(t.incoming_token.as_bytes(), token.as_bytes()))
+            .unwrap_or(false);
+    }
     guard.trusted_peers.values().any(|t| {
         !t.incoming_token.is_empty() && constant_time_eq(t.incoming_token.as_bytes(), token.as_bytes())
     })
 }
 
 fn generate_hex_token_32() -> String {
-    let seq = TOK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut h = Sha256::new();
-    h.update(std::process::id().to_le_bytes());
-    h.update(seq.to_le_bytes());
-    h.update(nanos.to_le_bytes());
-    hex::encode(&h.finalize()[..16])
+    hex::encode(&next_entropy_bytes()[..16])
 }
 
 fn write_status_empty(stream: &mut TcpStream, status: u16, reason: &str) -> Result<(), String> {
@@ -3706,12 +4035,7 @@ fn now_ms() -> u64 {
 }
 
 fn generate_token() -> String {
-    let seq = TOK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{nanos:x}-{seq}-{}", std::process::id())
+    hex::encode(&next_entropy_bytes()[..12])
 }
 
 #[cfg(test)]
@@ -3839,6 +4163,8 @@ mod tests {
                     alias: "Client".into(),
                     incoming_token: "test-auth-token-1234567890".into(),
                     outgoing_token: "test-out-token-1234567890".into(),
+                    last_ip: "127.0.0.1".into(),
+                    last_port: port,
                 },
             );
             let entry = CatalogEntry {
@@ -3959,14 +4285,22 @@ mod tests {
                     alias: "My iPad".into(),
                     incoming_token: "in-tok".into(),
                     outgoing_token: "out-tok".into(),
+                    last_ip: "192.168.1.88".into(),
+                    last_port: LOCALSEND_DEFAULT_PORT,
                 },
             );
         }
         // Unauthenticated IP change for a trusted peer must be rejected to prevent token hijacking
         assert!(!upsert_peer(&hub.state, wallpull_ipad.clone(), "192.168.1.250".into(), None, None, false));
         assert_eq!(hub.state.read().unwrap().peers.get("wp-ipad-fp").unwrap().ip, "192.168.1.88");
+        // Even after offline eviction, unauthenticated spoofed IP must still be rejected via persisted last_ip
+        hub.state.write().unwrap().peers.remove("wp-ipad-fp");
+        assert!(!upsert_peer(&hub.state, wallpull_ipad.clone(), "192.168.1.250".into(), None, None, false));
+        assert!(!hub.state.read().unwrap().peers.contains_key("wp-ipad-fp"));
+        assert!(upsert_peer(&hub.state, wallpull_ipad.clone(), "192.168.1.88".into(), None, None, false));
         assert!(upsert_peer(&hub.state, wallpull_ipad, "192.168.1.250".into(), None, None, true));
         assert_eq!(hub.state.read().unwrap().peers.get("wp-ipad-fp").unwrap().ip, "192.168.1.250");
+        assert_eq!(hub.state.read().unwrap().trusted_peers.get("wp-ipad-fp").unwrap().last_ip, "192.168.1.250");
         assert_ne!(generate_token(), generate_token());
         assert_eq!(sanitize_incoming_filename("CON.png"), "wp_CON.png");
         let peers = hub.peers_snapshot();
@@ -4024,6 +4358,7 @@ mod tests {
                         metadata: None,
                     },
                     token: "tok".into(),
+                    claimed: false,
                 },
             );
             g.sessions.insert(
@@ -4038,6 +4373,20 @@ mod tests {
         }
         complete_session_file(&hub.state, "sess-1", "f1");
         assert!(!hub.state.read().unwrap().sessions.contains_key("sess-1"));
+
+        // Overlong or overflowing chunked headers must fail cleanly without panicking/OOM
+        let mut long_chunk = std::io::Cursor::new(vec![b'a'; 200]);
+        assert!(read_bounded_line(&mut long_chunk, 128).is_err());
+
+        let listener_chunk = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cport = listener_chunk.local_addr().unwrap().port();
+        let client_handle = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(("127.0.0.1", cport)).unwrap();
+            let _ = s.write_all(b"ffffffffffffffff\r\nabc\r\n");
+        });
+        let (mut srv_stream, _) = listener_chunk.accept().unwrap();
+        assert!(read_small_body(&mut srv_stream, b"", None, true, 1024).is_err());
+        let _ = client_handle.join();
 
         hub.stop();
         let _ = fs::remove_dir_all(&tmp_dir);

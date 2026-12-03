@@ -18,6 +18,9 @@
   position: relative;
   margin: 0 auto;
   flex-shrink: 0;
+  transition:
+    width 380ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 380ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .fusion-grid-slot {
@@ -29,8 +32,14 @@
   will-change: transform, opacity;
 }
 
-.fusion-grid.is-layout-switching .fusion-grid-slot {
-  transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1), height 260ms cubic-bezier(0.22, 1, 0.36, 1);
+.fusion-grid-slot.is-spring-active {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fusion-grid-slot {
+    transition-duration: 120ms;
+  }
 }
 
 /* When a card is spring-active, lift its z-index above siblings;

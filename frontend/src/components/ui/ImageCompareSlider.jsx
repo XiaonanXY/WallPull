@@ -1,10 +1,8 @@
-import { useLayoutEffect, useRef, useState } from 'react'
-import { animate, motion, useMotionValue, useReducedMotion, useTransform } from 'motion/react'
-import { CaretLeft, CaretRight } from '@phosphor-icons/react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useReducedMotion } from 'motion/react'
+import './ImageCompareSlider.css'
 
 const clamp = (val, low, high) => Math.min(high, Math.max(low, val))
-const rubber = (dist, limit = 9) => Math.sign(dist) * (1 - 1 / (Math.abs(dist) * 0.55 / limit + 1)) * limit
-const moveSpring = { type: 'spring', stiffness: 460, damping: 34, restDelta: 0.01, restSpeed: 0.05 }
 
 export default function ImageCompareSlider({
   beforeSrc,
@@ -18,82 +16,138 @@ export default function ImageCompareSlider({
   surfaceClassName = 'border-base-300/80 bg-black/85',
   className = '',
 }) {
-  const reduced = useReducedMotion()
+  const reduced = Boolean(useReducedMotion())
+  const initFraction = clamp((Number(defaultPosition) || 50) / 100, 0, 1)
+
   const stageWrapRef = useRef(null)
   const rootRef = useRef(null)
-  const handleRef = useRef(null)
-  const dragRef = useRef(null)
   const pressedHandleRef = useRef(false)
-  const [percent, setPercent] = useState(defaultPosition)
-  const [dragging, setDragging] = useState(false)
-  const [boxWidth, setBoxWidth] = useState(600)
   const [wrapSize, setWrapSize] = useState({ width: 0, height: 0 })
+  const [boxSize, setBoxSize] = useState({ width: 0, height: 0 })
+  const boxSizeRef = useRef({ width: 0, height: 0 })
 
-  const pos = useMotionValue(defaultPosition)
-  const lag = useMotionValue(0)
-  const shown = useTransform(() => clamp(pos.get() + lag.get(), -3, 103))
-  const clipPath = useTransform(() => {
-    const p = clamp(shown.get(), 0, 100)
-    return `inset(0 ${(100 - p).toFixed(3)}% 0 0)`
-  })
-  const pivotLeft = useTransform(() => `${clamp(shown.get(), 0, 100).toFixed(3)}%`)
-  const handleLeft = useTransform(() => {
-    const w = Math.max(120, boxWidth)
-    const rawPx = (clamp(shown.get(), 0, 100) / 100) * w
-    const inset = dragging ? 26 : 20
-    return `${clamp(rawPx, inset, Math.max(inset, w - inset)).toFixed(2)}px`
-  })
-  const beforeOpacity = useTransform(() => clamp((clamp(shown.get(), 0, 100) / 100 * boxWidth - 96) / 28, 0, 1))
-  const afterOpacity = useTransform(() => clamp((boxWidth - 96 - clamp(shown.get(), 0, 100) / 100 * boxWidth) / 28, 0, 1))
+  const [p, setP] = useState(initFraction)
+  const [bend, setBend] = useState(0)
+  const [held, setHeld] = useState(false)
+
+  const curRef = useRef(initFraction)
+  const targetRef = useRef(null)
+  const endsRef = useRef({ x: initFraction, v: 0 })
+  const rafRef = useRef(0)
+  const dragRef = useRef(null)
+
+  const startLoop = useCallback(() => {
+    if (rafRef.current) return
+    let prev = performance.now()
+    const step = now => {
+      const dt = Math.min(0.033, (now - prev) / 1000)
+      prev = now
+
+      if (targetRef.current !== null) {
+        if (reduced) {
+          curRef.current = targetRef.current
+          targetRef.current = null
+        } else {
+          curRef.current += (targetRef.current - curRef.current) * (1 - Math.pow(0.0004, dt))
+          if (Math.abs(targetRef.current - curRef.current) < 0.0005) {
+            curRef.current = targetRef.current
+            targetRef.current = null
+          }
+        }
+      }
+
+      const ends = endsRef.current
+      if (reduced) {
+        ends.x = curRef.current
+        ends.v = 0
+        setP(curRef.current)
+        setBend(0)
+      } else {
+        // Under-damped spring pulling the top & bottom divider ends toward the knob
+        ends.v += ((curRef.current - ends.x) * 620 - ends.v * 44) * dt
+        ends.x += ends.v * dt
+        setP(curRef.current)
+        const w = boxSizeRef.current.width || 600
+        setBend(clamp((curRef.current - ends.x) * w * 0.5, -12, 12))
+      }
+
+      const still =
+        targetRef.current === null &&
+        Math.abs(curRef.current - ends.x) < 0.0006 &&
+        Math.abs(ends.v) < 0.002
+      if (still) {
+        ends.x = curRef.current
+        ends.v = 0
+        setBend(0)
+        rafRef.current = 0
+        return
+      }
+      rafRef.current = globalThis.requestAnimationFrame(step)
+    }
+    rafRef.current = globalThis.requestAnimationFrame(step)
+  }, [reduced])
+
+  const glideTo = useCallback(
+    nextFraction => {
+      targetRef.current = clamp(nextFraction, 0, 1)
+      startLoop()
+    },
+    [startLoop],
+  )
+
+  const placeAt = useCallback(
+    nextFraction => {
+      const clamped = clamp(nextFraction, 0, 1)
+      targetRef.current = null
+      curRef.current = clamped
+      setP(clamped)
+      if (!reduced) startLoop()
+    },
+    [reduced, startLoop],
+  )
+
+  useEffect(
+    () => () => {
+      if (rafRef.current) {
+        globalThis.cancelAnimationFrame(rafRef.current)
+        rafRef.current = 0
+      }
+    },
+    [],
+  )
 
   useLayoutEffect(() => {
     const root = rootRef.current
     if (!root || typeof ResizeObserver === 'undefined') return undefined
-    const measure = () => setBoxWidth(root.clientWidth || 600)
+    const measure = () => {
+      const next = { width: root.clientWidth || 0, height: root.clientHeight || 0 }
+      boxSizeRef.current = next
+      setBoxSize(prev =>
+        prev.width === next.width && prev.height === next.height ? prev : next,
+      )
+    }
     const observer = new ResizeObserver(measure)
     observer.observe(root)
     measure()
     return () => observer.disconnect()
-  }, [fitContainer, wrapSize.width, wrapSize.height])
+  }, [fitContainer])
 
   useLayoutEffect(() => {
     if (!fitContainer) return undefined
     const wrap = stageWrapRef.current
     if (!wrap || typeof ResizeObserver === 'undefined') return undefined
-    const measure = () => setWrapSize({ width: wrap.clientWidth || 0, height: wrap.clientHeight || 0 })
+    const measure = () =>
+      setWrapSize({ width: wrap.clientWidth || 0, height: wrap.clientHeight || 0 })
     const observer = new ResizeObserver(measure)
     observer.observe(wrap)
     measure()
     return () => observer.disconnect()
   }, [fitContainer])
 
-  const percentAt = clientX => {
+  const fractionAt = clientX => {
     const rect = rootRef.current?.getBoundingClientRect()
-    if (!rect || !rect.width) return 50
-    return ((clientX - rect.left) / rect.width) * 100
-  }
-
-  const commit = next => {
-    const clamped = Number(clamp(next, 0, 100).toFixed(2))
-    setPercent(Math.round(clamped))
-    return clamped
-  }
-
-  const follow = (state, at, first = false) => {
-    const width = rootRef.current?.clientWidth || 600
-    const raw = at - state.grab
-    const edge = clamp(raw, 0, 100)
-    const placed = reduced ? edge : edge + (rubber(((raw - edge) / 100) * width) / width) * 100
-    state.raw = raw
-    if (first && state.press && !reduced) {
-      const from = pos.get()
-      pos.jump(placed)
-      lag.jump(from - placed)
-      animate(lag, 0, moveSpring)
-    } else {
-      pos.set(placed)
-    }
-    commit(edge)
+    if (!rect || rect.width <= 0) return 0.5
+    return clamp((clientX - rect.left) / rect.width, 0, 1)
   }
 
   const onPointerDown = event => {
@@ -104,67 +158,64 @@ export default function ImageCompareSlider({
     try {
       event.currentTarget.setPointerCapture(event.pointerId)
     } catch {
-      // ignore
+      // ignore synthetic pointer capture failures
     }
-    const at = percentAt(event.clientX)
-    const from = pos.get() + lag.get()
-    const state = {
-      pointer: event.pointerId,
-      grab: onHandle ? at - from : 0,
-      press: !onHandle,
-      started: true,
-      raw: at,
+    const v = fractionAt(event.clientX)
+    dragRef.current = {
+      pointerId: event.pointerId,
+      v: 0,
+      t: performance.now(),
+      last: v,
     }
-    lag.jump(0)
-    pos.jump(from)
-    dragRef.current = state
-    setDragging(true)
-    follow(state, at, true)
+    setHeld(true)
+    if (onHandle) placeAt(v)
+    else glideTo(v)
   }
 
   const onPointerMove = event => {
-    const state = dragRef.current
-    if (!state || state.pointer !== event.pointerId) return
+    const d = dragRef.current
+    if (!d || d.pointerId !== event.pointerId) return
     event.stopPropagation()
-    follow(state, percentAt(event.clientX))
+    const v = fractionAt(event.clientX)
+    const now = performance.now()
+    d.v = (v - d.last) / Math.max(1, now - d.t)
+    d.t = now
+    d.last = v
+    placeAt(v)
   }
 
   const onPointerEnd = event => {
-    const state = dragRef.current
-    if (!state || state.pointer !== event.pointerId) return
+    const d = dragRef.current
+    if (!d || d.pointerId !== event.pointerId) return
     event.stopPropagation()
     dragRef.current = null
-    setDragging(false)
-    const from = pos.get() + lag.get()
-    const target = clamp(lag.get() !== 0 ? state.raw : from, 0, 100)
-    lag.jump(0)
-    pos.jump(from)
-    if (reduced) pos.jump(target)
-    else animate(pos, target, moveSpring)
-    commit(target)
-  }
-
-  const jumpTo = next => {
-    const clamped = commit(next)
-    lag.jump(0)
-    if (reduced) pos.jump(clamped)
-    else animate(pos, clamped, moveSpring)
+    setHeld(false)
+    try {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    } catch {
+      // ignore
+    }
+    // Flick momentum carries the divider cleanly to the edge it was thrown toward
+    if (!reduced && Math.abs(d.v) > 0.0024) {
+      glideTo(d.v > 0 ? 1 : 0)
+    }
   }
 
   const onKeyDown = event => {
-    const step = event.shiftKey ? 10 : 1
+    const step = event.shiftKey ? 0.1 : 0.02
+    const base = targetRef.current ?? curRef.current
     if (event.key === 'ArrowLeft') {
       event.preventDefault()
-      jumpTo(percent - step)
+      glideTo(base - step)
     } else if (event.key === 'ArrowRight') {
       event.preventDefault()
-      jumpTo(percent + step)
+      glideTo(base + step)
     } else if (event.key === 'Home') {
       event.preventDefault()
-      jumpTo(100)
+      glideTo(1)
     } else if (event.key === 'End') {
       event.preventDefault()
-      jumpTo(0)
+      glideTo(0)
     }
   }
 
@@ -184,10 +235,27 @@ export default function ImageCompareSlider({
     return { width: `${w}px`, height: `${h}px` }
   })()
 
+  const w = boxSize.width
+  const h = boxSize.height
+  const hasGeom = w > 0 && h > 0
+  const x = p * w
+  const top = x - bend
+  const curvePath = hasGeom
+    ? `M ${top.toFixed(2)} 0 Q ${(x + bend).toFixed(2)} ${(h / 2).toFixed(2)} ${top.toFixed(2)} ${h.toFixed(2)}`
+    : ''
+  const clipPath = hasGeom
+    ? `path("M 0 0 L ${top.toFixed(2)} 0 Q ${(x + bend).toFixed(2)} ${(h / 2).toFixed(2)} ${top.toFixed(2)} ${h.toFixed(2)} L 0 ${h.toFixed(2)} Z")`
+    : `inset(0 ${((1 - p) * 100).toFixed(3)}% 0 0)`
+
+  const handleInset = 20
+  const handleLeftPx = hasGeom ? clamp(x, handleInset, Math.max(handleInset, w - handleInset)) : null
+
   const frameNode = (
     <div
       ref={rootRef}
       style={fittedStyle}
+      data-held={held ? 'true' : undefined}
+      data-compare-split={p.toFixed(4)}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerEnd}
@@ -200,53 +268,65 @@ export default function ImageCompareSlider({
       onDragStart={e => e.preventDefault()}
       onDoubleClick={e => {
         e.stopPropagation()
-        if (pressedHandleRef.current) jumpTo(50)
+        if (pressedHandleRef.current) glideTo(0.5)
       }}
-      className={`wp-compare-frame relative ${fitContainer ? '' : 'w-full'} touch-none overflow-hidden rounded-2xl border select-none cursor-ew-resize ${surfaceClassName} ${className}`}
+      className={`wp-compare-frame relative ${fitContainer ? '' : 'w-full'} overflow-hidden rounded-2xl border cursor-ew-resize ${surfaceClassName} ${className}`}
     >
-      <img src={afterSrc} alt={afterLabel} draggable={false} className="absolute inset-0 h-full w-full object-contain" />
-      <motion.div className="absolute inset-0" style={{ clipPath }}>
-        <img src={beforeSrc} alt={beforeLabel} draggable={false} className="h-full w-full object-contain" />
-      </motion.div>
+      <img
+        src={afterSrc}
+        alt={afterLabel}
+        draggable={false}
+        className="absolute inset-0 h-full w-full object-contain"
+      />
+      <div className="wp-compare-before" style={{ clipPath }}>
+        <img
+          src={beforeSrc}
+          alt={beforeLabel}
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </div>
 
-      <motion.span
-        style={{ opacity: beforeOpacity }}
-        className="pointer-events-none absolute top-3 left-3 rounded-full bg-emerald-600/90 px-2.5 py-1 text-[11px] font-semibold text-white shadow backdrop-blur-md"
-      >
+      <span className="wp-compare-tag wp-compare-tag--left" data-off={p < 0.22 ? 'true' : undefined}>
         {beforeLabel}
-      </motion.span>
-      <motion.span
-        style={{ opacity: afterOpacity }}
-        className="pointer-events-none absolute top-3 right-3 rounded-full bg-black/72 px-2.5 py-1 text-[11px] font-semibold text-white shadow backdrop-blur-md"
-      >
+      </span>
+      <span className="wp-compare-tag wp-compare-tag--right" data-off={p > 0.78 ? 'true' : undefined}>
         {afterLabel}
-      </motion.span>
+      </span>
 
-      <motion.div
-        style={{ left: pivotLeft }}
-        className="pointer-events-none absolute inset-y-0 -translate-x-1/2"
-      >
-        <div className="h-full w-0.5 bg-white/90 shadow-[0_0_8px_rgba(0,0,0,0.65)]" />
-      </motion.div>
+      {hasGeom ? (
+        <svg className="wp-compare-line" width={w} height={h} viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
+          <path d={curvePath} />
+        </svg>
+      ) : null}
 
-      <motion.div
-        ref={handleRef}
-        data-compare-handle=""
-        role="slider"
-        tabIndex={0}
-        aria-label="左右对比滑块"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={percent}
-        onKeyDown={onKeyDown}
-        style={{ left: handleLeft }}
-        animate={{ width: dragging ? 48 : 36, height: dragging ? 32 : 36 }}
-        transition={reduced ? { duration: 0 } : { type: 'spring', stiffness: 450, damping: 28 }}
-        className="pointer-events-auto absolute top-1/2 flex -translate-x-1/2 -translate-y-1/2 items-center justify-center gap-0.5 rounded-full border border-white/35 bg-black/75 text-white shadow-lg backdrop-blur-md outline-none focus-visible:ring-2 focus-visible:ring-primary"
+      <span
+        className="wp-compare-grip"
+        style={{ left: handleLeftPx !== null ? `${handleLeftPx.toFixed(2)}px` : `${(p * 100).toFixed(2)}%` }}
       >
-        <CaretLeft size={13} weight="bold" />
-        <CaretRight size={13} weight="bold" />
-      </motion.div>
+        <span
+          data-compare-handle=""
+          role="slider"
+          tabIndex={0}
+          aria-label="左右对比滑块"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(p * 100)}
+          onKeyDown={onKeyDown}
+          className="wp-compare-knob"
+        >
+          <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
+            <path
+              d="M5 1 1 5l4 4M11 1l4 4-4 4"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </span>
+      </span>
     </div>
   )
 

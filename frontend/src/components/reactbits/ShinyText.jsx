@@ -83,6 +83,7 @@ const ShinyText = ({
     glow: clamp(glow, 0, 1),
     sign: direction === 'right' ? 1 : -1,
     ease: EASINGS[easing] ?? EASINGS.smooth,
+    easingName: easing,
     trigger: TRIGGERS.includes(trigger) ? trigger : 'loop',
     yoyo,
     followPointer,
@@ -120,8 +121,113 @@ const ShinyText = ({
     let clear = null;
     let raf = 0;
     let timer = 0;
+    let waapiAnim = null;
+    let nativeKey = '';
     let last = 0;
     let alive = true;
+
+    const canUseNativeLoop = s =>
+      !reduce &&
+      !s.disabled &&
+      s.trigger === 'loop' &&
+      !s.followPointer &&
+      !s.pauseOnHover &&
+      !s.yoyo &&
+      s.bands === 1 &&
+      s.glow === 0 &&
+      typeof root.animate === 'function';
+
+    const stopNativeLoop = () => {
+      if (waapiAnim) {
+        waapiAnim.onfinish = null;
+        waapiAnim.cancel();
+        waapiAnim = null;
+      }
+      nativeKey = '';
+      root.style.backgroundSize = '';
+      root.style.backgroundPosition = '';
+    };
+
+    const buildStaticSweepGradient = (s, fill) => {
+      const half = s.shineWidth / 6;
+      const core = half * (1 - s.softness);
+      const fade = half - core;
+      const stops = [];
+      for (const side of [-1, 1]) {
+        for (const f of FALLOFF) {
+          const at = 50 + side * (core + fade * (1 - f));
+          const amount = f * f * (3 - 2 * f);
+          stops.push([at, amount]);
+        }
+      }
+      stops.sort((a, b) => a[0] - b[0]);
+      const edge = blend(fill, shine, 0);
+      const list = stops.map(([at, amount]) => `${blend(fill, shine, amount)} ${at.toFixed(2)}%`);
+      return `linear-gradient(${s.angle}deg, ${edge} 0%, ${list.join(', ')}, ${edge} 100%)`;
+    };
+
+    const startNativeLoop = () => {
+      const s = settingsRef.current;
+      const colorKey = `${s.color}|${s.shineColor}`;
+      if (colorKey !== state.colors) {
+        state.colors = colorKey;
+        base = parseColor(s.color);
+        shine = parseColor(s.shineColor);
+        clear = shine ? [shine[0], shine[1], shine[2], 0] : null;
+      }
+      if (!base || !shine) {
+        stopNativeLoop();
+        root.style.backgroundImage = `linear-gradient(${s.color}, ${s.color})`;
+        return;
+      }
+      const nextKey = `${colorKey}|${s.angle}|${s.shineWidth}|${s.softness}|${s.speed}|${s.delay}|${s.sign}|${s.easingName}`;
+      if (nextKey === nativeKey && (waapiAnim || timer)) return;
+      window.clearTimeout(timer);
+      timer = 0;
+      if (waapiAnim) {
+        waapiAnim.onfinish = null;
+        waapiAnim.cancel();
+        waapiAnim = null;
+      }
+      nativeKey = nextKey;
+      const fromPos = s.sign > 0 ? '100% 0%' : '0% 0%';
+      const toPos = s.sign > 0 ? '0% 0%' : '100% 0%';
+      const cssEase =
+        s.easingName === 'linear'
+          ? 'linear'
+          : s.easingName === 'snappy'
+            ? 'cubic-bezier(0.83, 0, 0.17, 1)'
+            : 'ease-in-out';
+      root.style.backgroundImage = buildStaticSweepGradient(s, base);
+      root.style.backgroundSize = '300% 100%';
+      root.style.backgroundPosition = fromPos;
+      if (glowRef.current) glowRef.current.style.backgroundImage = 'none';
+      if (!state.visible) return;
+
+      const runPass = () => {
+        if (!alive || !state.visible || nativeKey !== nextKey) return;
+        waapiAnim = root.animate(
+          [{ backgroundPosition: fromPos }, { backgroundPosition: toPos }],
+          {
+            duration: Math.max(100, s.speed * 1000),
+            easing: cssEase,
+            iterations: s.delay <= 0 ? Infinity : 1,
+            fill: 'forwards',
+          },
+        );
+        if (s.delay > 0) {
+          waapiAnim.onfinish = () => {
+            waapiAnim = null;
+            if (!alive || !state.visible || nativeKey !== nextKey) return;
+            timer = window.setTimeout(() => {
+              timer = 0;
+              runPass();
+            }, s.delay * 1000);
+          };
+        }
+      };
+      runPass();
+    };
 
     const extent = () => {
       const s = settingsRef.current;
@@ -189,7 +295,18 @@ const ShinyText = ({
     };
 
     const wake = () => {
-      if (raf || !alive) return;
+      if (!alive) return;
+      const s = settingsRef.current;
+      if (canUseNativeLoop(s)) {
+        if (raf) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+        }
+        startNativeLoop();
+        return;
+      }
+      if (waapiAnim || nativeKey) stopNativeLoop();
+      if (raf) return;
       window.clearTimeout(timer);
       timer = 0;
       last = performance.now();
@@ -305,7 +422,16 @@ const ShinyText = ({
       const visible = entries.some(item => item.isIntersecting);
       state.visible = visible;
       const s = settingsRef.current;
-      if (!visible) return;
+      if (!visible) {
+        if (waapiAnim) {
+          waapiAnim.onfinish = null;
+          waapiAnim.cancel();
+          waapiAnim = null;
+        }
+        window.clearTimeout(timer);
+        timer = 0;
+        return;
+      }
       if (s.trigger === 'view' && !state.seen && !reduce && !s.disabled) {
         state.seen = true;
         sweep(entry(), exit(), performance.now());
@@ -320,6 +446,11 @@ const ShinyText = ({
 
     syncRef.current = () => {
       const s = settingsRef.current;
+      if (canUseNativeLoop(s)) {
+        wake();
+        return;
+      }
+      if (waapiAnim || nativeKey) stopNativeLoop();
       if (s.disabled) {
         state.pos = null;
         state.phase = 'idle';
@@ -330,12 +461,17 @@ const ShinyText = ({
       draw();
       wake();
     };
-    draw();
-    wake();
+    if (canUseNativeLoop(settingsRef.current)) {
+      startNativeLoop();
+    } else {
+      draw();
+      wake();
+    }
 
     return () => {
       alive = false;
       cancelAnimationFrame(raf);
+      stopNativeLoop();
       window.clearTimeout(timer);
       observer.disconnect();
       root.removeEventListener('pointerenter', onEnter);

@@ -21,6 +21,7 @@ import {
 } from '@phosphor-icons/react'
 import AnimatedPillGroup from './ui/AnimatedPillGroup.jsx'
 import ImageCompareSlider from './ui/ImageCompareSlider.jsx'
+import LiquidToggle from './ui/LiquidToggle.jsx'
 import RulerSlider from './ui/RulerSlider.jsx'
 import { ANIMATED_MODAL_BACKDROP_STYLE, getAnimatedBackdropMotion, getAnimatedModalMotion } from '../utils/animatedModalMotion.js'
 
@@ -68,6 +69,7 @@ export default function SceneLayerStudioDialog({
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const [compareMode, setCompareMode] = useState(false)
   const panRef = useRef(null)
+  const panImgRef = useRef(null)
   const stageRef = useRef(null)
   const previewTimerRef = useRef(null)
   const initializedForRef = useRef(null)
@@ -246,7 +248,7 @@ export default function SceneLayerStudioDialog({
           <motion.div
             role="dialog"
             aria-modal="true"
-            aria-label="2D 壁纸透视拆解台"
+            aria-label="2D 壁纸图层拆解"
             className="flex h-[88vh] w-full max-w-6xl flex-col overflow-hidden rounded-[22px] border border-base-300 bg-base-100 text-base-content shadow-2xl"
             {...panelMotion}
           >
@@ -257,7 +259,7 @@ export default function SceneLayerStudioDialog({
             </div>
             <div className="min-w-0">
               <h2 className="truncate text-base font-semibold tracking-tight">
-                透视拆解台 · {state?.title || '正在解析图层'}
+                图层拆解 · {state?.title || '正在解析图层'}
               </h2>
               <p className="text-xs text-base-content/60">
                 {manifest
@@ -287,7 +289,7 @@ export default function SceneLayerStudioDialog({
             <button
               type="button"
               className="btn btn-ghost btn-sm h-8 w-8 min-w-0 px-0"
-              aria-label="关闭透视拆解台"
+              aria-label="关闭图层拆解"
               onClick={onClose}
             >
               <X size={16} weight="bold" />
@@ -309,15 +311,19 @@ export default function SceneLayerStudioDialog({
               } catch {
                 // ignore
               }
-              panRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, startX: pan.x, startY: pan.y }
+              panRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, startX: pan.x, startY: pan.y, curX: pan.x, curY: pan.y, moved: false }
             }}
             onPointerMove={event => {
               const drag = panRef.current
               if (!drag || drag.pointerId !== event.pointerId) return
-              setPan({
-                x: drag.startX + (event.clientX - drag.x),
-                y: drag.startY + (event.clientY - drag.y),
-              })
+              const nextX = drag.startX + (event.clientX - drag.x)
+              const nextY = drag.startY + (event.clientY - drag.y)
+              drag.curX = nextX
+              drag.curY = nextY
+              drag.moved = true
+              if (panImgRef.current) {
+                panImgRef.current.style.transform = `translate3d(${nextX}px, ${nextY}px, 0) scale(${zoom})`
+              }
             }}
             onPointerUp={event => {
               const drag = panRef.current
@@ -329,9 +335,20 @@ export default function SceneLayerStudioDialog({
                 }
               }
               panRef.current = null
+              if (drag?.moved) {
+                setPan({ x: drag.curX, y: drag.curY })
+              }
             }}
-            onPointerCancel={() => { panRef.current = null }}
-            onLostPointerCapture={() => { panRef.current = null }}
+            onPointerCancel={() => {
+              const drag = panRef.current
+              panRef.current = null
+              if (drag?.moved) setPan({ x: drag.curX, y: drag.curY })
+            }}
+            onLostPointerCapture={() => {
+              const drag = panRef.current
+              panRef.current = null
+              if (drag?.moved) setPan({ x: drag.curX, y: drag.curY })
+            }}
             onDoubleClick={() => {
               if (zoom > 1) {
                 setZoom(1)
@@ -355,6 +372,7 @@ export default function SceneLayerStudioDialog({
               </div>
             ) : state?.previewUrl ? (
               <img
+                ref={panImgRef}
                 src={state.previewUrl}
                 alt={state.title || '图层预览'}
                 draggable={false}
@@ -593,15 +611,15 @@ export default function SceneLayerStudioDialog({
         </div>
 
         <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-base-300/70 bg-base-100 px-6 py-3.5">
-          <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-base-content/80">
-            <input
-              type="checkbox"
-              className="checkbox checkbox-xs checkbox-primary"
+          <div className="flex items-center gap-2.5 text-xs font-medium text-base-content/80">
+            <LiquidToggle
+              size="sm"
               checked={trimBounds}
-              onChange={event => setTrimBounds(event.target.checked)}
+              ariaLabel="导出透明立绘时自动裁切周围空白"
+              onChange={setTrimBounds}
             />
             <span>导出透明立绘时自动裁切周围空白</span>
-          </label>
+          </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <button

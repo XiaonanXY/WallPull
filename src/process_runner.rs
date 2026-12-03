@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -36,6 +36,7 @@ fn global_child_job() -> Option<HANDLE> {
         )
         .is_err()
         {
+            let _ = CloseHandle(job);
             return None;
         }
         Some(job.0 as usize)
@@ -43,7 +44,7 @@ fn global_child_job() -> Option<HANDLE> {
     raw.map(|ptr| HANDLE(ptr as *mut std::ffi::c_void))
 }
 
-fn assign_child_to_job(child: &Child) {
+pub(crate) fn assign_child_to_job(child: &Child) {
     if let Some(job) = global_child_job() {
         let proc_handle = HANDLE(child.as_raw_handle() as *mut std::ffi::c_void);
         unsafe {
@@ -125,6 +126,7 @@ where
         };
         let reader = BufReader::new(pipe);
         let mut current = FfmpegProgressTick::default();
+        let mut saw_out_time_us = false;
         for line_res in reader.lines() {
             let Ok(line) = line_res else {
                 break;
@@ -135,14 +137,15 @@ where
                     "out_time_us" => {
                         if let Ok(us) = val.trim().parse::<f64>() {
                             current.out_time_secs = (us / 1_000_000.0).max(0.0);
+                            saw_out_time_us = true;
                         }
                     }
-                    "out_time_ms" if current.out_time_secs <= 0.0 => {
+                    "out_time_ms" if !saw_out_time_us => {
                         if let Ok(us) = val.trim().parse::<f64>() {
                             current.out_time_secs = (us / 1_000_000.0).max(0.0);
                         }
                     }
-                    "out_time" if current.out_time_secs <= 0.0 => {
+                    "out_time" if !saw_out_time_us => {
                         if let Some(secs) = parse_out_time_hms(val) {
                             current.out_time_secs = secs;
                         }
@@ -164,6 +167,7 @@ where
                     }
                     "progress" => {
                         let _ = tx.send(current);
+                        saw_out_time_us = false;
                         if val.trim() == "end" {
                             break;
                         }
@@ -268,7 +272,7 @@ pub fn run_status(
         if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("操作已取消。".to_string());
+            return Err(CANCELLED_ERR.to_string());
         }
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status.success()),
@@ -318,17 +322,18 @@ pub fn run_output(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
+    const MAX_CAPTURE_BYTES: u64 = 4 * 1024 * 1024;
     let out_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
+        if let Some(r) = stdout_pipe {
+            let _ = r.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
         }
         buf
     });
     let err_thread = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
+        if let Some(r) = stderr_pipe {
+            let _ = r.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
         }
         buf
     });
@@ -340,7 +345,7 @@ pub fn run_output(
             let _ = child.wait();
             let _ = out_thread.join();
             let _ = err_thread.join();
-            return Err("操作已取消。".to_string());
+            return Err(CANCELLED_ERR.to_string());
         }
         match child.try_wait() {
             Ok(Some(st)) => break st,

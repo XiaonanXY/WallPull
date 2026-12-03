@@ -1,5 +1,5 @@
 use image::codecs::png::PngEncoder;
-use image::{ColorType, ImageEncoder};
+use image::{ColorType, DynamicImage, ImageDecoder, ImageEncoder};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -49,12 +49,12 @@ pub fn copy_media_to_clipboard(target_path: &Path, is_image: bool) -> Result<(),
     let full_path =
         std::path::absolute(target_path).unwrap_or_else(|_| target_path.to_path_buf());
 
-    let hdrop = build_cf_hdrop(&full_path)?;
     let image_payload = if is_image {
         Some(prepare_image_clipboard_buffers(&full_path)?)
     } else {
         None
     };
+    let hdrop = build_cf_hdrop(&full_path)?;
 
     unsafe {
         if OpenClipboard(None).is_err() {
@@ -146,10 +146,16 @@ fn prepare_image_clipboard_buffers(path: &Path) -> Result<(Vec<u8>, Vec<u8>), St
         .map_err(|e| format!("无法打开剪贴板图片文件：{e}"))?
         .with_guessed_format()
         .map_err(|e| format!("无法识别剪贴板图片格式：{e}"))?;
-    let rgba_img = reader
-        .decode()
-        .map_err(|e| format!("无法解码图片到剪贴板：{e}"))?
-        .to_rgba8();
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("无法初始化图片解码器：{e}"))?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut dyn_img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("无法解码图片到剪贴板：{e}"))?;
+    dyn_img.apply_orientation(orientation);
+    let rgba_img = dyn_img.to_rgba8();
     let w = rgba_img.width();
     let h = rgba_img.height();
 

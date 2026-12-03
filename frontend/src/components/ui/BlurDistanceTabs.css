@@ -1,0 +1,90 @@
+/* BlurDistanceTabs — vaunblu "Blur that scales with distance" segmented switcher.
+ * All theme colors inherit from nearest [data-theme] CSS custom properties so theme-ripple
+ * clones NEVER leak dark-mode ancestor selectors into Light waves (or vice versa). */
+
+.blur-dist-tabs {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  padding: 3px;
+  border-radius: 9999px;
+  background: var(--wp-blur-tabs-bg, color-mix(in oklab, var(--color-base-200) 88%, transparent));
+  border: 1px solid var(--wp-blur-tabs-border, color-mix(in oklab, var(--color-base-300) 72%, transparent));
+  box-shadow: var(--wp-blur-tabs-inset, inset 0 1px 2px rgba(15, 23, 42, 0.05));
+  user-select: none;
+  isolation: isolate;
+}
+
+.blur-dist-tabs__pill {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  border-radius: 9999px;
+  background: var(--wp-blur-tabs-pill-bg, var(--color-base-100));
+  box-shadow: var(
+    --wp-blur-tabs-pill-shadow,
+    0 1px 3px rgba(15, 23, 42, 0.12),
+    0 0 0 0.5px color-mix(in oklab, var(--color-base-content) 7%, transparent)
+  );
+  pointer-events: none;
+  will-change: transform, width, filter;
+  z-index: 0;
+  opacity: 0;
+}
+
+.blur-dist-tabs__tab {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  font-size: 13px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.blur-dist-tabs__tab:focus-visible {
+  outline: 2px solid color-mix(in oklab, var(--color-primary) 70%, transparent);
+  outline-offset: -1px;
+}
+
+.blur-dist-tabs__label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.blur-dist-tabs__label--muted {
+  font-weight: 500;
+  color: color-mix(in oklab, var(--color-base-content) 60%, transparent);
+  transition: color 140ms ease;
+}
+
+.blur-dist-tabs__tab:hover .blur-dist-tabs__label--muted {
+  color: color-mix(in oklab, var(--color-base-content) 82%, transparent);
+}
+
+.blur-dist-tabs__label--active {
+  position: absolute;
+  inset: 0;
+  font-weight: 600;
+  color: var(--color-base-content);
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .blur-dist-tabs__pill {
+    filter: none !important;
+  }
+}

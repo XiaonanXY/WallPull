@@ -507,6 +507,7 @@ WallPull/
 - **Windows 桌面内核（Rust）**：`windows-rs`、`webview2-com`、`include_dir`、`image`、`lewton`、`rayon`、`serde`、`rustls`、`ureq`、`rfd`
 - **前端与视觉交互**：React 19、Vite、Tailwind CSS v4、DaisyUI 5、Motion、Appica UI、[React Bits](https://github.com/DavidHDev/react-bits) 交互组件灵感、Phosphor Icons、Hugeicons、MiSans 字体
 - **iPad 原生随身端（Apple）**：Swift 5、SwiftUI、UIKit、AVFoundation、CoreGraphics、ImageIO、CryptoKit、XcodeGen
+- **2D 场景渲染引擎致谢**：Windows 端内置 2D 场景壁纸实时动态渲染基于开源项目 **[Apolline Scene](https://github.com/Pisosenie/apolline-scene)**（MIT / Apache-2.0）进行本地集成与适配改造，相关源码归属与许可声明已完整保留于 `vendor/apolline-scene/`。
 - **跨端传输协议致谢**：双端局域网发现与两阶段文件传输模型的设计灵感参考并致敬开源项目 **[LocalSend](https://github.com/localsend/localsend)**（Apache-2.0，[LocalSend Protocol v2](https://github.com/localsend/protocol)），由 Rust 与 Swift 原生独立实现并运行于 WallPull 专属隔离频段，与原版 LocalSend 互不干扰。
 
 ---

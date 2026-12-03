@@ -45,6 +45,9 @@ fn default_true() -> bool {
 fn default_card_mode() -> String {
     "tilt".to_string()
 }
+fn default_card_drag_mode() -> String {
+    "spline".to_string()
+}
 fn default_spark_size() -> i64 {
     100
 }
@@ -86,6 +89,10 @@ pub struct TrustedLanPeer {
     pub alias: String,
     pub incoming_token: String,
     pub outgoing_token: String,
+    #[serde(default)]
+    pub last_ip: String,
+    #[serde(default)]
+    pub last_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +112,8 @@ pub struct AppSettings {
     pub hover_video_preview: bool,
     #[serde(default = "default_card_mode")]
     pub card_mode: String,
+    #[serde(default = "default_card_drag_mode")]
+    pub card_drag_mode: String,
     #[serde(default = "default_spark_size")]
     pub spark_size_percent: i64,
     #[serde(default = "default_spark_color")]
@@ -147,6 +156,8 @@ pub struct AppSettings {
     pub localsend_trusted_peers: Vec<TrustedLanPeer>,
     #[serde(default)]
     pub custom_ffmpeg_path: Option<String>,
+    #[serde(default)]
+    pub custom_cache_directory: Option<String>,
     #[serde(default = "default_gallery_card_layout")]
     pub gallery_card_layout: String,
 }
@@ -161,6 +172,7 @@ impl Default for AppSettings {
             high_quality_video_previews: true,
             hover_video_preview: true,
             card_mode: default_card_mode(),
+            card_drag_mode: default_card_drag_mode(),
             spark_size_percent: default_spark_size(),
             spark_color: default_spark_color(),
             selection_border_mode: default_selection_border_mode(),
@@ -182,6 +194,7 @@ impl Default for AppSettings {
             localsend_pair_pin: String::new(),
             localsend_trusted_peers: Vec::new(),
             custom_ffmpeg_path: None,
+            custom_cache_directory: None,
             gallery_card_layout: default_gallery_card_layout(),
         }
     }
@@ -286,6 +299,8 @@ pub struct WallpaperScanEntry {
     pub message: String,
     #[serde(default)]
     pub item_count: usize,
+    #[serde(default)]
+    pub workshop_directory: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,6 +416,7 @@ pub struct WorkshopExtraMetadata {
 #[derive(Debug, Clone, Default)]
 pub struct ItemPrecomputedMeta {
     pub has_scene_layers: bool,
+    pub can_run_original: bool,
     pub is_archived_offline: bool,
     pub extra: WorkshopExtraMetadata,
 }
@@ -444,6 +460,7 @@ pub struct WallpaperPayloadItem {
     pub has_audio: bool,
     pub has_preview: bool,
     pub has_scene_layers: bool,
+    pub can_run_original: bool,
     pub asset_count: usize,
     pub content_rating: String,
     pub tags: Vec<String>,

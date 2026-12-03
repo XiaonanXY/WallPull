@@ -128,52 +128,57 @@ where
                 .then_with(|| b.item.folder_size.cmp(&a.item.folder_size))
         });
 
-        let anchor = cluster[0];
-        let direct_cluster: Vec<&VisualFingerprint<'_>> = std::iter::once(anchor)
-            .chain(
-                cluster[1..]
-                    .iter()
-                    .copied()
-                    .filter(|cur| is_match(anchor, cur, &mut full_hash_cache)),
-            )
-            .collect();
-        if direct_cluster.len() < 2 {
-            continue;
-        }
-
-        let mut members = Vec::with_capacity(direct_cluster.len());
-        let mut group_reclaimable = 0i64;
-
-        for (i, cur) in direct_cluster.iter().enumerate() {
-            let Some(payload_item) = build_payload(cur.item) else {
-                continue;
-            };
-            let (sim, reason) = if i == 0 {
-                (100, "最高规格 · 推荐保留".to_string())
-            } else {
-                let reclaim = if cur.item.folder_size > 0 {
-                    cur.item.folder_size
+        let mut remaining = cluster;
+        while remaining.len() >= 2 {
+            let anchor = remaining[0];
+            let mut direct_cluster = vec![anchor];
+            let mut next_remaining = Vec::new();
+            for cur in remaining.into_iter().skip(1) {
+                if is_match(anchor, cur, &mut full_hash_cache) {
+                    direct_cluster.push(cur);
                 } else {
-                    cur.item.file_size
-                };
-                group_reclaimable += reclaim;
-                describe_match(anchor, cur, &mut full_hash_cache)
-            };
-            members.push(DuplicateGroupMemberPayload {
-                item: payload_item,
-                recommended_keep: i == 0,
-                similarity_percent: sim,
-                match_reason: reason,
-            });
-        }
+                    next_remaining.push(cur);
+                }
+            }
+            remaining = next_remaining;
+            if direct_cluster.len() < 2 {
+                continue;
+            }
 
-        if members.len() >= 2 {
-            total_reclaimable += group_reclaimable;
-            groups.push(DuplicateGroupPayload {
-                group_id: format!("dup-{}", anchor.item.workshop_id),
-                reclaimable_bytes: group_reclaimable,
-                members,
-            });
+            let mut members = Vec::with_capacity(direct_cluster.len());
+            let mut group_reclaimable = 0i64;
+
+            for (i, cur) in direct_cluster.iter().enumerate() {
+                let Some(payload_item) = build_payload(cur.item) else {
+                    continue;
+                };
+                let (sim, reason) = if i == 0 {
+                    (100, "最高规格 · 推荐保留".to_string())
+                } else {
+                    let reclaim = if cur.item.folder_size > 0 {
+                        cur.item.folder_size
+                    } else {
+                        cur.item.file_size
+                    };
+                    group_reclaimable += reclaim;
+                    describe_match(anchor, cur, &mut full_hash_cache)
+                };
+                members.push(DuplicateGroupMemberPayload {
+                    item: payload_item,
+                    recommended_keep: i == 0,
+                    similarity_percent: sim,
+                    match_reason: reason,
+                });
+            }
+
+            if members.len() >= 2 {
+                total_reclaimable += group_reclaimable;
+                groups.push(DuplicateGroupPayload {
+                    group_id: format!("dup-{}", anchor.item.workshop_id),
+                    reclaimable_bytes: group_reclaimable,
+                    members,
+                });
+            }
         }
     }
 
@@ -470,14 +475,14 @@ fn try_full_sha256(path: &Path) -> Option<String> {
 }
 
 fn try_prefix_digest(path: &Path) -> Option<String> {
-    let mut f = File::open(path).ok()?;
-    let mut buf = vec![0u8; 65536];
-    let n = f.read(&mut buf).ok()?;
-    if n == 0 {
+    let f = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(65536);
+    f.take(65536).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
         return None;
     }
     let mut hasher = Sha256::new();
-    hasher.update(&buf[..n]);
+    hasher.update(&buf);
     Some(hex::encode_upper(hasher.finalize()))
 }
 
@@ -563,6 +568,7 @@ mod tests {
                 has_audio: false,
                 has_preview: false,
                 has_scene_layers: false,
+                can_run_original: false,
                 asset_count: 1,
                 content_rating: "Everyone".to_string(),
                 tags: Vec::new(),
@@ -633,6 +639,7 @@ mod tests {
                 has_audio: false,
                 has_preview: false,
                 has_scene_layers: false,
+                can_run_original: false,
                 asset_count: 1,
                 content_rating: "Everyone".to_string(),
                 tags: Vec::new(),
@@ -645,5 +652,50 @@ mod tests {
         assert_eq!(res.groups.len(), 1);
         let ids: Vec<&str> = res.groups[0].members.iter().map(|m| m.item.id.as_str()).collect();
         assert_eq!(ids, vec!["A", "B"]);
+
+        // Adding D matching C (far from A) must preserve both [A, B] and [C, D] instead of dropping C & D
+        let items_with_d = vec![
+            make_fp("A", "3840 × 2160", 0b00_0000_0000, 0),
+            make_fp("B", "2560 × 1440", 0b00_0011_1111, 0),
+            make_fp("C", "1920 × 1080", 0b11_1111_1111, 0),
+            make_fp("D", "1280 × 720", 0b11_1111_1110, 0),
+        ];
+        let res2 = analyze_duplicates(&items_with_d, |w| {
+            Some(WallpaperPayloadItem {
+                id: w.id.clone(),
+                workshop_id: w.workshop_id.clone(),
+                title: w.title.clone(),
+                item_type: w.item_type.clone(),
+                original_type: w.original_type.clone(),
+                preview_url: None,
+                preview_video_url: None,
+                media_url: String::new(),
+                asset_urls: Vec::new(),
+                resolution: w.resolution.clone(),
+                duration: None,
+                file_size: w.file_size,
+                folder_size: w.folder_size,
+                audio_tracks: Vec::new(),
+                has_audio: false,
+                has_preview: false,
+                has_scene_layers: false,
+                can_run_original: false,
+                asset_count: 1,
+                content_rating: "Everyone".to_string(),
+                tags: Vec::new(),
+                customizable_count: 0,
+                is_archived_offline: false,
+                is_slimmable_mp4: false,
+                color_bucket: w.color_bucket.clone(),
+            })
+        });
+        assert_eq!(res2.groups.len(), 2);
+        let mut group_sets: Vec<Vec<&str>> = res2
+            .groups
+            .iter()
+            .map(|g| g.members.iter().map(|m| m.item.id.as_str()).collect())
+            .collect();
+        group_sets.sort();
+        assert_eq!(group_sets, vec![vec!["A", "B"], vec!["C", "D"]]);
     }
 }

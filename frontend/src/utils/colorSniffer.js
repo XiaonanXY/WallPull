@@ -1,27 +1,15 @@
+const MAX_CONCURRENT_SNIFFS = 4
 const colorCache = new Map()
 const pending = new Set()
 
 let scratchCanvas = null
 let scratchCtx = null
-let notifyTimer = null
 let activeRunGeneration = 0
 
 export function resetColorCache() {
   activeRunGeneration += 1
   colorCache.clear()
   pending.clear()
-  if (notifyTimer) {
-    globalThis.clearTimeout(notifyTimer)
-    notifyTimer = null
-  }
-}
-
-function scheduleColorUpdate(onUpdated) {
-  if (!onUpdated || notifyTimer) return
-  notifyTimer = globalThis.setTimeout(() => {
-    notifyTimer = null
-    onUpdated()
-  }, 180)
 }
 
 function getScratchContext() {
@@ -145,84 +133,97 @@ export function sniffWallpaperColors(items, onUpdated) {
   onUpdated?.({ indexed: doneCount, total, running: true })
 
   let index = 0
+  let inFlight = 0
+  let runNotifyTimer = null
   const isActive = () => !disposed && activeRunGeneration === gen
 
-  const scheduleNext = fn => {
-    if (typeof globalThis.requestIdleCallback === 'function') {
-      idleHandle = globalThis.requestIdleCallback(fn, { timeout: 800 })
-    } else {
-      timeoutHandle = globalThis.setTimeout(fn, 48)
+  const emitProgress = immediate => {
+    if (!onUpdated || !isActive()) return
+    const fire = () => {
+      runNotifyTimer = null
+      if (!isActive()) return
+      onUpdated({
+        indexed: Math.min(total, doneCount),
+        total,
+        running: inRunPending.size > 0 || index < queue.length,
+      })
+    }
+    if (immediate) {
+      if (runNotifyTimer) {
+        globalThis.clearTimeout(runNotifyTimer)
+        runNotifyTimer = null
+      }
+      fire()
+      return
+    }
+    if (!runNotifyTimer) {
+      runNotifyTimer = globalThis.setTimeout(fire, 180)
     }
   }
 
-  const step = () => {
+  const schedulePump = () => {
+    if (idleHandle || timeoutHandle || !isActive()) return
+    if (typeof globalThis.requestIdleCallback === 'function') {
+      idleHandle = globalThis.requestIdleCallback(pump, { timeout: 600 })
+    } else {
+      timeoutHandle = globalThis.setTimeout(pump, 32)
+    }
+  }
+
+  const pump = () => {
     idleHandle = null
     timeoutHandle = null
     if (!isActive()) return
 
-    const batch = queue.slice(index, index + 6)
-    index += 6
-
-    for (const entry of batch) {
-      const { item, url } = entry
+    while (inFlight < MAX_CONCURRENT_SNIFFS && index < queue.length) {
+      const { item, url } = queue[index++]
       pending.add(item.id)
       inRunPending.add(item.id)
+      inFlight += 1
       const img = new Image()
       img.crossOrigin = 'anonymous'
       img.decoding = 'async'
-      img.onload = () => {
+      const finish = ok => {
         pending.delete(item.id)
         inRunPending.delete(item.id)
+        inFlight -= 1
         if (!isActive()) return
-        try {
-          const ctx = getScratchContext()
-          if (ctx) {
-            ctx.clearRect(0, 0, 16, 16)
-            ctx.drawImage(img, 0, 0, 16, 16)
-            const pixels = ctx.getImageData(0, 0, 16, 16).data
-            colorCache.set(item.id, classifyRgbPixels(pixels))
+        if (ok) {
+          try {
+            const ctx = getScratchContext()
+            if (ctx) {
+              ctx.clearRect(0, 0, 16, 16)
+              ctx.drawImage(img, 0, 0, 16, 16)
+              const pixels = ctx.getImageData(0, 0, 16, 16).data
+              colorCache.set(item.id, classifyRgbPixels(pixels))
+            }
+          } catch {
+            // Cross-origin fallback ignored silently
           }
-        } catch {
-          // Cross-origin fallback ignored silently
         }
         doneCount += 1
-        scheduleColorUpdate(() => {
-          if (!isActive()) return
-          onUpdated?.({
-            indexed: Math.min(total, doneCount),
-            total,
-            running: inRunPending.size > 0 || index < queue.length,
-          })
-        })
+        const allDone = inRunPending.size === 0 && index >= queue.length
+        emitProgress(allDone)
+        if (index < queue.length) {
+          schedulePump()
+        }
       }
-      img.onerror = () => {
-        pending.delete(item.id)
-        inRunPending.delete(item.id)
-        if (!isActive()) return
-        doneCount += 1
-        scheduleColorUpdate(() => {
-          if (!isActive()) return
-          onUpdated?.({
-            indexed: Math.min(total, doneCount),
-            total,
-            running: inRunPending.size > 0 || index < queue.length,
-          })
-        })
-      }
+      img.onload = () => finish(true)
+      img.onerror = () => finish(false)
       img.src = url
-    }
-
-    if (index < queue.length && isActive()) {
-      scheduleNext(step)
     }
   }
 
-  scheduleNext(step)
+  schedulePump()
 
   return () => {
     disposed = true
     for (const id of inRunPending) pending.delete(id)
     inRunPending.clear()
+    if (runNotifyTimer) {
+      globalThis.clearTimeout(runNotifyTimer)
+      runNotifyTimer = null
+    }
     if (idleHandle && typeof globalThis.cancelIdleCallback === 'function') {
       globalThis.cancelIdleCallback(idleHandle)
     }
