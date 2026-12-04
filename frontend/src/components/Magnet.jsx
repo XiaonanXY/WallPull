@@ -1,4 +1,5 @@
 import { useRef } from 'react'
+import { prefersReducedMotion } from '../appConfig.js'
 
 export default function Magnet({
   children,
@@ -12,17 +13,19 @@ export default function Magnet({
 }) {
   const wrapperRef = useRef(null)
   const innerRef = useRef(null)
+  const rectRef = useRef(null)
 
   const reset = () => {
+    rectRef.current = null
     if (!innerRef.current) return
     innerRef.current.style.transition = inactiveTransition
     innerRef.current.style.transform = 'translate(0px, 0px)'
   }
 
-  const move = event => {
-    if (disabled || !wrapperRef.current || !innerRef.current) return
-    if (globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
-    const rect = wrapperRef.current.getBoundingClientRect()
+  const move = (event, refresh = false) => {
+    if (disabled || !wrapperRef.current || !innerRef.current || prefersReducedMotion()) return
+    if (refresh || !rectRef.current) rectRef.current = wrapperRef.current.getBoundingClientRect()
+    const rect = rectRef.current
     const offsetX = (event.clientX - (rect.left + rect.width / 2)) / magnetStrength
     const offsetY = (event.clientY - (rect.top + rect.height / 2)) / magnetStrength
     innerRef.current.style.transition = activeTransition
@@ -33,7 +36,8 @@ export default function Magnet({
     <div
       ref={wrapperRef}
       className={wrapperClassName}
-      onPointerMove={move}
+      onPointerEnter={e => move(e, true)}
+      onPointerMove={e => move(e, false)}
       onPointerLeave={reset}
       style={{ position: 'relative', display: 'inline-block' }}
       {...props}

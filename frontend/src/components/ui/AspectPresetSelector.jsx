@@ -1,6 +1,4 @@
 import { useRef } from 'react'
-import './AspectPresetSelector.css'
-
 /**
  * Computes constant-area proportional SVG rectangle geometry inside an 18x18 viewBox
  * (Bencho Aspect principle: each mark IS the real aspect ratio, equal visual area).

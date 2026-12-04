@@ -16,14 +16,16 @@ export default function CrispColorSwatches({
   onSelect,
   onHoverItem,
 }) {
+  const selectedIdx = items.findIndex(it => String(value || '').toLowerCase() === String(it.value || '').toLowerCase())
+
   return (
     <div
       role="radiogroup"
       aria-label={ariaLabel}
       className={`flex flex-wrap items-center gap-2.5 ${className}`}
     >
-      {items.map(item => {
-        const selected = String(value || '').toLowerCase() === String(item.value || '').toLowerCase()
+      {items.map((item, idx) => {
+        const selected = idx === selectedIdx
         const lum = parseHexLuminance(item.color)
         const baseEdgeShadow = lum > 185
           ? 'inset 0 0 0 1px rgba(15, 23, 42, 0.16)'
@@ -42,7 +44,6 @@ export default function CrispColorSwatches({
             role="radio"
             aria-checked={selected}
             aria-label={item.label || item.color}
-            data-wp-ripple-trigger="true"
             onClick={event => onSelect?.(item.value, item, event.currentTarget)}
             onMouseEnter={() => onHoverItem?.(item.value)}
             onMouseLeave={() => onHoverItem?.(null)}
@@ -52,7 +53,7 @@ export default function CrispColorSwatches({
               backgroundColor: item.color,
               boxShadow,
             }}
-            className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full border-0 p-0 transition-transform duration-150 hover:scale-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+            className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full border-0 p-0 transition-transform duration-150 hover:scale-110"
           />
         )
       })}

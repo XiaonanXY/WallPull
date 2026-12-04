@@ -1,94 +1,16 @@
 import { flushSync } from 'react-dom'
-import { readableAccentInk, readableTextColor } from '../appConfig.js'
+import { applyAccentCssVars, clamp, prefersReducedMotion } from '../appConfig.js'
 
-/**
- * Pure GPU-composited multi-wave Lake Ripple theme & accent transition for Windows WebView2:
- * - Zero `document.startViewTransition()` (never swallows rapid clicks, never freezes <video>).
- * - Zero React re-renders while waves are expanding (commits once when the final wave settles).
- * - Zero `anim.cancel()` mid-session (prevents 1-frame compositor fallback flashes when older waves finish).
- * - Zero global outside-click teardown (prevents rapid click jitter around the icon from snapping waves).
- * - `.wp-ripple-root` preserves exact `100% x 100%` viewport sizing so footer/pagination never shifts.
- * - Rounded `15.5px` SVG cutouts keep visible, unoccluded videos and live scene canvases animating.
- */
-const DEFAULT_RIPPLE_DURATION_MS = 640
-const RIPPLE_EASING = 'cubic-bezier(0.28, 0.08, 0.22, 1)'
-const MAX_ACTIVE_WAVES = 2
-
+const RIPPLE_EASING = 'cubic-bezier(0.22, 0.08, 0.2, 1)'
+const ICON_SPIN_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)'
+const DEFAULT_RIPPLE_DURATION = 860
 const activeWaves = []
-let overlayContainer = null
-let sessionTemplate = null
-let sessionBaseMode = null
-let sessionBaseSparkColor = null
-let reactCommittedMode = null
-let reactCommittedSparkColor = null
-let trackedTargetMode = null
-let trackedSparkColor = null
-let latestCommitFn = null
+let overlayEl = null
+let sessionTpl = null
+let baseMode = null, baseSpark = null, reactMode = null, reactSpark = null, trackedMode = null, trackedSpark = null, commitFn = null
 
-function getWordmarkMirrors() {
-  if (!globalThis.__wpTechTextMirrors) {
-    globalThis.__wpTechTextMirrors = new Set()
-  }
-  return globalThis.__wpTechTextMirrors
-}
-
-function registerWordmarkMirror(canvas, targetMode, sparkColor) {
-  if (!canvas) return null
-  const entry = {
-    canvas,
-    ink: targetMode === 'dark' ? '#f4f4f8' : '#18181b',
-    accent: sparkColor || '#7c3aed',
-  }
-  getWordmarkMirrors().add(entry)
-  return entry
-}
-
-function unregisterWordmarkMirror(entry) {
-  if (!entry || !globalThis.__wpTechTextMirrors) return
-  globalThis.__wpTechTextMirrors.delete(entry)
-}
-
-export function isThemeRippleActive() {
-  return activeWaves.length > 0
-}
-
-export function getEffectiveThemeTarget(fallbackMode = 'light') {
-  if (trackedTargetMode) {
-    return trackedTargetMode
-  }
-  return fallbackMode === 'dark' ? 'dark' : 'light'
-}
-
-export function flushThemeRippleSession() {
-  if (activeWaves.length > 0) {
-    finalizeRippleSession()
-  }
-}
-
-function applyAccentCssVars(targetEl, isDark, sparkColor) {
-  if (!sparkColor || !targetEl?.style) return
-  targetEl.style.setProperty('--color-primary', sparkColor)
-  targetEl.style.setProperty('--primary', sparkColor)
-  targetEl.style.setProperty('--primary-strong', sparkColor)
-  targetEl.style.setProperty('--ring', sparkColor)
-  targetEl.style.setProperty('--color-secondary', sparkColor)
-  targetEl.style.setProperty('--color-accent', sparkColor)
-  targetEl.style.setProperty('--selection-accent', sparkColor)
-  targetEl.style.setProperty(
-    '--primary-subtle',
-    `color-mix(in oklab, ${sparkColor} ${isDark ? 18 : 10}%, transparent)`,
-  )
-  targetEl.style.setProperty(
-    '--primary-soft',
-    `color-mix(in oklab, ${sparkColor} ${isDark ? 26 : 16}%, transparent)`,
-  )
-  targetEl.style.setProperty('--color-primary-ink', readableAccentInk(sparkColor, isDark))
-  const contentColor = readableTextColor(sparkColor)
-  targetEl.style.setProperty('--color-primary-content', contentColor)
-  targetEl.style.setProperty('--primary-foreground', contentColor)
-  targetEl.style.setProperty('--color-secondary-content', contentColor)
-  targetEl.style.setProperty('--color-accent-content', contentColor)
-}
+export const isThemeRippleActive = () => activeWaves.length > 0
+export const flushThemeRippleSession = () => { if (activeWaves.length > 0) finalizeSession() }
 
 export function applyThemeDomSync(themeMode, sparkColor) {
   const isDark = themeMode === 'dark'
@@ -96,392 +18,167 @@ export function applyThemeDomSync(themeMode, sparkColor) {
   root.setAttribute('data-theme', isDark ? 'wallpaper-vault-dark' : 'wallpaper-vault')
   root.classList.toggle('dark', isDark)
   applyAccentCssVars(root, isDark, sparkColor)
-  try {
-    globalThis.dispatchEvent(new Event('wp-theme-sync'))
-  } catch {
-    // ignore in non-DOM test env
-  }
+  try { globalThis.dispatchEvent(new Event('wp-theme-sync')) } catch { /* ignore */ }
 }
 
-export function computeThemeCircleClipPaths(cx, cy, viewportWidth, viewportHeight) {
-  const vw = Math.max(1, viewportWidth)
-  const vh = Math.max(1, viewportHeight)
-  const x = Math.min(vw, Math.max(0, cx))
-  const y = Math.min(vh, Math.max(0, cy))
-  const maxRadius = Math.hypot(Math.max(x, vw - x), Math.max(y, vh - y))
-  const refDiag = Math.hypot(vw, vh) / Math.SQRT2
-  const xPct = `${((x / vw) * 100).toFixed(3)}%`
-  const yPct = `${((y / vh) * 100).toFixed(3)}%`
-  const rPct = `${((maxRadius / refDiag) * 100).toFixed(3)}%`
-  return [`circle(0% at ${xPct} ${yPct})`, `circle(${rPct} at ${xPct} ${yPct})`]
+function intersectBox(a, b) {
+  const left = Math.max(a.left, b.left), top = Math.max(a.top, b.top)
+  const right = Math.min(a.right, b.right), bottom = Math.min(a.bottom, b.bottom)
+  return right - left > 16 && bottom - top > 16 ? { left, top, right, bottom, width: right - left, height: bottom - top } : null
 }
 
-function resolveTriggerCenter(triggerElement, vw, vh) {
-  let cx = vw / 2
-  let cy = vh / 2
-  if (triggerElement && typeof triggerElement.getBoundingClientRect === 'function') {
-    const rect = triggerElement.getBoundingClientRect()
-    if (rect.width > 0 || rect.height > 0) {
-      cx = rect.left + rect.width / 2
-      cy = rect.top + rect.height / 2
-    }
-  }
-  cx = Math.min(vw, Math.max(0, cx))
-  cy = Math.min(vh, Math.max(0, cy))
-  const maxRadius = Math.hypot(Math.max(cx, vw - cx), Math.max(cy, vh - cy)) + 12
-  return { cx, cy, maxRadius }
-}
-
-function ensureOverlayContainer() {
-  if (overlayContainer && overlayContainer.isConnected) {
-    return overlayContainer
-  }
-  const el = document.createElement('div')
-  el.id = 'wp-theme-ripple-overlay'
-  el.setAttribute('aria-hidden', 'true')
-  el.setAttribute('data-lens-ignore', 'true')
-  el.setAttribute('data-spark', 'off')
-  document.body.appendChild(el)
-  overlayContainer = el
-  return el
-}
-
-function intersectRect(a, b) {
-  const left = Math.max(a.left, b.left)
-  const top = Math.max(a.top, b.top)
-  const right = Math.min(a.right, b.right)
-  const bottom = Math.min(a.bottom, b.bottom)
-  if (right - left <= 16 || bottom - top <= 16) return null
-  return { left, top, width: right - left, height: bottom - top }
-}
-
-function rectsOverlap(a, b) {
-  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
-}
-
-function updateContainerMediaCutoutMask(container, vw, vh) {
+function updateMediaCutoutMask(container, vw, vh) {
+  const clear = () => { container.style.webkitMaskImage = container.style.maskImage = '' }
   const rootEl = document.getElementById('root')
-  if (!rootEl) {
-    container.style.webkitMaskImage = ''
-    container.style.maskImage = ''
-    return
-  }
-
-  if (document.querySelector('[role="dialog"][aria-modal="true"]')) {
-    container.style.webkitMaskImage = ''
-    container.style.maskImage = ''
-    return
-  }
-
+  if (!rootEl || document.querySelector('[role="dialog"][aria-modal="true"]')) return clear()
   const stage = rootEl.querySelector('.fusion-stage')
-  if (!stage) {
-    container.style.webkitMaskImage = ''
-    container.style.maskImage = ''
-    return
-  }
+  const stageRect = stage?.getBoundingClientRect()
+  if (!stageRect || stageRect.width <= 24 || stageRect.height <= 24) return clear()
 
-  const stageRect = stage.getBoundingClientRect()
-  if (stageRect.width <= 24 || stageRect.height <= 24) {
-    container.style.webkitMaskImage = ''
-    container.style.maskImage = ''
-    return
-  }
-
-  const occluderRects = []
-  for (const occ of document.querySelectorAll('.settings-page, .filter-popover, .card-context-menu, [role="menu"]')) {
-    const r = occ.getBoundingClientRect()
-    if (r.width > 4 && r.height > 4) {
-      occluderRects.push(r)
-    }
-  }
-
-  const viewportBox = { left: 0, top: 0, right: vw, bottom: vh }
-  const liveMedia = stage.querySelectorAll('video, canvas.scene-live-frame:not(.invisible)')
+  const occluders = Array.from(document.querySelectorAll('.settings-page, .filter-popover, [role="menu"]'))
+    .map(el => el.getBoundingClientRect())
+    .filter(r => r.width > 4 && r.height > 4)
+  const vp = { left: 0, top: 0, right: vw, bottom: vh }
   const rects = []
-
-  for (const el of liveMedia) {
+  for (const el of stage.querySelectorAll('video, canvas.scene-live-frame:not(.invisible)')) {
     if (el instanceof HTMLVideoElement && (el.paused || el.readyState < 2)) continue
     if (el instanceof HTMLCanvasElement && (el.width <= 0 || el.height <= 0)) continue
-    const mediaRect = el.getBoundingClientRect()
-    if (mediaRect.width < 24 || mediaRect.height < 24) continue
-    const clippedStage = intersectRect(mediaRect, stageRect)
-    if (!clippedStage) continue
-    const clipped = intersectRect(
-      {
-        left: clippedStage.left,
-        top: clippedStage.top,
-        right: clippedStage.left + clippedStage.width,
-        bottom: clippedStage.top + clippedStage.height,
-      },
-      viewportBox,
-    )
-    if (!clipped) continue
-
-    const clipBox = {
-      left: clipped.left,
-      top: clipped.top,
-      right: clipped.left + clipped.width,
-      bottom: clipped.top + clipped.height,
+    const mr = el.getBoundingClientRect()
+    if (mr.width < 24 || mr.height < 24) continue
+    const clipped = intersectBox(intersectBox(mr, stageRect) || { left: 0, top: 0, right: 0, bottom: 0 }, vp)
+    if (clipped && !occluders.some(o => clipped.left < o.right && clipped.right > o.left && clipped.top < o.bottom && clipped.bottom > o.top)) {
+      rects.push(clipped)
     }
-    if (occluderRects.some(occ => rectsOverlap(clipBox, occ))) {
-      continue
-    }
-    rects.push(clipped)
   }
+  if (!rects.length) return clear()
 
-  if (rects.length === 0) {
-    container.style.webkitMaskImage = ''
-    container.style.maskImage = ''
-    return
-  }
-
-  const holePaths = rects
-    .map(r => {
-      const x = r.left + 0.5
-      const y = r.top + 0.5
-      const w = Math.max(4, r.width - 1)
-      const h = Math.max(4, r.height - 1)
-      const rad = Math.min(15.5, w / 2, h / 2)
-      const x0 = x.toFixed(1)
-      const y0 = y.toFixed(1)
-      const x1 = (x + w).toFixed(1)
-      const y1 = (y + h).toFixed(1)
-      const xr0 = (x + rad).toFixed(1)
-      const xr1 = (x + w - rad).toFixed(1)
-      const yr0 = (y + rad).toFixed(1)
-      const yr1 = (y + h - rad).toFixed(1)
-      const rr = rad.toFixed(1)
-      return `M ${xr0} ${y0} H ${xr1} A ${rr} ${rr} 0 0 1 ${x1} ${yr0} V ${yr1} A ${rr} ${rr} 0 0 1 ${xr1} ${y1} H ${xr0} A ${rr} ${rr} 0 0 1 ${x0} ${yr1} V ${yr0} A ${rr} ${rr} 0 0 1 ${xr0} ${y0} Z`
-    })
-    .join(' ')
-  const d = `M 0 0 H ${vw} V ${vh} H 0 Z ${holePaths}`
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="0 0 ${vw} ${vh}"><path fill="#000" fill-rule="evenodd" d="${d}"/></svg>`
-  const maskVal = `url("data:image/svg+xml;utf8,${encodeURIComponent(svg)}")`
-  container.style.webkitMaskImage = maskVal
-  container.style.maskImage = maskVal
+  const holes = rects.map(r => {
+    const x = r.left + 0.5, y = r.top + 0.5, w = Math.max(4, r.width - 1), h = Math.max(4, r.height - 1)
+    const rad = Math.min(15.5, w / 2, h / 2).toFixed(1)
+    return `M ${(x + Number(rad)).toFixed(1)} ${y.toFixed(1)} H ${(x + w - Number(rad)).toFixed(1)} A ${rad} ${rad} 0 0 1 ${(x + w).toFixed(1)} ${(y + Number(rad)).toFixed(1)} V ${(y + h - Number(rad)).toFixed(1)} A ${rad} ${rad} 0 0 1 ${(x + w - Number(rad)).toFixed(1)} ${(y + h).toFixed(1)} H ${(x + Number(rad)).toFixed(1)} A ${rad} ${rad} 0 0 1 ${x.toFixed(1)} ${(y + h - Number(rad)).toFixed(1)} V ${(y + Number(rad)).toFixed(1)} A ${rad} ${rad} 0 0 1 ${(x + Number(rad)).toFixed(1)} ${y.toFixed(1)} Z`
+  }).join(' ')
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="0 0 ${vw} ${vh}"><path fill="#000" fill-rule="evenodd" d="M 0 0 H ${vw} V ${vh} H 0 Z ${holes}"/></svg>`
+  container.style.webkitMaskImage = container.style.maskImage = `url("data:image/svg+xml;utf8,${encodeURIComponent(svg)}")`
 }
 
-function copySmallCanvas(srcCanvas) {
-  if (!srcCanvas || srcCanvas.width <= 0 || srcCanvas.height <= 0) return null
-  const buf = document.createElement('canvas')
-  buf.width = srcCanvas.width
-  buf.height = srcCanvas.height
-  try {
-    buf.getContext('2d')?.drawImage(srcCanvas, 0, 0)
-  } catch {
-    return null
-  }
-  return buf
-}
+const isRipplePortalEl = el =>
+  el instanceof HTMLElement &&
+  el.id !== 'root' &&
+  el.id !== 'wp-theme-ripple-overlay' &&
+  !el.hasAttribute('data-ripple-ignore') &&
+  !el.matches('script, style, link, template, noscript, .spark-canvas, .target-cursor, .wp-lens-roam-stage')
 
-function ensureSessionTemplate(baseMode, baseSparkColor) {
-  if (sessionTemplate) return sessionTemplate
+function ensureTemplate(mode, spark) {
+  if (sessionTpl) return sessionTpl
   const rootEl = document.getElementById('root')
   if (!rootEl) return null
-
-  const tpl = rootEl.cloneNode(true)
-  tpl.removeAttribute('id')
-  tpl.classList.add('wp-ripple-root')
-
-  for (const node of tpl.querySelectorAll('[id]')) {
-    node.removeAttribute('id')
-  }
-
-  for (const junk of tpl.querySelectorAll(
-    '.spark-canvas, .target-cursor, .wp-lens-overlay, [data-lens-active]',
-  )) {
-    junk.remove()
-  }
-
-  const origInputs = rootEl.querySelectorAll('input')
-  const tplInputs = tpl.querySelectorAll('input')
-  const inputCount = Math.min(origInputs.length, tplInputs.length)
-  for (let i = 0; i < inputCount; i += 1) {
-    tplInputs[i].setAttribute('value', origInputs[i].value)
-    tplInputs[i].value = origInputs[i].value
-  }
-
-  const origSmallCanvases = rootEl.querySelectorAll('canvas:not(.spark-canvas):not(.tech-text-canvas)')
-  const tplSmallCanvases = tpl.querySelectorAll('canvas:not(.tech-text-canvas)')
+  const sources = [rootEl, ...Array.from(document.body.children).filter(isRipplePortalEl)]
+  const tpl = document.createElement('div')
+  tpl.className = 'wp-ripple-root'
   const smallCanvasData = []
-  const smallCount = Math.min(origSmallCanvases.length, tplSmallCanvases.length)
-  for (let i = 0; i < smallCount; i += 1) {
-    const srcC = origSmallCanvases[i]
-    if (srcC.width > 0 && srcC.height > 0 && srcC.width <= 2400 && srcC.height <= 600) {
-      smallCanvasData.push({ index: i, bmp: copySmallCanvas(srcC) })
-    }
-  }
-
-  for (const vid of tpl.querySelectorAll('video')) {
-    const poster = vid.getAttribute('poster')
-    if (poster) {
-      const img = document.createElement('img')
-      img.src = poster
-      img.alt = ''
-      img.className = 'fusion-image fusion-still'
-      img.style.objectFit = vid.style.objectFit || 'cover'
-      vid.replaceWith(img)
-    } else {
-      vid.remove()
-    }
-  }
-
   const scrollOffsets = []
-  const origScrollers = rootEl.querySelectorAll('.fusion-stage, [class*="overflow-y-auto"]')
-  for (let i = 0; i < origScrollers.length; i += 1) {
-    const sc = origScrollers[i]
-    if (sc.scrollTop > 0 || sc.scrollLeft > 0) {
-      scrollOffsets.push({ index: i, top: sc.scrollTop, left: sc.scrollLeft })
+  let canvasIdx = 0
+  let scrollIdx = 0
+
+  for (let s = 0; s < sources.length; s += 1) {
+    const src = sources[s]
+    const cloned = src.cloneNode(true)
+    if (s === 0) {
+      cloned.removeAttribute('id')
+      cloned.classList.add('wp-ripple-root')
     }
-  }
+    const origIn = src.querySelectorAll('input')
+    const tplIn = cloned.querySelectorAll('input')
+    for (let i = 0; i < Math.min(origIn.length, tplIn.length); i++) {
+      tplIn[i].setAttribute('value', origIn[i].value)
+      tplIn[i].value = origIn[i].value
+    }
+    cloned.querySelectorAll('[id]').forEach(n => n.removeAttribute('id'))
+    cloned.querySelectorAll('.spark-canvas, .target-cursor, .wp-lens-roam-stage, [data-lens-active], [data-ripple-ignore]').forEach(n => n.remove())
 
-  sessionTemplate = {
-    rootEl,
-    tpl,
-    smallCanvasData,
-    scrollOffsets,
-    baseMode,
-    baseSparkColor,
-  }
-  return sessionTemplate
-}
-
-function instantiateWaveElement(tplState, targetMode, targetSparkColor, cx, cy) {
-  const isDark = targetMode === 'dark'
-  const waveEl = document.createElement('div')
-  waveEl.className = `wp-ripple-wave${isDark ? ' dark' : ''}`
-  waveEl.setAttribute('data-theme', isDark ? 'wallpaper-vault-dark' : 'wallpaper-vault')
-  applyAccentCssVars(waveEl, isDark, targetSparkColor)
-
-  const clone = tplState.tpl.cloneNode(true)
-
-  const dstTech = clone.querySelector('.tech-text-canvas')
-  const wordmarkMirror = registerWordmarkMirror(dstTech, targetMode, targetSparkColor)
-  // Paint initial frame synchronously from live TechText canvas (recolored without flipping <html>!)
-  const srcTech = tplState.rootEl?.querySelector('.tech-text-canvas')
-  if (dstTech && srcTech && srcTech.width > 0 && srcTech.height > 0) {
-    dstTech.width = srcTech.width
-    dstTech.height = srcTech.height
-    const dCtx = dstTech.getContext('2d')
-    if (dCtx) {
-      dCtx.drawImage(srcTech, 0, 0)
-      if (targetMode !== tplState.baseMode) {
-        dCtx.globalCompositeOperation = 'source-in'
-        dCtx.fillStyle = isDark ? '#f4f4f8' : '#18181b'
-        dCtx.fillRect(0, 0, dstTech.width, dstTech.height)
-        dCtx.globalCompositeOperation = 'source-over'
+    // Never synchronously copy megabyte `.scene-live-frame` canvases (already cut out live by mask).
+    const origC = src.querySelectorAll('canvas:not(.spark-canvas):not(.tech-text-canvas):not(.scene-live-frame)')
+    const tplC = cloned.querySelectorAll('canvas:not(.tech-text-canvas):not(.scene-live-frame)')
+    for (let i = 0; i < Math.min(origC.length, tplC.length); i++) {
+      const srcC = origC[i]
+      if (srcC.width > 0 && srcC.height > 0 && srcC.width <= 1600 && srcC.height <= 420) {
+        const bmp = document.createElement('canvas')
+        bmp.width = srcC.width; bmp.height = srcC.height
+        try { bmp.getContext('2d')?.drawImage(srcC, 0, 0); smallCanvasData.push({ index: canvasIdx + i, bmp }) } catch { /* ignore */ }
       }
     }
-  }
+    canvasIdx += tplC.length
 
-  if (tplState.smallCanvasData.length > 0) {
-    const dstSmall = clone.querySelectorAll('canvas:not(.tech-text-canvas)')
-    for (const item of tplState.smallCanvasData) {
-      const dst = dstSmall[item.index]
-      if (dst && item.bmp) {
-        dst.width = item.bmp.width
-        dst.height = item.bmp.height
-        dst.getContext('2d')?.drawImage(item.bmp, 0, 0)
-      }
+    for (const vid of cloned.querySelectorAll('video')) {
+      const poster = vid.getAttribute('poster')
+      if (poster) {
+        const img = document.createElement('img')
+        img.src = poster; img.alt = ''; img.className = 'fusion-image fusion-still'; img.style.objectFit = vid.style.objectFit || 'cover'
+        vid.replaceWith(img)
+      } else vid.remove()
     }
-  }
 
-  for (const optBtn of clone.querySelectorAll('[data-wp-theme-option]')) {
-    const active = optBtn.getAttribute('data-wp-theme-option') === targetMode
-    optBtn.setAttribute('aria-pressed', String(active))
-  }
+    const origSc = src.querySelectorAll('.fusion-stage, [class*="overflow-y-auto"]')
+    const tplSc = cloned.querySelectorAll('.fusion-stage, [class*="overflow-y-auto"]')
+    origSc.forEach((sc, i) => {
+      if (sc.scrollTop > 0 || sc.scrollLeft > 0) scrollOffsets.push({ index: scrollIdx + i, top: sc.scrollTop, left: sc.scrollLeft })
+    })
+    scrollIdx += tplSc.length
 
-  waveEl.style.clipPath = `circle(0px at ${cx.toFixed(1)}px ${cy.toFixed(1)}px)`
-  waveEl.appendChild(clone)
-  return { waveEl, clone, wordmarkMirror }
+    tpl.appendChild(cloned)
+  }
+  return (sessionTpl = { rootEl, tpl, smallCanvasData, scrollOffsets, baseMode: mode, baseSparkColor: spark })
 }
 
-function applyScrollOffsets(clone, scrollOffsets) {
-  if (!scrollOffsets.length) return
-  const cloneScrollers = clone.querySelectorAll('.fusion-stage, [class*="overflow-y-auto"]')
-  for (const entry of scrollOffsets) {
-    const sc = cloneScrollers[entry.index]
-    if (sc) {
-      if (entry.top > 0) sc.scrollTop = entry.top
-      if (entry.left > 0) sc.scrollLeft = entry.left
-    }
-  }
+function animateWaveThemeIcon(clone, toDark) {
+  const box = clone.querySelector('[data-wp-theme-toggle-btn] .wp-ti-box')
+  if (!box) return []
+  const sun = box.querySelector('.wp-ti-sun')
+  const moon = box.querySelector('.wp-ti-moon')
+  if (!sun || !moon) return []
+  const incoming = toDark ? sun : moon
+  const outgoing = toDark ? moon : sun
+  const timing = { duration: 380, easing: ICON_SPIN_EASING, fill: 'forwards' }
+  const outAnim = outgoing.animate(
+    [
+      { opacity: 1, transform: 'rotate(0deg) scale(1)' },
+      { opacity: 0, transform: 'rotate(90deg) scale(0.78)' },
+    ],
+    timing,
+  )
+  const inAnim = incoming.animate(
+    [
+      { opacity: 0, transform: 'rotate(-90deg) scale(0.78)' },
+      { opacity: 1, transform: 'rotate(0deg) scale(1)' },
+    ],
+    timing,
+  )
+  return [outAnim, inAnim]
 }
 
-function finalizeRippleSession() {
-  for (const w of activeWaves) {
-    unregisterWordmarkMirror(w.wordmarkMirror)
-    try {
-      w.anim?.cancel()
-    } catch {
-      // ignore
-    }
-    w.el.remove()
+function teardownWave(wave) {
+  if (wave.wordmarkMirror) globalThis.__wpTechTextMirrors?.delete(wave.wordmarkMirror)
+  if (wave.iconAnims) {
+    for (const a of wave.iconAnims) { try { a.cancel() } catch { /* ignore */ } }
   }
+  try { wave.anim?.cancel() } catch { /* ignore */ }
+  wave.el.remove()
+}
+
+function finalizeSession() {
+  activeWaves.forEach(teardownWave)
   activeWaves.length = 0
-
-  const finalMode = trackedTargetMode
-  const finalSpark = trackedSparkColor
-  const baseMode = sessionBaseMode
-  const baseSpark = sessionBaseSparkColor
-  const committedMode = reactCommittedMode
-  const committedSpark = reactCommittedSparkColor
-  const commit = latestCommitFn
-
-  sessionTemplate = null
-  sessionBaseMode = null
-  sessionBaseSparkColor = null
-  reactCommittedMode = null
-  reactCommittedSparkColor = null
-  trackedTargetMode = null
-  trackedSparkColor = null
-  latestCommitFn = null
-
-  const domChanged = finalMode && (finalMode !== baseMode || finalSpark !== baseSpark)
-  const reactChanged = finalMode && (finalMode !== committedMode || finalSpark !== committedSpark)
-  if (domChanged || reactChanged) {
+  const fm = trackedMode, fs = trackedSpark, commit = commitFn
+  const changed = Boolean(fm && (fm !== baseMode || fs !== baseSpark || fm !== reactMode || fs !== reactSpark))
+  sessionTpl = baseMode = baseSpark = reactMode = reactSpark = trackedMode = trackedSpark = commitFn = null
+  if (changed) {
     const docRoot = document.documentElement
     docRoot.dataset.wpThemeFreeze = '1'
-    flushSync(() => {
-      applyThemeDomSync(finalMode, finalSpark)
-      commit?.(finalMode, finalSpark)
-    })
-    if (overlayContainer) {
-      overlayContainer.remove()
-      overlayContainer = null
-    }
-    requestAnimationFrame(() => {
-      delete docRoot.dataset.wpThemeFreeze
-    })
-  } else if (overlayContainer) {
-    overlayContainer.remove()
-    overlayContainer = null
-  }
-}
-
-function onWaveFinished(waveEntry) {
-  if (waveEntry.finished) return
-  waveEntry.finished = true
-
-  const idx = activeWaves.indexOf(waveEntry)
-  if (idx === -1) return
-
-  if (idx > 0) {
-    for (let i = 0; i < idx; i += 1) {
-      const older = activeWaves[i]
-      unregisterWordmarkMirror(older.wordmarkMirror)
-      try {
-        older.anim?.cancel()
-      } catch {
-        // ignore
-      }
-      older.el.remove()
-    }
-    activeWaves.splice(0, idx)
-  }
-
-  if (activeWaves.every(w => w.finished)) {
-    finalizeRippleSession()
+    flushSync(() => { applyThemeDomSync(fm, fs); commit?.(fm, fs) })
+    overlayEl?.remove(); overlayEl = null
+    requestAnimationFrame(() => { delete docRoot.dataset.wpThemeFreeze })
+  } else if (overlayEl) {
+    overlayEl.remove(); overlayEl = null
   }
 }
 
@@ -493,130 +190,123 @@ export function runAnimatedThemeToggle({
   sparkColor,
   onPreview,
   onCommit,
-  duration = DEFAULT_RIPPLE_DURATION_MS,
+  duration = DEFAULT_RIPPLE_DURATION,
 }) {
-  if (triggerElement instanceof HTMLElement) {
-    triggerElement.blur()
-  }
-  const activeEl = typeof document !== 'undefined' ? document.activeElement : null
-  if (activeEl instanceof HTMLButtonElement) {
-    activeEl.blur()
-  }
+  if (triggerElement instanceof HTMLElement) triggerElement.blur()
+  if (typeof document !== 'undefined' && document.activeElement instanceof HTMLButtonElement) document.activeElement.blur()
 
-  const baseMode = sessionBaseMode ?? (currentThemeMode === 'dark' ? 'dark' : 'light')
-  const baseSpark = sessionBaseSparkColor ?? sparkColor
-  const effectiveCurrentMode = trackedTargetMode ?? baseMode
-  const effectiveCurrentSpark = trackedSparkColor ?? baseSpark
+  const bMode = baseMode ?? (currentThemeMode === 'dark' ? 'dark' : 'light')
+  const bSpark = baseSpark ?? sparkColor
+  const curMode = trackedMode ?? bMode
+  const curSpark = trackedSpark ?? bSpark
+  const targetMode = nextThemeMode === 'toggle' ? (curMode === 'dark' ? 'light' : 'dark') : nextThemeMode === 'keep' ? curMode : nextThemeMode === 'dark' ? 'dark' : 'light'
+  const targetSpark = nextSparkColor !== undefined ? nextSparkColor : curSpark
+  if (targetMode === curMode && targetSpark === curSpark) return
 
-  const resolvedTargetMode =
-    nextThemeMode === 'toggle'
-      ? (effectiveCurrentMode === 'dark' ? 'light' : 'dark')
-      : nextThemeMode === 'keep'
-        ? effectiveCurrentMode
-        : (nextThemeMode === 'dark' ? 'dark' : 'light')
-  const resolvedTargetSpark = nextSparkColor !== undefined ? nextSparkColor : effectiveCurrentSpark
-
-  if (resolvedTargetMode === effectiveCurrentMode && resolvedTargetSpark === effectiveCurrentSpark) {
-    return
+  const instantApply = () => { applyThemeDomSync(targetMode, targetSpark); onPreview?.(targetMode, targetSpark); onCommit?.(targetMode, targetSpark) }
+  if (typeof Element === 'undefined' || typeof Element.prototype.animate !== 'function' || prefersReducedMotion()) {
+    if (activeWaves.length) finalizeSession()
+    return instantApply()
   }
 
-  const reduceMotion =
-    typeof Element === 'undefined'
-    || typeof Element.prototype.animate !== 'function'
-    || globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  const vw = Math.max(1, globalThis.innerWidth || 1), vh = Math.max(1, globalThis.innerHeight || 1)
+  const rect = triggerElement?.getBoundingClientRect?.()
+  const cx = clamp(rect && (rect.width > 0 || rect.height > 0) ? rect.left + rect.width / 2 : vw / 2, 0, vw)
+  const cy = clamp(rect && (rect.width > 0 || rect.height > 0) ? rect.top + rect.height / 2 : vh / 2, 0, vh)
+  const maxRadius = Math.hypot(Math.max(cx, vw - cx), Math.max(cy, vh - cy)) + 12
 
-  if (reduceMotion) {
-    if (activeWaves.length > 0) {
-      finalizeRippleSession()
-    }
-    applyThemeDomSync(resolvedTargetMode, resolvedTargetSpark)
-    onPreview?.(resolvedTargetMode, resolvedTargetSpark)
-    onCommit?.(resolvedTargetMode, resolvedTargetSpark)
-    return
-  }
-
-  const vw = Math.max(1, globalThis.innerWidth || 1)
-  const vh = Math.max(1, globalThis.innerHeight || 1)
-  const { cx, cy, maxRadius } = resolveTriggerCenter(triggerElement, vw, vh)
-
-  // Allow up to MAX_ACTIVE_WAVES (2) concentric ripples so rapid clicks flow smoothly
-  // like ripples on water without abrupt snaps OR WebView2 DirectComposition tile exhaustion.
   if (activeWaves.length === 0) {
-    sessionBaseMode = baseMode
-    sessionBaseSparkColor = baseSpark
-    reactCommittedMode = baseMode
-    reactCommittedSparkColor = baseSpark
-  } else if (activeWaves.length >= MAX_ACTIVE_WAVES) {
-    // Quietly fold the oldest finished/outermost wave into the base DOM under wpThemeFreeze
+    baseMode = reactMode = bMode; baseSpark = reactSpark = bSpark
+  } else if (activeWaves.length >= 2) {
     const oldest = activeWaves.shift()
     if (oldest) {
-      unregisterWordmarkMirror(oldest.wordmarkMirror)
-      const docRoot = document.documentElement
-      docRoot.dataset.wpThemeFreeze = '1'
+      document.documentElement.dataset.wpThemeFreeze = '1'
       applyThemeDomSync(oldest.targetMode, oldest.targetSparkColor)
-      sessionBaseMode = oldest.targetMode
-      sessionBaseSparkColor = oldest.targetSparkColor
-      if (sessionTemplate) {
-        sessionTemplate.baseMode = oldest.targetMode
-        sessionTemplate.baseSparkColor = oldest.targetSparkColor
-      }
-      try {
-        oldest.anim?.cancel()
-      } catch {
-        // ignore
-      }
-      oldest.el.remove()
-      requestAnimationFrame(() => {
-        delete docRoot.dataset.wpThemeFreeze
-      })
+      baseMode = oldest.targetMode; baseSpark = oldest.targetSparkColor
+      if (sessionTpl) { sessionTpl.baseMode = oldest.targetMode; sessionTpl.baseSparkColor = oldest.targetSparkColor }
+      teardownWave(oldest)
+      requestAnimationFrame(() => { delete document.documentElement.dataset.wpThemeFreeze })
     }
   }
 
-  const tplState = ensureSessionTemplate(sessionBaseMode, sessionBaseSparkColor)
-  if (!tplState) {
-    applyThemeDomSync(resolvedTargetMode, resolvedTargetSpark)
-    onPreview?.(resolvedTargetMode, resolvedTargetSpark)
-    onCommit?.(resolvedTargetMode, resolvedTargetSpark)
-    return
+  const tplState = ensureTemplate(baseMode, baseSpark)
+  if (!tplState) return instantApply()
+
+  if (!overlayEl?.isConnected) {
+    overlayEl = document.createElement('div')
+    overlayEl.id = 'wp-theme-ripple-overlay'
+    overlayEl.setAttribute('aria-hidden', 'true')
+    overlayEl.setAttribute('data-lens-ignore', 'true')
+    overlayEl.setAttribute('data-spark', 'off')
+    document.body.appendChild(overlayEl)
+  }
+  updateMediaCutoutMask(overlayEl, vw, vh)
+
+  const modeFlipped = targetMode !== curMode
+  trackedMode = targetMode; trackedSpark = targetSpark; commitFn = onCommit ?? onPreview
+
+  const isDark = targetMode === 'dark'
+  const waveEl = document.createElement('div')
+  waveEl.className = `wp-ripple-wave${isDark ? ' dark' : ''}`
+  waveEl.setAttribute('data-theme', isDark ? 'wallpaper-vault-dark' : 'wallpaper-vault')
+  applyAccentCssVars(waveEl, isDark, targetSpark)
+
+  const clone = tplState.tpl.cloneNode(true)
+  const dstTech = clone.querySelector('.tech-text-canvas')
+  let wordmarkMirror = null
+  if (dstTech) {
+    if (!globalThis.__wpTechTextMirrors) globalThis.__wpTechTextMirrors = new Set()
+    wordmarkMirror = { canvas: dstTech, ink: isDark ? '#f4f4f8' : '#18181b', accent: targetSpark || '#7c3aed' }
+    globalThis.__wpTechTextMirrors.add(wordmarkMirror)
+    const srcTech = tplState.rootEl?.querySelector('.tech-text-canvas')
+    if (srcTech?.width > 0 && srcTech?.height > 0) {
+      dstTech.width = srcTech.width; dstTech.height = srcTech.height
+      const dCtx = dstTech.getContext('2d')
+      if (dCtx) {
+        dCtx.drawImage(srcTech, 0, 0)
+        if (targetMode !== tplState.baseMode) {
+          dCtx.globalCompositeOperation = 'source-in'
+          dCtx.fillStyle = wordmarkMirror.ink
+          dCtx.fillRect(0, 0, dstTech.width, dstTech.height)
+          dCtx.globalCompositeOperation = 'source-over'
+        }
+      }
+    }
+  }
+  if (tplState.smallCanvasData.length > 0) {
+    const dstSmall = clone.querySelectorAll('canvas:not(.tech-text-canvas):not(.scene-live-frame)')
+    for (const item of tplState.smallCanvasData) {
+      const dst = dstSmall[item.index]
+      if (dst && item.bmp) { dst.width = item.bmp.width; dst.height = item.bmp.height; dst.getContext('2d')?.drawImage(item.bmp, 0, 0) }
+    }
+  }
+  clone.querySelectorAll('[data-wp-theme-option]').forEach(btn => btn.setAttribute('aria-pressed', String(btn.getAttribute('data-wp-theme-option') === targetMode)))
+  waveEl.style.clipPath = `circle(0px at ${cx.toFixed(1)}px ${cy.toFixed(1)}px)`
+  waveEl.appendChild(clone)
+  overlayEl.appendChild(waveEl)
+
+  if (tplState.scrollOffsets.length > 0) {
+    const scs = clone.querySelectorAll('.fusion-stage, [class*="overflow-y-auto"]')
+    for (const { index, top, left } of tplState.scrollOffsets) {
+      if (scs[index]) { if (top > 0) scs[index].scrollTop = top; if (left > 0) scs[index].scrollLeft = left }
+    }
   }
 
-  const container = ensureOverlayContainer()
-  updateContainerMediaCutoutMask(container, vw, vh)
-
-  trackedTargetMode = resolvedTargetMode
-  trackedSparkColor = resolvedTargetSpark
-  latestCommitFn = onCommit ?? onPreview
-
-  const { waveEl, clone, wordmarkMirror } = instantiateWaveElement(
-    tplState,
-    resolvedTargetMode,
-    resolvedTargetSpark,
-    cx,
-    cy,
-  )
-  container.appendChild(waveEl)
-  applyScrollOffsets(clone, tplState.scrollOffsets)
-
+  const iconAnims = modeFlipped ? animateWaveThemeIcon(clone, isDark) : []
   const anim = waveEl.animate(
     [
       { clipPath: `circle(0px at ${cx.toFixed(1)}px ${cy.toFixed(1)}px)` },
       { clipPath: `circle(${maxRadius.toFixed(1)}px at ${cx.toFixed(1)}px ${cy.toFixed(1)}px)` },
     ],
-    {
-      duration,
-      easing: RIPPLE_EASING,
-      fill: 'forwards',
-    },
+    { duration, easing: RIPPLE_EASING, fill: 'forwards' },
   )
-
-  const waveEntry = {
-    el: waveEl,
-    anim,
-    finished: false,
-    targetMode: resolvedTargetMode,
-    targetSparkColor: resolvedTargetSpark,
-    wordmarkMirror,
-  }
+  const waveEntry = { el: waveEl, anim, iconAnims, finished: false, targetMode, targetSparkColor: targetSpark, wordmarkMirror }
   activeWaves.push(waveEntry)
-  anim.onfinish = () => onWaveFinished(waveEntry)
+  anim.onfinish = () => {
+    if (waveEntry.finished) return
+    waveEntry.finished = true
+    const idx = activeWaves.indexOf(waveEntry)
+    if (idx > 0) { activeWaves.slice(0, idx).forEach(teardownWave); activeWaves.splice(0, idx) }
+    if (activeWaves.every(w => w.finished)) finalizeSession()
+  }
 }

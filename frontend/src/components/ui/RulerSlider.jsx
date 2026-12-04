@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { animate, motion, useMotionValue, useReducedMotion, useTransform } from 'motion/react'
+import { clamp } from '../../appConfig.js'
 import RollingDigits from './RollingDigits.jsx'
 
-const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v))
-const rubber = (dist, limit = 34) => Math.sign(dist) * (1 - 1 / (Math.abs(dist) * 0.55 / limit + 1)) * limit
+const rubber = (dist, limit = 34) => Math.sign(dist) * (1 - 1 / ((Math.abs(dist) * 0.55) / limit + 1)) * limit
 const glideSpring = { type: 'spring', stiffness: 420, damping: 32 }
 
 export default function RulerSlider({
@@ -31,7 +31,6 @@ export default function RulerSlider({
   const snap = raw => clamp(Math.round((raw - min) / step) * step + min, min, max)
   const snappedValue = snap(value)
   const latestRef = useRef(snappedValue)
-
   const pos = useMotionValue(snappedValue)
   const tapeX = useTransform(pos, at => -(at - min) * perUnit)
 
@@ -85,15 +84,13 @@ export default function RulerSlider({
     return () => el.removeEventListener('wheel', onWheel)
   }, [disabled])
 
-  const majors = []
   const majorStep = step * majorEvery
-  for (let v = min; v <= max; v += majorStep) {
-    majors.push(v)
-  }
+  const majors = []
+  for (let v = min; v <= max; v += majorStep) majors.push(v)
 
   return (
     <div className={`wp-ruler-root inline-flex items-center gap-2.5 rounded-full border border-base-300/80 bg-base-100/88 px-3 py-1 shadow-lg backdrop-blur-xl ${className}`}>
-      <span className="shrink-0 text-[11px] font-medium text-base-content/60">{label}</span>
+      <span className="shrink-0 text-[11px] font-medium text-base-content/68">{label}</span>
       <div
         ref={viewportRef}
         role="slider"
@@ -102,104 +99,65 @@ export default function RulerSlider({
         aria-valuemin={min}
         aria-valuemax={max}
         aria-valuenow={snappedValue}
-        onPointerDown={event => {
-          event.stopPropagation()
-          if (disabled || event.button !== 0 || !event.isPrimary) return
+        onPointerDown={e => {
+          e.stopPropagation()
+          if (disabled || e.button !== 0 || !e.isPrimary) return
           animRef.current?.stop()
-          try {
-            event.currentTarget.setPointerCapture(event.pointerId)
-          } catch {
-            // ignore
-          }
-          dragRef.current = { pointer: event.pointerId, x: event.clientX, from: pos.get(), moved: false }
+          try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* ignore */ }
+          dragRef.current = { pointer: e.pointerId, x: e.clientX, from: pos.get(), moved: false }
         }}
-        onDoubleClick={event => event.stopPropagation()}
-        onPointerMove={event => {
-          const state = dragRef.current
-          if (!state || state.pointer !== event.pointerId) return
-          const dx = event.clientX - state.x
-          if (!state.moved && Math.abs(dx) < 3) return
-          state.moved = true
+        onDoubleClick={e => e.stopPropagation()}
+        onPointerMove={e => {
+          const s = dragRef.current
+          if (!s || s.pointer !== e.pointerId) return
+          const dx = e.clientX - s.x
+          if (!s.moved && Math.abs(dx) < 3) return
+          s.moved = true
           setDragging(true)
-          const raw = state.from - dx / perUnit
+          const raw = s.from - dx / perUnit
           const edge = clamp(raw, min, max)
-          const placed = reduced ? edge : edge + rubber((raw - edge) * perUnit) / perUnit
-          pos.set(placed)
+          pos.set(reduced ? edge : edge + rubber((raw - edge) * perUnit) / perUnit)
           emit(snap(edge))
         }}
-        onPointerUp={event => {
-          const state = dragRef.current
-          if (!state || state.pointer !== event.pointerId) return
+        onPointerUp={e => {
+          const s = dragRef.current
+          if (!s || s.pointer !== e.pointerId) return
           dragRef.current = null
           setDragging(false)
-          if (!state.moved) {
-            const rect = viewportRef.current?.getBoundingClientRect()
-            if (rect) {
-              const offsetVal = (event.clientX - (rect.left + rect.width / 2)) / perUnit
-              glideTo(pos.get() + offsetVal)
-            }
+          if (!s.moved) {
+            const r = viewportRef.current?.getBoundingClientRect()
+            if (r) glideTo(pos.get() + (e.clientX - (r.left + r.width / 2)) / perUnit)
             return
           }
           glideTo(pos.get())
         }}
-        onPointerCancel={() => {
-          dragRef.current = null
-          setDragging(false)
-          glideTo(pos.get())
-        }}
-        onKeyDown={event => {
+        onPointerCancel={() => { dragRef.current = null; setDragging(false); glideTo(pos.get()) }}
+        onKeyDown={e => {
           if (disabled) return
-          if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
-            event.preventDefault()
-            glideTo(latestRef.current + (event.shiftKey ? majorStep : step))
-          } else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
-            event.preventDefault()
-            glideTo(latestRef.current - (event.shiftKey ? majorStep : step))
-          } else if (event.key === 'Home') {
-            event.preventDefault()
-            glideTo(min)
-          } else if (event.key === 'End') {
-            event.preventDefault()
-            glideTo(max)
-          }
+          const delta = e.shiftKey ? majorStep : step
+          if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); glideTo(latestRef.current + delta) }
+          else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); glideTo(latestRef.current - delta) }
+          else if (e.key === 'Home') { e.preventDefault(); glideTo(min) }
+          else if (e.key === 'End') { e.preventDefault(); glideTo(max) }
         }}
-        className={`relative h-7 w-40 touch-none overflow-hidden outline-none select-none ${dragging ? 'cursor-grabbing' : 'cursor-grab'}`}
+        className={`relative h-7 w-40 touch-none overflow-hidden rounded-full outline-none select-none ${dragging ? 'cursor-grabbing' : 'cursor-grab'}`}
         style={{
           maskImage: 'linear-gradient(90deg, transparent 0%, black 18%, black 82%, transparent 100%)',
           WebkitMaskImage: 'linear-gradient(90deg, transparent 0%, black 18%, black 82%, transparent 100%)',
         }}
       >
-        <motion.div
-          style={{
-            x: tapeX,
-            width: (max - min) * perUnit + 1,
-            left: '50%',
-          }}
-          className="wp-ruler-tape pointer-events-none absolute top-0 h-full"
-        >
-          <span
-            className="absolute inset-x-0 bottom-0.5 h-2.5 opacity-45"
-            style={{
-              backgroundImage: `repeating-linear-gradient(90deg, currentColor 0 1px, transparent 1px ${spacing}px)`,
-            }}
-          />
+        <motion.div style={{ x: tapeX, width: (max - min) * perUnit + 1, left: '50%' }} className="wp-ruler-tape pointer-events-none absolute top-0 h-full">
+          <span className="absolute inset-x-0 bottom-0.5 h-2.5 opacity-45" style={{ backgroundImage: `repeating-linear-gradient(90deg, currentColor 0 1px, transparent 1px ${spacing}px)` }} />
           {majors.map(mark => (
-            <span
-              key={mark}
-              style={{ left: (mark - min) * perUnit }}
-              className="absolute bottom-0 flex -translate-x-1/2 flex-col items-center"
-            >
-              <span className="text-[9px] leading-none font-medium text-base-content/55 tabular-nums">{mark}</span>
-              <span className="mt-0.5 h-3 w-[1.5px] bg-base-content/55" />
+            <span key={mark} style={{ left: (mark - min) * perUnit }} className="absolute bottom-0 flex -translate-x-1/2 flex-col items-center">
+              <span className="text-[11px] leading-none font-medium text-base-content/68 tabular-nums">{mark}</span>
+              <span className="mt-0.5 h-2.5 w-[1.5px] bg-base-content/55" />
             </span>
           ))}
         </motion.div>
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute top-0 bottom-0 left-1/2 w-[2px] -translate-x-1/2 rounded-full bg-primary shadow-[0_0_6px_var(--color-primary)]"
-        />
+        <span aria-hidden="true" className="pointer-events-none absolute top-0 bottom-0 left-1/2 w-[2px] -translate-x-1/2 rounded-full bg-primary shadow-[0_0_6px_var(--color-primary)]" />
       </div>
-      <span className="min-w-11 text-right text-xs font-bold text-primary">
+      <span className="min-w-11 text-right text-xs font-bold text-primary-ink">
         <RollingDigits value={`${snappedValue}${unit}`} />
       </span>
     </div>

@@ -1,15 +1,30 @@
-const MAX_CACHED_FRAMES = 32
+const MAX_CACHED_FRAMES = 12
+const MAX_SNAPSHOT_EDGE = 640
+const POSTER_MAX_AGE_MS = 1500
 const lastFrameCache = new Map()
 const posterUrlCache = new Map()
+let scratchCanvas = null
+let tempSourceCanvas = null
 
-export function rememberSceneFrame(id, width, height, rgba) {
-  if (!id || width <= 0 || height <= 0 || !rgba?.byteLength) return
-  if (lastFrameCache.has(id)) {
-    lastFrameCache.delete(id)
-  }
-  // Copy bytes so pooled/detached ArrayBuffers cannot corrupt cached posters
-  lastFrameCache.set(id, { width, height, rgba: new Uint8ClampedArray(rgba) })
-  posterUrlCache.delete(id)
+function getScratchCanvas(w, h) {
+  if (typeof document === 'undefined') return null
+  if (!scratchCanvas) scratchCanvas = document.createElement('canvas')
+  if (scratchCanvas.width !== w) scratchCanvas.width = w
+  if (scratchCanvas.height !== h) scratchCanvas.height = h
+  return scratchCanvas
+}
+
+function getTempSourceCanvas(w, h) {
+  if (typeof document === 'undefined') return null
+  if (!tempSourceCanvas) tempSourceCanvas = document.createElement('canvas')
+  if (tempSourceCanvas.width !== w) tempSourceCanvas.width = w
+  if (tempSourceCanvas.height !== h) tempSourceCanvas.height = h
+  return tempSourceCanvas
+}
+
+function putCachedEntry(id, entry) {
+  if (lastFrameCache.has(id)) lastFrameCache.delete(id)
+  lastFrameCache.set(id, entry)
   if (lastFrameCache.size > MAX_CACHED_FRAMES) {
     const oldest = lastFrameCache.keys().next().value
     if (oldest !== undefined) {
@@ -17,6 +32,12 @@ export function rememberSceneFrame(id, width, height, rgba) {
       posterUrlCache.delete(oldest)
     }
   }
+}
+
+/** Zero-GPU-readback snapshot directly from an already-decoded RGBA frame in JS memory (bounded to <=960px edge). */
+export function rememberSceneFrameRaw(id, frame) {
+  if (!id || !frame || frame.width <= 0 || frame.height <= 0 || !frame.rgba || Math.max(frame.width, frame.height) > 960) return
+  putCachedEntry(id, { width: frame.width, height: frame.height, rgba: frame.rgba, at: performance.now() })
 }
 
 export function getCachedSceneFrame(id) {
@@ -29,21 +50,36 @@ export function getCachedSceneFrame(id) {
 
 export function getCachedScenePosterUrl(id) {
   if (!id) return ''
-  const cachedUrl = posterUrlCache.get(id)
-  if (cachedUrl) return cachedUrl
   const frame = lastFrameCache.get(id)
-  if (!frame || typeof document === 'undefined') return ''
+  const cached = posterUrlCache.get(id)
+  if (cached && (!frame || frame.at - cached.at <= POSTER_MAX_AGE_MS)) return cached.url
+  if (!frame || typeof document === 'undefined') return cached?.url ?? ''
   try {
-    const offscreen = document.createElement('canvas')
-    offscreen.width = frame.width
-    offscreen.height = frame.height
-    const ctx = offscreen.getContext('2d', { alpha: false })
-    if (!ctx) return ''
-    ctx.putImageData(new ImageData(frame.rgba, frame.width, frame.height), 0, 0)
-    const dataUrl = offscreen.toDataURL('image/jpeg', 0.9)
-    posterUrlCache.set(id, dataUrl)
-    return dataUrl
+    const maxDim = Math.max(frame.width, frame.height)
+    const scale = maxDim > MAX_SNAPSHOT_EDGE ? MAX_SNAPSHOT_EDGE / maxDim : 1
+    const outW = Math.max(1, Math.round(frame.width * scale))
+    const outH = Math.max(1, Math.round(frame.height * scale))
+    const offscreen = getScratchCanvas(outW, outH)
+    const ctx = offscreen?.getContext('2d', { alpha: false })
+    if (!ctx) return cached?.url ?? ''
+    if (outW === frame.width && outH === frame.height) {
+      ctx.putImageData(new ImageData(frame.rgba, frame.width, frame.height), 0, 0)
+    } else {
+      const srcCanvas = getTempSourceCanvas(frame.width, frame.height)
+      const srcCtx = srcCanvas?.getContext('2d', { alpha: false })
+      if (!srcCtx) return cached?.url ?? ''
+      srcCtx.putImageData(new ImageData(frame.rgba, frame.width, frame.height), 0, 0)
+      ctx.drawImage(srcCanvas, 0, 0, outW, outH)
+    }
+    const url = offscreen.toDataURL('image/jpeg', 0.88)
+    posterUrlCache.set(id, { url, at: frame.at })
+    return url
   } catch {
-    return ''
+    return cached?.url ?? ''
   }
+}
+
+export function clearSceneFrameCache() {
+  lastFrameCache.clear()
+  posterUrlCache.clear()
 }

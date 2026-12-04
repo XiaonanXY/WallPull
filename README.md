@@ -23,10 +23,11 @@
 
 ## 核心亮点一眼看懂
 
-- **绿色单文件，双击即用**：Rust 原生桌面底座 + 内嵌前端资源，Windows 端单文件约 `12 MB`，无需安装 .NET 等繁重运行库，自动全盘识别本机 Steam 创意工坊目录。
-- **纯 Rust 原生硬核解包**：无需借助外部工具，直接解析 `scene.pkg` 与 `.tex` 贴图（含 LZ4 / DXT 解码与精灵图集切分），甚至能在**透视拆解台**里单独开关人物/背景图层、一键去背景导出纯透明立绘 PNG。
-- **零中转复制发图发视频**：卡片右键「复制原图 / 复制原视频」，直接在微信、QQ 等聊天窗口 `Ctrl+V` 粘贴发出原片，不用再打开导出文件夹翻找。
-- **内置超级工具箱（3 套工作台形态）**：集成了收藏一键本地永久典藏（防原作者删库跑路）、重复壁纸安全清理、创意工坊跨盘 `mklink /J` 无感迁移、图片/音视频全格式转换，以及大视频 H.265 瘦身压缩。
+- **绿色单文件，双击即用**：Rust 原生桌面底座 + 内嵌前端资源，Windows 端单文件约 `16 MB`，静态内嵌 VC++ 运行库无需安装依赖，自动全盘识别本机 Steam 创意工坊目录并支持本地图片/视频一键导入。
+- **纯 Rust 2D 场景实时渲染、60fps 录屏与透视拆解**：内置 OpenGL 2D 场景实时渲染引擎，无需启动 Wallpaper Engine 即可在画廊与详情页实时播放并调参、离线录制 60fps 带配乐高清 MP4，或直解 `scene.pkg` 与 `.tex` 贴图并在**透视拆解台**中独立开关图层、一键去背景导出纯透明立绘 PNG。
+- **双引擎 AI 图片/视频超分与 RIFE 60fps 补帧**：按需离线集成 Vulkan / DirectML 图片超分与 Video2X / DirectML 零落盘视频超分及 RIFE 补帧，支持后台无阻塞渲染、悬浮完成提醒与任意纵横比实时拖拽对比。
+- **零中转复制发图发视频**：卡片右键「复制原图 / 复制原视频」，直接在微信、QQ 等聊天窗口 `Ctrl+V` 粘贴发出原片；支持空格键 QuickLook 极速预览、自定义备注、隐藏壁纸与订阅时间排序。
+- **全能超级工具箱与云端更新**：集成离线永久备份（独立隔离不与工坊重复）、重复壁纸清理、Steam 工坊体检与绝版保护、创意工坊跨盘 `mklink /J` 无感迁移、图片/音视频全格式转换、H.265 瘦身压缩、超分引擎按需管理，以及 GitHub Releases 应用内云更新。
 - **WallPull iPad 原生随身端（iPadOS 15.4+）**：同仓内置纯净 SwiftUI + UIKit 原生平板客户端（`ipad/`），通过独立高速局域网频段与 Windows 端互联（与 LocalSend 彻底隔离），支持一键全部收入、无损剪贴板直推送微信、壁纸配乐电台及 2D 透视离线拆图。
 
 ---
@@ -166,7 +167,7 @@ WallPull 独有的纯 Rust **2D 透视拆解台**（直接解析 `scene.pkg` 图
 </p>
 
 右上角打开 **工具箱**，默认的 **「全景工作台」** 将六大壁纸库运维与本地媒体工具平铺在一屏内：
-1. **收藏典藏（防跑路）**：将 `♥ 收藏` 的壁纸一键脱壳写入独立本地工程（通常位于 `projects/myprojects`），**即便原作者日后下架或自己取消订阅也能长期离线保留**；可随时打开典藏目录，并自由开关主画廊卡片上的 **「已典藏」** 角标。
+1. **收藏典藏（防跑路）**：将 `♥ 收藏` 的壁纸一键脱壳写入独立「离线永久保险箱」目录（完全隔离于 Wallpaper Engine 自动扫描目录，不会造成重复壁纸），**即便原作者日后下架或自己取消订阅也能长期离线保留**；可随时打开典藏目录，并自由开关主画廊卡片上的 **「已典藏」** 角标。
 2. **格式转换**：拖入外部任意图片/视频/音频批量转换（支持 PNG / JPG / WebP / AVIF / ICO 多尺寸图标、MP4 H.264 / H.265 / GIF / 静音视频、MP3 / FLAC / WAV / OGG 提取互转）。
 3. **解包 `.pkg` / `.tex` 文件**：不用打开整库，直接选硬盘里单独的 `.pkg` 或 `.tex` 贴图文件快速提取原图与音频。
 4. **重复壁纸清理**：智能排查同 ID 或同画面低清冗余订阅，确认后安全移入 **系统回收站**，错删可随时找回。
@@ -406,7 +407,7 @@ Windows 与 iPad 双端 **2D 透视拆解台** 同步新增 **「原图对比 / 
 ## 下载与使用（普通用户）
 
 ### Windows 桌面端
-1. 前往仓库右侧的 **[Releases](../../releases)** 页面，下载最新版本的 **`WallPull.exe`**（单文件约 `12 MB`，下载后放到任意路径双击即可运行，无需安装）。
+1. 前往仓库右侧的 **[Releases](../../releases)** 页面，下载最新版本的 **`WallPull.exe`**（单文件约 `16 MB`，下载后放到任意路径双击即可运行，无需安装）。
 2. **运行环境要求**：
    - Windows 10 / Windows 11（64 位）
    - Microsoft Edge WebView2 Runtime（Windows 11 默认自带，绝大多数 Windows 10 已自动安装）
@@ -479,20 +480,29 @@ WallPull/
 │   ├── main.rs            # 入口与命令行诊断（--self-test / --bench-studio）
 │   ├── window.rs          # 原生 Win32 无边框窗口、暗色标题栏与 DPI 适配
 │   ├── bridge.rs          # WebView2 桥接、自定义虚拟域名媒体流与消息路由
+│   ├── live_scene.rs      # OpenGL 2D 动态场景实时渲染与 60fps 离线录屏
+│   ├── upscaler.rs        # 双引擎图片/视频 AI 超分、RIFE 补帧与按需模型管理
+│   ├── updater.rs         # GitHub Releases 应用内云更新检测、校验与原地升级
 │   ├── localsend.rs       # 独立 WallPull 局域网频段发现、双向传输与资产/拆图 API
 │   ├── scanner.rs         # Steam/工坊目录探测、project.json 解析与增量索引缓存
 │   ├── pkg.rs             # 纯 Rust Wallpaper Engine .pkg 拆包器
 │   ├── tex.rs             # 纯 Rust .tex 贴图解码器（RGBA/DXT/LZ4/精灵图集）
+│   ├── scene_preview.rs   # 2D 场景画布与静态预览校验合成
 │   ├── scene_studio.rs    # Scene 场景工程解析与多图层透明合成引擎
-│   ├── actions.rs         # 本地典藏、跨盘 NTFS 联接迁移与外部媒体操作
+│   ├── image_capture.rs   # 原图无损比例裁切与高清截帧输出
+│   ├── actions.rs         # 离线独立备份、工坊体检、跨盘迁移与外部媒体操作
 │   ├── duplicates.rs      # 重复壁纸识别与系统回收站安全删除
 │   ├── media.rs           # FFmpeg 调用与多尺寸 ICO 图标编码
 │   ├── settings.rs        # 本机配置持久化与显卡硬件信息读取
 │   ├── tray.rs            # 系统托盘驻留支持
+│   ├── tray_menu.rs       # 自绘 MiSans 亮暗双色圆角系统托盘菜单
+│   ├── tray_actions.rs    # 托盘快捷换壁纸与导出目录动作
 │   ├── clipboard.rs       # Windows 原生剪贴板文件与文本复制
-│   ├── process_runner.rs  # 无黑框子进程封装
-│   ├── we_bridge.rs       # Wallpaper Engine 本地路径识别
+│   ├── process_runner.rs  # 无黑框子进程封装与 Job Object 托管
+│   ├── we_bridge.rs       # Wallpaper Engine 本地路径识别与安全切壁纸桥接
 │   └── models.rs          # 前后端共享数据结构定义
+├── vendor/
+│   └── apolline-scene/    # 本地集成并适配的 Apolline Scene 2D 实时渲染引擎
 ├── app.manifest           # Windows DPI 感知与 Common Controls 6 清单
 ├── build.rs               # 图标与文件版本资源嵌入脚本
 ├── Cargo.toml             # Rust 依赖与 Release LTO/Strip 配置
@@ -504,11 +514,12 @@ WallPull/
 
 ## 技术栈与开源致谢
 
-- **Windows 桌面内核（Rust）**：`windows-rs`、`webview2-com`、`include_dir`、`image`、`lewton`、`rayon`、`serde`、`rustls`、`ureq`、`rfd`
-- **前端与视觉交互**：React 19、Vite、Tailwind CSS v4、DaisyUI 5、Motion、Appica UI、[React Bits](https://github.com/DavidHDev/react-bits) 交互组件灵感、Phosphor Icons、Hugeicons、MiSans 字体
+- **Windows 桌面内核（Rust）**：`windows-rs`、`webview2-com`、`apolline-scene`、`glow`、`glutin`、`winit`、`ort (DirectML)`、`include_dir`、`image`、`lz4_flex`、`lewton`、`rayon`、`serde`、`rustls`、`ureq`、`zip`、`rfd`
+- **前端与视觉交互**：React 19、Vite 8、Tailwind CSS v4、DaisyUI 5、Motion、[React Bits](https://github.com/DavidHDev/react-bits) 交互组件灵感、Phosphor Icons、MiSans 字体
 - **iPad 原生随身端（Apple）**：Swift 5、SwiftUI、UIKit、AVFoundation、CoreGraphics、ImageIO、CryptoKit、XcodeGen
-- **2D 场景渲染引擎致谢**：Windows 端内置 2D 场景壁纸实时动态渲染基于开源项目 **[Apolline Scene](https://github.com/Pisosenie/apolline-scene)**（MIT / Apache-2.0）进行本地集成与适配改造，相关源码归属与许可声明已完整保留于 `vendor/apolline-scene/`。
+- **2D 场景渲染引擎致谢**：Windows 端内置 2D 场景壁纸实时动态渲染与离线录屏基于开源项目 **[Apolline Scene](https://github.com/Pisosenie/apolline-scene)**（MIT / Apache-2.0）进行本地集成与适配改造，相关源码归属与许可声明已完整保留于 `vendor/apolline-scene/`。
 - **跨端传输协议致谢**：双端局域网发现与两阶段文件传输模型的设计灵感参考并致敬开源项目 **[LocalSend](https://github.com/localsend/localsend)**（Apache-2.0，[LocalSend Protocol v2](https://github.com/localsend/protocol)），由 Rust 与 Swift 原生独立实现并运行于 WallPull 专属隔离频段，与原版 LocalSend 互不干扰。
+- **本地 AI 超分与补帧引擎致谢**：图片与视频双引擎本地离线 AI 超分与补帧能力按需调用 **[Video2X](https://github.com/k4yt3x/video2x)**（LGPL-3.0）、**[realcugan-ncnn-vulkan](https://github.com/nihui/realcugan-ncnn-vulkan)**（MIT）、**[upscayl-ncnn](https://github.com/upscayl/upscayl-ncnn)**（AGPL-3.0）、**[ONNX Runtime](https://github.com/microsoft/onnxruntime)**（MIT）及社区公开模型（Anime4K、RIFE、Real-ESRGAN、UltraSharpV2、AnimeSharp、Nomos / ClearReality 等），由用户按需独立下载至本地引擎目录，未静态编入主程序本体。
 
 ---
 

@@ -68,5 +68,8 @@ export default function useProjectPreview(sendNativeMessage) {
     return true
   }, [invalidate])
 
-  return { reset, invalidate, handleMessage, liveScene, revisionById }
+  return useMemo(
+    () => ({ reset, invalidate, handleMessage, liveScene, revisionById }),
+    [handleMessage, invalidate, liveScene, reset, revisionById],
+  )
 }

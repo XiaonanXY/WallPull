@@ -2,6 +2,7 @@ import { Component, StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import 'misans/lib/Normal/MiSansVF.min.css'
 import './index.css'
+import './components.css'
 import App from './App.jsx'
 
 class AppErrorBoundary extends Component {

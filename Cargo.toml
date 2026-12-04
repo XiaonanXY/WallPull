@@ -1,6 +1,6 @@
 [package]
 name = "WallPull"
-version = "1.0.6"
+version = "1.0.7"
 edition = "2024"
 authors = ["Xiaonan"]
 license = "GPL-3.0-only"
@@ -21,11 +21,13 @@ hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico"] }
 include_dir = "0.7"
 lewton = "0.10"
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "directml"] }
 raw-window-handle = "0.6"
 rayon = "1.10"
 regex = "1.11"
 rfd = "0.18"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -34,6 +36,7 @@ urlencoding = "2.1"
 webview2-com = "0.39.1"
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 winreg = "0.56"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [dependencies.windows]
 version = "0.62"

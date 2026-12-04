@@ -1,5 +1,3 @@
-import './BorderGlow.css'
-
 export default function BorderGlow({
   children,
   active = false,
@@ -16,6 +14,7 @@ export default function BorderGlow({
         '--selection-accent': accentColor,
       }}
     >
+      {active ? <span className="border-glow-ring" aria-hidden="true" /> : null}
       <div className="border-glow-inner">{children}</div>
     </div>
   )

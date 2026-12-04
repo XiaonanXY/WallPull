@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react'
+import { prefersReducedMotion } from '../appConfig.js'
 
 export const SPARK_EVENT = 'wallpapervault:spark'
 
@@ -12,6 +13,8 @@ export default function ClickSpark({
   const canvasRef = useRef(null)
   const sparksRef = useRef([])
   const animationRef = useRef(0)
+  const sparkColorRef = useRef(sparkColor)
+  sparkColorRef.current = sparkColor
   const scale = Math.max(0, Number(sizePercent) || 0) / 100
   const effectiveDuration = duration * Math.max(1, Math.min(5, Math.sqrt(scale)))
 
@@ -50,7 +53,7 @@ export default function ClickSpark({
       const y2 = spark.y + (distance + lineLength) * Math.sin(spark.angle)
 
       context.globalAlpha = 1 - progress
-      context.strokeStyle = sparkColor
+      context.strokeStyle = sparkColorRef.current
       context.lineWidth = Math.max(1.5, Math.min(120, 2 * Math.pow(scale, 0.75)))
       context.lineCap = 'round'
       context.beginPath()
@@ -66,11 +69,10 @@ export default function ClickSpark({
     } else {
       animationRef.current = 0
     }
-  }, [effectiveDuration, scale, sparkColor])
+  }, [effectiveDuration, scale])
 
   const emit = useCallback((x, y) => {
-    if (scale <= 0) return
-    if (globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+    if (scale <= 0 || prefersReducedMotion()) return
     const now = performance.now()
     const burst = Array.from({ length: sparkCount }, (_, index) => ({
       x,

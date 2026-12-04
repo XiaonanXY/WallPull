@@ -1,739 +1,524 @@
-import { useEffect, useMemo, useState } from 'react'
-import { createPortal } from 'react-dom'
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { ANIMATED_MODAL_BACKDROP_STYLE, getAnimatedBackdropMotion, getAnimatedModalMotion } from '../utils/animatedModalMotion.js'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { AnimatePresence, motion } from 'motion/react'
 import {
-  ArrowsLeftRight,
-  Check,
-  FileZip,
-  FilmStrip,
-  FolderOpen,
-  HardDrive,
-  Lightning,
-  MagnifyingGlass,
-  Package,
-  SlidersHorizontal,
-  Sparkle,
-  Toolbox,
-  Trash,
-  Vault,
-  X,
+  ArrowsLeftRight, Check, CheckCircle, CloudArrowDown, FilmStrip, FolderOpen, HardDrive, Image as ImageIcon,
+  Lightning, MagicWand, MagnifyingGlass, MusicNotes, Package, Plus, ShieldWarning, SlidersHorizontal,
+  Sparkle, Stop, Toolbox, Trash, Vault, X,
 } from '@phosphor-icons/react'
-import { formatBytes } from '../appConfig.js'
+import { formatBytes, getMediaFormatTone, inferExtFromTask } from '../appConfig.js'
+import { useToolboxTask } from '../hooks/useActivityStore.js'
 import FfmpegStatusBanner from './ui/FfmpegStatusBanner.jsx'
 import FluxProgressBar from './reactbits/FluxProgressBar.jsx'
+import ParticleWorkStage from './ui/ParticleFileStage.jsx'
+import SegmentedControl from './ui/SegmentedControl.jsx'
+import SidebarModalShell from './ui/SidebarModalShell.jsx'
+import SpringProgressBar from './ui/SpringProgressBar.jsx'
 
 const SIDEBAR_SECTIONS = [
   { id: 'format', label: '格式转换', subtitle: '批量转换本地图片、视频与常见音频格式', icon: ArrowsLeftRight },
-  { id: 'cleanup', label: '空间整理', subtitle: '查找重复壁纸、迁移工坊目录与压缩大体积视频', icon: SlidersHorizontal },
-  { id: 'archive', label: '离线备份', subtitle: '把收藏的壁纸备份到本地目录，脱机也能保留', icon: Vault },
+  { id: 'cleanup', label: '空间整理', subtitle: '查找重复壁纸、工坊体检清理僵尸目录、迁移目录与压缩视频', icon: SlidersHorizontal },
+  { id: 'archive', label: '离线备份', subtitle: '把收藏的壁纸备份到独立离线目录，防删库且不会在 Wallpaper Engine 中重复显示', icon: Vault },
   { id: 'unpack', label: '文件解包', subtitle: '解包 Wallpaper Engine 的 .pkg 与 .tex 素材文件', icon: Package },
+  { id: 'upscaler', label: '超分引擎', subtitle: '按需下载管理图片与视频双引擎超分及补帧模型', icon: MagicWand },
 ]
 
 const FORMAT_GROUPS = [
-  {
-    title: '图片格式',
-    items: [
-      { value: 'png', label: 'PNG 无损' },
-      { value: 'jpg', label: 'JPG' },
-      { value: 'webp', label: 'WebP' },
-      { value: 'avif', label: 'AVIF' },
-      { value: 'ico', label: 'ICO 图标' },
-    ],
-  },
-  {
-    title: '视频处理',
-    items: [
-      { value: 'mp4', label: 'MP4 (H.264)' },
-      { value: 'mp4-h265', label: 'MP4 (H.265 压缩)' },
-      { value: 'gif', label: 'GIF 动图' },
-      { value: 'mute-mp4', label: '静音视频' },
-    ],
-  },
-  {
-    title: '音频提取与转换',
-    items: [
-      { value: 'mp3', label: 'MP3' },
-      { value: 'flac', label: 'FLAC 无损' },
-      { value: 'wav', label: 'WAV' },
-      { value: 'ogg', label: 'OGG' },
-    ],
-  },
+  { heading: '图片格式', items: [{ value: 'png', label: 'PNG 无损' }, { value: 'jpg', label: 'JPG' }, { value: 'webp', label: 'WebP' }, { value: 'avif', label: 'AVIF' }, { value: 'ico', label: 'ICO 图标' }] },
+  { heading: '视频处理', items: [{ value: 'mp4', label: 'MP4 (H.264)' }, { value: 'mp4-h265', label: 'MP4 (H.265 压缩)' }, { value: 'gif', label: 'GIF 动图' }, { value: 'mute-mp4', label: '静音视频' }] },
+  { heading: '音频提取与转换', items: [{ value: 'mp3', label: 'MP3' }, { value: 'flac', label: 'FLAC 无损' }, { value: 'wav', label: 'WAV' }, { value: 'ogg', label: 'OGG' }] },
 ]
 
-const BADGE_OPTIONS = [
-  { value: false, label: '隐藏角标' },
-  { value: true, label: '显示角标' },
+const BADGE_OPTIONS = [{ value: false, label: '隐藏角标' }, { value: true, label: '显示角标' }]
+const UPSCALER_KIND_OPTIONS = [
+  { value: 'image', label: '图片 / 2D 场景引擎' },
+  { value: 'video', label: '视频超分 / 补帧引擎' },
 ]
 
 export default function SuperToolboxDialog({
-  open,
-  busy = false,
-  taskProgress = null,
-  cancelling = false,
-  onCancelTask,
-  onClose,
-  wallpapers = [],
-  favoriteIds = [],
-  toolboxFiles = [],
-  setToolboxFiles,
-  migrationStatus = null,
-  settings = {},
-  persistSettings,
-  isNative,
-  sendNativeMessage,
-  onOpenDuplicates,
-  ffmpegStatus = null,
+  open, onCancelTask, onClose, wallpapers = [], favoriteIds = [], toolboxFiles = [], setToolboxFiles,
+  migrationStatus = null, settings = {}, persistSettings, isNative, sendNativeMessage,
+  onOpenDuplicates, onOpenWorkshopHealth, upscalerState = null, ffmpegStatus = null,
 }) {
+  const { busy, progress: taskProgress, cancelling } = useToolboxTask()
   const [sidebarTab, setSidebarTab] = useState('format')
+  const [upscalerKindTab, setUpscalerKindTab] = useState('image')
   const [targetFormat, setTargetFormat] = useState('png')
   const [selectedVideoIds, setSelectedVideoIds] = useState([])
+  const [recentDoneKind, setRecentDoneKind] = useState(null)
+  const prevTaskRef = useRef({ kind: null, cancelling: false })
 
   useEffect(() => {
-    if (!open || !isNative) return
-    sendNativeMessage('toolbox.migration.status', {})
-  }, [isNative, open, sendNativeMessage])
-
-  useEffect(() => {
-    if (!open) return undefined
-    const onKeyDown = e => {
-      if (e.key === 'Escape') onClose?.()
+    if (open && isNative) {
+      sendNativeMessage('toolbox.migration.status', {})
+      sendNativeMessage('upscaler.status.request', {})
     }
-    globalThis.addEventListener('keydown', onKeyDown)
-    return () => globalThis.removeEventListener('keydown', onKeyDown)
-  }, [onClose, open])
+  }, [isNative, open, sendNativeMessage])
 
   const liveIds = useMemo(() => new Set(wallpapers.map(w => w.id)), [wallpapers])
   const liveFavoriteIds = useMemo(() => favoriteIds.filter(id => liveIds.has(id)), [favoriteIds, liveIds])
-  const archivedSet = useMemo(
-    () => new Set(wallpapers.filter(w => w.isArchivedOffline).map(w => w.id)),
-    [wallpapers],
-  )
-  const unarchivedFavoriteIds = useMemo(
-    () => liveFavoriteIds.filter(id => !archivedSet.has(id)),
-    [archivedSet, liveFavoriteIds],
-  )
+  const archivedSet = useMemo(() => new Set(wallpapers.filter(w => w.isArchivedOffline).map(w => w.id)), [wallpapers])
+  const unarchivedFavoriteIds = useMemo(() => liveFavoriteIds.filter(id => !archivedSet.has(id)), [archivedSet, liveFavoriteIds])
   const archivedFavoriteCount = liveFavoriteIds.length - unarchivedFavoriteIds.length
-  const showArchivedBadge = Boolean(settings?.showArchivedBadge)
-  const activeTaskKind = busy ? (taskProgress?.taskKind || null) : null
-  const activeSectionMeta =
-    SIDEBAR_SECTIONS.find(sec => sec.id === sidebarTab) || SIDEBAR_SECTIONS[0]
+  const activeTaskKind = busy ? taskProgress?.taskKind || null : null
+
+  useEffect(() => {
+    const prev = prevTaskRef.current
+    prevTaskRef.current = { kind: activeTaskKind, cancelling }
+    if (open && !activeTaskKind && (prev.kind === 'convert' || prev.kind === 'unpack') && !prev.cancelling) {
+      setRecentDoneKind(prev.kind)
+      const timer = globalThis.setTimeout(() => setRecentDoneKind(cur => (cur === prev.kind ? null : cur)), 2800)
+      return () => globalThis.clearTimeout(timer)
+    }
+    if (activeTaskKind) setRecentDoneKind(null)
+    return undefined
+  }, [activeTaskKind, cancelling, open])
+
+  useEffect(() => { if (!open) setRecentDoneKind(null) }, [open])
+
+  const suppressTopBanner =
+    (sidebarTab === 'unpack' && activeTaskKind === 'unpack') ||
+    (sidebarTab === 'format' && activeTaskKind === 'convert')
 
   const largeVideos = useMemo(
     () =>
       wallpapers
-        .filter(w => {
-          if (w.type !== 'video' || (w.fileSize || 0) < 35 * 1024 * 1024) return false
-          if (typeof w.isSlimmableMp4 === 'boolean') return w.isSlimmableMp4
-          const cleanUrl = (w.mediaUrl || '').split('?')[0].toLowerCase()
-          return cleanUrl.endsWith('.mp4')
-        })
+        .filter(w => w.type === 'video' && (w.fileSize || 0) >= 35 * 1024 * 1024 && (typeof w.isSlimmableMp4 === 'boolean' ? w.isSlimmableMp4 : (w.mediaUrl || '').split('?')[0].toLowerCase().endsWith('.mp4')))
         .sort((a, b) => (b.fileSize || 0) - (a.fileSize || 0))
         .slice(0, 12),
     [wallpapers],
   )
 
-  const toggleVideoId = id => {
-    setSelectedVideoIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]))
-  }
-
   const activeVideoIds = useMemo(() => {
     const valid = new Set(largeVideos.map(v => v.id))
     return selectedVideoIds.filter(id => valid.has(id))
   }, [largeVideos, selectedVideoIds])
+  const allVideosSelected = largeVideos.length > 0 && largeVideos.every(v => activeVideoIds.includes(v.id))
 
-  const allVideosSelected =
-    largeVideos.length > 0 && largeVideos.every(v => activeVideoIds.includes(v.id))
+  const archiveButtonLabel =
+    activeTaskKind === 'archive' ? '正在备份…'
+      : liveFavoriteIds.length > 0 && unarchivedFavoriteIds.length === 0 ? '已全部备份'
+      : archivedFavoriteCount > 0 ? `备份新增收藏 (${unarchivedFavoriteIds.length})`
+      : `备份全部收藏 (${liveFavoriteIds.length})`
 
-  const toggleAllVideos = () => {
-    if (allVideosSelected) {
-      setSelectedVideoIds([])
-    } else {
-      setSelectedVideoIds(largeVideos.map(v => v.id))
-    }
-  }
+  return (
+    <SidebarModalShell
+      open={Boolean(open)} onClose={onClose} priority={50}
+      ariaLabel="工具箱" closeAriaLabel="关闭工具箱" navAriaLabel="工具箱功能分类" pillLayoutId="toolbox-sidebar-active-pill"
+      panelClassName="h-[min(86vh,700px)] w-full max-w-[920px] md:grid-cols-[200px_minmax(0,1fr)]" bodyClassName="px-6 py-4"
+      sections={SIDEBAR_SECTIONS} activeSection={sidebarTab} onSelectSection={setSidebarTab}
+      topBanner={
+        <>
+          {ffmpegStatus && !ffmpegStatus.available ? (
+            <div className="shrink-0 border-b border-base-300/60 px-6 py-2.5">
+              <FfmpegStatusBanner
+                compact status={ffmpegStatus} isNative={isNative}
+                onRefresh={() => sendNativeMessage('ffmpeg.status.request', {})}
+                onOpenToolsDir={() => sendNativeMessage('ffmpeg.open-tools-dir.request', {})}
+                onPickExe={() => sendNativeMessage('ffmpeg.pick-exe.request', {})}
+                onClearCustom={() => sendNativeMessage('ffmpeg.clear-custom.request', {})}
+              />
+            </div>
+          ) : null}
+          <AnimatePresence initial={false}>
+            {busy && taskProgress && !suppressTopBanner ? (
+              <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }} transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }} className="shrink-0 overflow-hidden border-b border-base-300/60 bg-base-200/35 px-6">
+                <div className="py-3"><FluxProgressBar progress={taskProgress} cancelling={cancelling} onCancel={onCancelTask} /></div>
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
+        </>
+      }
+      sidebarHeader={
+        <div className="flex items-center gap-2.5 px-5 pt-5 pb-3">
+          <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-primary/14 text-primary-ink"><Toolbox size={16} weight="fill" /></span>
+          <h2 className="text-[17px] font-semibold tracking-tight">工具箱</h2>
+        </div>
+      }
+      renderSectionAccessory={(sec, active) => {
+        const count = sec.id === 'archive' ? liveFavoriteIds.length : sec.id === 'cleanup' ? largeVideos.length : sec.id === 'format' ? toolboxFiles.length : 0
+        return count > 0 ? <span className={`relative z-10 rounded-full px-1.5 py-0.5 text-[11px] leading-none tabular-nums ${active ? 'bg-primary-content/20 text-primary-content' : 'bg-base-300/75 text-base-content/70'}`}>{count}</span> : null
+      }}
+    >
+      {sidebarTab === 'format' ? (
+        <div className="space-y-3.5 rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-sm font-semibold"><ArrowsLeftRight size={16} weight="bold" className="text-primary-ink" />批量格式转换</h3>
+            <div className="flex items-center gap-1.5">
+              {toolboxFiles.length > 0 ? <button type="button" className="btn btn-ghost btn-xs" onClick={() => setToolboxFiles([])}><Trash size={13} />清空</button> : null}
+              <button type="button" className="btn btn-primary btn-xs rounded-full px-3" disabled={!isNative} onClick={() => sendNativeMessage('toolbox.media.pick', {})}><FolderOpen size={13} weight="bold" />添加文件…</button>
+            </div>
+          </div>
 
-  const archiveButtonLabel = activeTaskKind === 'archive'
-    ? '正在备份…'
-    : liveFavoriteIds.length > 0 && unarchivedFavoriteIds.length === 0
-      ? '已全部备份'
-      : archivedFavoriteCount > 0
-        ? `备份新增收藏 (${unarchivedFavoriteIds.length})`
-        : `备份全部收藏 (${liveFavoriteIds.length})`
+          <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
+            <div className="lg:col-span-5">
+              {activeTaskKind === 'convert' || recentDoneKind === 'convert' ? (
+                <ParticleWorkStage
+                  compact
+                  ext={inferExtFromTask(taskProgress?.message, 'convert', targetFormat)}
+                  status={activeTaskKind === 'convert' ? 'active' : 'done'}
+                  progress={activeTaskKind === 'convert' ? taskProgress?.overallPercent ?? null : 100}
+                  heading={activeTaskKind === 'convert' ? '正在批量转换格式…' : '格式转换已完成'}
+                  subtitle={activeTaskKind === 'convert'
+                    ? (taskProgress?.message || '移动鼠标可引导粒子流汇入目标文档')
+                    : '转换结果已输出到保存目录，可继续添加文件。'}
+                  cancellable={taskProgress?.cancellable !== false}
+                  cancelling={cancelling}
+                  onCancel={onCancelTask}
+                />
+              ) : !toolboxFiles.length ? (
+                <div className="flex min-h-48 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-base-300 bg-base-100/65 px-4 py-6 text-center">
+                  <div className="flex items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/12 px-2.5 py-1 text-[11px] font-medium text-sky-600 dark:text-sky-300">
+                      <ImageIcon size={12} weight="duotone" />图片
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-violet-500/12 px-2.5 py-1 text-[11px] font-medium text-violet-600 dark:text-violet-300">
+                      <FilmStrip size={12} weight="duotone" />视频
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/12 px-2.5 py-1 text-[11px] font-medium text-rose-600 dark:text-rose-300">
+                      <MusicNotes size={12} weight="duotone" />音频
+                    </span>
+                  </div>
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-semibold text-base-content">添加需要批量转换的本地文件</p>
+                    <p className="text-[11px] text-base-content/62">支持图片、视频与常见音频混合队列转换</p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!isNative}
+                    onClick={() => sendNativeMessage('toolbox.media.pick', {})}
+                    className="btn btn-xs wp-action-btn h-7 gap-1 rounded-full px-3 text-[11px]"
+                  >
+                    <FolderOpen size={12} weight="bold" />选择本地文件
+                  </button>
+                </div>
+              ) : (
+                <div className="min-h-48 rounded-xl border border-dashed border-base-300 bg-base-100/60 p-3">
+                  <ul className="wp-subtle-scroll max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                    {toolboxFiles.map(file => {
+                      const extTone = getMediaFormatTone(file.ext)
+                      return (
+                        <li key={file.path} className="flex items-center justify-between gap-2 rounded-lg border border-base-300/70 bg-base-100 px-3 py-1.5 text-xs">
+                          <span className="truncate font-medium">{file.name}</span>
+                          <div className="flex shrink-0 items-center gap-2 text-base-content/68">
+                            <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase ${extTone.badgeClass}`}>{file.ext}</span>
+                            <span className="tabular-nums">{formatBytes(file.size)}</span>
+                            <button type="button" aria-label={`移除 ${file.name}`} onClick={() => setToolboxFiles(prev => prev.filter(f => f.path !== file.path))} className="inline-flex h-5 w-5 items-center justify-center rounded-full text-base-content/68 hover:bg-base-content/10 hover:text-error"><X size={11} weight="bold" /></button>
+                          </div>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                </div>
+              )}
+            </div>
 
-  const renderArchiveCard = () => (
-    <div className="rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
-      <div className="flex flex-wrap items-start justify-between gap-2.5">
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <Vault size={17} weight="fill" className="shrink-0 text-primary" />
-            <h3 className="text-sm font-semibold">收藏离线备份</h3>
-            <span className="rounded-full bg-base-300/60 px-2.5 py-0.5 text-[11px] font-medium text-base-content/75 tabular-nums">
-              已收藏 {liveFavoriteIds.length} 项 · 已备份 {archivedFavoriteCount} 项
-            </span>
+            <div className="space-y-3 lg:col-span-7">
+              <div className="space-y-2.5 rounded-xl border border-base-300/70 bg-base-100/60 p-3">
+                {FORMAT_GROUPS.map(group => (
+                  <div key={group.heading} className="space-y-1">
+                    <p className="text-[11px] font-semibold text-base-content/68">{group.heading}</p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {group.items.map(opt => (
+                        <button key={opt.value} type="button" onClick={() => setTargetFormat(opt.value)} className={`btn btn-xs h-7 px-3 ${targetFormat === opt.value ? 'btn-primary' : 'btn-ghost bg-base-200/70'}`}>{opt.label}</button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button" className="btn btn-primary btn-sm gap-1.5 px-5" disabled={!isNative || busy || !toolboxFiles.length}
+                  onClick={() => sendNativeMessage('toolbox.media.convert', { paths: toolboxFiles.map(f => f.path), targetFormat, stripMetadata: true, trimTransparency: false })}
+                >
+                  {activeTaskKind === 'convert' ? <span className="loading loading-spinner loading-xs" /> : <Lightning size={15} weight="fill" />}
+                  {activeTaskKind === 'convert' ? '正在转换…' : `开始转换 (${toolboxFiles.length})`}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
-      </div>
-
-      {migrationStatus?.archiveDirectory ? (
-        <p className="mt-2 truncate text-xs text-base-content/55">
-          备份目录：{migrationStatus.archiveDirectory}
-        </p>
       ) : null}
 
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            disabled={!isNative || busy || unarchivedFavoriteIds.length === 0}
-            onClick={() =>
-              sendNativeMessage('wallpapers.archive-offline.request', {
-                ids: unarchivedFavoriteIds,
-              })
-            }
-          >
-            {activeTaskKind === 'archive' ? <span className="loading loading-spinner loading-xs" /> : null}
-            {archiveButtonLabel}
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm wp-action-btn gap-1.5"
-            disabled={!isNative}
-            onClick={() => sendNativeMessage('wallpapers.open-archive-dir.request', {})}
-          >
-            <FolderOpen size={15} weight="bold" />
-            打开目录
-          </button>
-        </div>
+      {sidebarTab === 'upscaler' ? (() => {
+        const models = upscalerState?.status?.models ?? []
+        const downloading = Boolean(upscalerState?.downloading)
+        const dlProg = upscalerState?.downloadProgress
+        const isVideoKind = upscalerKindTab === 'video'
+        const imgVk = models.filter(m => m.engine === 'vulkan')
+        const imgOnnx = models.filter(m => m.engine === 'onnx')
+        const vidV2x = models.filter(m => m.engine === 'video2x')
+        const vidOnnx = models.filter(m => m.engine === 'vonnx')
+        const vidAll = models.filter(m => m.mediaKind === 'video')
+        const vidFastIds = new Set(['video2x:anime4k-fast', 'video2x:anime4k-gan', 'vonnx:liveaction-span', 'vonnx:nomos-compact', 'video2x:rife-2x'])
+        const vidFast = vidAll.filter(m => vidFastIds.has(m.id))
+        const vidHq = vidAll.filter(m => !vidFastIds.has(m.id))
 
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs text-base-content/65">卡片备份角标</span>
-          <div className="wv-segmented" role="group" aria-label="卡片备份角标显示方式">
-            {BADGE_OPTIONS.map(opt => {
-              const active = showArchivedBadge === opt.value
-              return (
-                <button
-                  key={String(opt.value)}
-                  type="button"
-                  className="wv-segmented__item text-xs"
-                  aria-pressed={active}
-                  onClick={() =>
-                    persistSettings?.({ showArchivedBadge: opt.value })
-                  }
-                >
-                  {active ? (
-                    <motion.span
-                      layoutId="archive-badge-pill"
-                      className="wv-segmented__pill"
-                      transition={{ type: 'spring', duration: 0.28, bounce: 0 }}
-                    />
-                  ) : null}
-                  <span className="relative z-10">{opt.label}</span>
+        const groups = isVideoKind
+          ? [
+              { heading: '极速流畅引擎（几秒到十几秒出片，适合日常快速提清与补帧）', list: vidFast, pill: 'bg-amber-500/14 text-amber-700 dark:text-amber-300' },
+              { heading: '高画质专精引擎（精细修复画面细节，效果更好、耗时稍久）', list: vidHq, pill: 'bg-violet-500/14 text-violet-700 dark:text-violet-300' },
+            ]
+          : [
+              { heading: 'Vulkan 极速引擎（速度快、几秒出图，日常首选）', list: imgVk, pill: 'bg-sky-500/14 text-sky-700 dark:text-sky-300' },
+              { heading: 'DirectML 高画质引擎（细节还原最强，适合精选壁纸精修）', list: imgOnnx, pill: 'bg-violet-500/14 text-violet-700 dark:text-violet-300' },
+            ]
+
+        const grpA = (isVideoKind ? vidV2x : imgVk).filter(m => !m.custom)
+        const grpB = (isVideoKind ? vidOnnx : imgOnnx).filter(m => !m.custom)
+        const allAReady = grpA.length > 0 && grpA.every(m => m.installed)
+        const allBReady = grpB.length > 0 && grpB.every(m => m.installed)
+        const allReady = allAReady && allBReady
+        return (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <SegmentedControl
+                layoutId="toolbox-upscaler-kind"
+                ariaLabel="切换图片或视频超分引擎"
+                options={UPSCALER_KIND_OPTIONS}
+                value={upscalerKindTab}
+                itemClassName="text-xs"
+                onChange={setUpscalerKindTab}
+              />
+              <div className="flex items-center gap-1.5">
+                {!isVideoKind ? (
+                  <button type="button" disabled={!isNative || downloading} onClick={() => sendNativeMessage('upscaler.import-custom.request', {})} className="btn btn-ghost btn-xs h-7 gap-1 rounded-full px-2.5 text-xs">
+                    <Plus size={12} weight="bold" />导入模型
+                  </button>
+                ) : null}
+                <button type="button" disabled={!isNative} onClick={() => sendNativeMessage('upscaler.open-dir.request', {})} className="btn btn-ghost btn-xs h-7 gap-1 rounded-full px-2.5 text-xs">
+                  <FolderOpen size={12} weight="bold" />目录
                 </button>
-              )
-            })}
-          </div>
-        </div>
-      </div>
-    </div>
-  )
-
-  const renderDuplicateCard = () => (
-    <div className="flex h-full flex-col justify-between rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
-      <div>
-        <h3 className="flex items-center gap-2 text-sm font-semibold">
-          <MagnifyingGlass size={16} weight="bold" className="shrink-0 text-primary" />
-          重复壁纸
-        </h3>
-        <p className="mt-1 text-xs leading-relaxed text-base-content/60">
-          按画面特征找出内容重复的壁纸，快速释放重复占用的空间。
-        </p>
-      </div>
-      <div className="mt-4">
-        <button
-          type="button"
-          className="btn btn-sm wp-action-btn"
-          disabled={!isNative}
-          onClick={() => {
-            onClose?.()
-            onOpenDuplicates?.()
-          }}
-        >
-          扫描重复壁纸
-        </button>
-      </div>
-    </div>
-  )
-
-  const renderMigrationCard = () => (
-    <div className="flex h-full flex-col justify-between rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
-      <div>
-        <h3 className="flex items-center gap-2 text-sm font-semibold">
-          <HardDrive size={16} weight="fill" className="shrink-0 text-primary" />
-          目录迁移
-        </h3>
-        <p className="mt-1 break-all text-xs leading-relaxed text-base-content/60">
-          {migrationStatus?.workshopRoot
-            ? `当前目录：${migrationStatus.workshopRoot}（${formatBytes(migrationStatus.totalBytes)}）`
-            : '正在检测工坊目录…'}
-        </p>
-      </div>
-      {migrationStatus?.isJunction ? (
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-500/12 px-3 py-2 text-xs font-medium text-emerald-600 dark:text-emerald-400">
-          <span className="min-w-0 truncate">已映射至：{migrationStatus.linkTarget}</span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-xs shrink-0 gap-1"
-            disabled={!isNative || !migrationStatus.linkTarget}
-            onClick={() =>
-              sendNativeMessage('shell.open-path.request', {
-                path: migrationStatus.linkTarget,
-              })
-            }
-          >
-            <FolderOpen size={13} weight="bold" />
-            打开目录
-          </button>
-        </div>
-      ) : (
-        <div className="mt-4">
-          <button
-            type="button"
-            className="btn btn-outline btn-primary btn-sm"
-            disabled={!isNative || busy || !migrationStatus?.workshopRoot}
-            onClick={() => sendNativeMessage('toolbox.migration.execute', {})}
-          >
-            {activeTaskKind === 'migration' ? <span className="loading loading-spinner loading-xs" /> : null}
-            {activeTaskKind === 'migration' ? '正在迁移…' : '迁移到其他磁盘'}
-          </button>
-        </div>
-      )}
-    </div>
-  )
-
-  const renderVideoSlimCard = () => (
-    <div className="rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div>
-          <h3 className="flex items-center gap-2 text-sm font-semibold">
-            <FilmStrip size={16} weight="fill" className="shrink-0 text-primary" />
-            视频压缩
-          </h3>
-        </div>
-        <div className="flex items-center gap-1.5">
-          {largeVideos.length > 0 ? (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={toggleAllVideos}
-            >
-              {allVideosSelected ? '清空选择' : '全选'}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            disabled={
-              !isNative ||
-              busy ||
-              (activeVideoIds.length === 0 && largeVideos.length === 0)
-            }
-            onClick={() =>
-              sendNativeMessage('wallpapers.slim-videos.request', {
-                ids:
-                  activeVideoIds.length > 0
-                    ? activeVideoIds
-                    : largeVideos.map(v => v.id),
-              })
-            }
-          >
-            {activeTaskKind === 'slim-videos' ? <span className="loading loading-spinner loading-xs" /> : null}
-            {activeTaskKind === 'slim-videos'
-              ? '正在压缩…'
-              : activeVideoIds.length > 0
-                ? `压缩已选 (${activeVideoIds.length})`
-                : `全部压缩 (${largeVideos.length})`}
-          </button>
-        </div>
-      </div>
-
-      {largeVideos.length > 0 ? (
-        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-          {largeVideos.map(video => {
-            const checked = activeVideoIds.includes(video.id)
-            return (
-              <button
-                key={video.id}
-                type="button"
-                aria-pressed={checked}
-                onClick={() => toggleVideoId(video.id)}
-                className={`flex w-full items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left text-xs transition-colors ${
-                  checked
-                    ? 'border-primary bg-primary/10'
-                    : 'border-base-300/75 bg-base-100/80 hover:border-base-content/25'
-                }`}
-              >
-                <span className="flex min-w-0 items-center gap-2.5">
-                  <span
-                    className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors ${
-                      checked
-                        ? 'border-primary bg-primary text-primary-content'
-                        : 'border-base-content/30 bg-base-100 text-transparent'
-                    }`}
-                  >
-                    <Check size={10} weight="bold" />
-                  </span>
-                  <span className="truncate font-medium">{video.title}</span>
-                </span>
-                <span className="shrink-0 font-semibold tabular-nums text-primary">
-                  {formatBytes(video.fileSize)}
-                </span>
-              </button>
-            )
-          })}
-        </div>
-      ) : (
-        <p className="mt-3 text-xs text-base-content/55">
-          当前壁纸库内暂无超过 35 MB 的大体积视频文件。
-        </p>
-      )}
-    </div>
-  )
-
-  const renderFormatCard = () => (
-    <div className="space-y-3.5 rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="flex items-center gap-2 text-sm font-semibold">
-          <ArrowsLeftRight size={16} weight="bold" className="text-primary" />
-          批量格式转换
-        </h3>
-        <div className="flex items-center gap-1.5">
-          {toolboxFiles.length > 0 ? (
-            <button
-              type="button"
-              className="btn btn-ghost btn-xs"
-              onClick={() => setToolboxFiles([])}
-            >
-              <Trash size={13} />
-              清空
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="btn btn-primary btn-xs rounded-full px-3"
-            disabled={!isNative}
-            onClick={() => sendNativeMessage('toolbox.media.pick', {})}
-          >
-            <FolderOpen size={13} weight="bold" />
-            添加文件…
-          </button>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
-        <div className="min-h-48 rounded-xl border border-dashed border-base-300 bg-base-100/60 p-3 lg:col-span-5">
-          {toolboxFiles.length === 0 ? (
-            <div className="flex h-40 flex-col items-center justify-center gap-1.5 text-center">
-              <Sparkle size={20} weight="duotone" className="text-primary/75" />
-              <p className="text-xs text-base-content/70">
-                支持图片、视频与常见音频文件
-              </p>
-              <button
-                type="button"
-                className="btn btn-ghost btn-xs"
-                disabled={!isNative}
-                onClick={() => sendNativeMessage('toolbox.media.pick', {})}
-              >
-                选择本地文件
-              </button>
+              </div>
             </div>
-          ) : (
-            <ul className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
-              {toolboxFiles.map(file => (
-                <li
-                  key={file.path}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-base-300/70 bg-base-100 px-3 py-1.5 text-xs"
-                >
-                  <span className="truncate font-medium">{file.name}</span>
-                  <div className="flex shrink-0 items-center gap-2 text-base-content/55">
-                    <span className="badge badge-xs uppercase">{file.ext}</span>
-                    <span className="tabular-nums">{formatBytes(file.size)}</span>
-                    <button
-                      type="button"
-                      aria-label={`移除 ${file.name}`}
-                      onClick={() =>
-                        setToolboxFiles(prev => prev.filter(f => f.path !== file.path))
-                      }
-                      className="inline-flex h-5 w-5 items-center justify-center rounded-full text-base-content/50 hover:bg-base-content/10 hover:text-error"
-                    >
-                      <X size={11} weight="bold" />
-                    </button>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
 
-        <div className="space-y-3 lg:col-span-7">
-          <div className="space-y-2.5 rounded-xl border border-base-300/70 bg-base-100/60 p-3">
-            {FORMAT_GROUPS.map(group => (
-              <div key={group.title} className="space-y-1">
-                <p className="text-[11px] font-semibold text-base-content/55">
-                  {group.title}
-                </p>
-                <div className="flex flex-wrap gap-1.5">
-                  {group.items.map(opt => (
+            {downloading ? (
+              <div className="rounded-2xl border border-primary/25 bg-primary/8 p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-semibold">{dlProg?.currentItem || '正在下载超分组件…'}</p>
+                    <p className="mt-0.5 tabular-nums text-[11px] text-base-content/68">
+                      {dlProg?.totalBytes > 0 ? `${formatBytes(dlProg.downloadedBytes)} / ${formatBytes(dlProg.totalBytes)}` : `${Math.round(dlProg?.percent || 0)}%`}
+                    </p>
+                  </div>
+                  <button type="button" onClick={() => sendNativeMessage('upscaler.download.cancel', {})} className="btn btn-xs btn-error btn-soft h-7 gap-1 rounded-full px-3 text-xs">
+                    <Stop size={11} weight="fill" />取消
+                  </button>
+                </div>
+                <SpringProgressBar value={dlProg?.percent || 5} height={6} className="mt-2.5" />
+              </div>
+            ) : null}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-base-300/75 bg-base-200/42 px-4 py-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {allReady ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 px-3 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                    <CheckCircle size={14} weight="fill" />{isVideoKind ? '双视频引擎已全部就绪' : '双引擎专精模型已全部就绪'}
+                  </span>
+                ) : (
+                  <>
+                    {!allAReady ? (
+                      <button
+                        type="button"
+                        disabled={!isNative || downloading}
+                        onClick={() => sendNativeMessage('upscaler.download.request', { targets: [isVideoKind ? 'engine:video2x' : 'engine:vulkan'] })}
+                        className="btn btn-xs wp-action-btn h-7 gap-1 rounded-full px-3 text-xs"
+                      >
+                        <CloudArrowDown size={13} weight="bold" />{isVideoKind ? '仅下载 Video2X 引擎 (188MB)' : '仅下载 Vulkan 套件'}
+                      </button>
+                    ) : null}
+                    {!allBReady ? (
+                      <button
+                        type="button"
+                        disabled={!isNative || downloading}
+                        onClick={() => sendNativeMessage('upscaler.download.request', { targets: [isVideoKind ? 'engine:vonnx' : 'engine:onnx'] })}
+                        className="btn btn-xs wp-action-btn h-7 gap-1 rounded-full px-3 text-xs"
+                      >
+                        <CloudArrowDown size={13} weight="bold" />{isVideoKind ? '仅下载 ONNX 视频套件 (8MB)' : '仅下载 ONNX 套件'}
+                      </button>
+                    ) : null}
                     <button
-                      key={opt.value}
                       type="button"
-                      onClick={() => setTargetFormat(opt.value)}
-                      className={`btn btn-xs h-7 px-3 ${
-                        targetFormat === opt.value
-                          ? 'btn-primary'
-                          : 'btn-ghost bg-base-200/70'
-                      }`}
+                      disabled={!isNative || downloading}
+                      onClick={() => sendNativeMessage('upscaler.download.request', { targets: [isVideoKind ? 'video:all' : 'all'] })}
+                      className="btn btn-primary btn-xs h-7 gap-1 rounded-full px-3 text-xs"
                     >
-                      {opt.label}
+                      <Sparkle size={12} weight="fill" />{isVideoKind ? '两个视频引擎全部下载' : '两个引擎全部下载'}
                     </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {groups.map(group => (
+              <div key={group.heading} className="space-y-2 rounded-2xl border border-base-300/75 bg-base-200/38 p-3.5">
+                <h3 className="text-xs font-semibold text-base-content/80">{group.heading}</h3>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {group.list.map(m => (
+                    <div key={m.id} className="flex items-center justify-between gap-2 rounded-xl border border-base-300/70 bg-base-100 px-3 py-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-semibold">{m.name}</span>
+                          <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${group.pill}`}>{m.specialty}</span>
+                        </div>
+                        <p className="mt-0.5 truncate text-[11px] text-base-content/60">{m.description}</p>
+                      </div>
+                      {m.installed ? (
+                        <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                          <CheckCircle size={13} weight="fill" />已就绪
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={!isNative || downloading}
+                          onClick={() => sendNativeMessage('upscaler.download.request', { targets: [m.id] })}
+                          className="btn btn-xs btn-primary h-6 shrink-0 gap-1 rounded-full px-2.5 text-[10.5px]"
+                        >
+                          <CloudArrowDown size={11} weight="bold" />{m.sizeMb}MB
+                        </button>
+                      )}
+                    </div>
                   ))}
                 </div>
               </div>
             ))}
           </div>
+        )
+      })() : null}
 
-          <div className="flex items-center justify-end gap-2">
-            <button
-              type="button"
-              className="btn btn-primary btn-sm gap-1.5 px-5"
-              disabled={!isNative || busy || toolboxFiles.length === 0}
-              onClick={() =>
-                sendNativeMessage('toolbox.media.convert', {
-                  paths: toolboxFiles.map(f => f.path),
-                  targetFormat,
-                  stripMetadata: true,
-                  trimTransparency: false,
-                })
-              }
-            >
-              {activeTaskKind === 'convert' ? (
-                <span className="loading loading-spinner loading-xs" />
-              ) : (
-                <Lightning size={15} weight="fill" />
-              )}
-              {activeTaskKind === 'convert' ? '正在转换…' : `开始转换 (${toolboxFiles.length})`}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  )
-
-  const renderUnpackCard = () => (
-    <div className="flex flex-col items-center justify-center rounded-2xl border border-base-300/75 bg-base-200/42 p-6 py-12 text-center">
-      <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-primary/14 text-primary">
-        <FileZip size={28} weight="duotone" />
-      </span>
-      <div className="mt-4 max-w-md space-y-1">
-        <h3 className="text-sm font-semibold">解包 .pkg / .tex 文件</h3>
-        <p className="text-xs leading-relaxed text-base-content/55">
-          直接选取本地场景资源包或贴图文件，将里面的图片与素材还原导出到指定目录。
-        </p>
-      </div>
-      <button
-        type="button"
-        className="btn btn-primary btn-sm mt-5 shrink-0 gap-2 px-6"
-        disabled={!isNative || busy}
-        onClick={() => sendNativeMessage('toolbox.packages.unpack', {})}
-      >
-        {activeTaskKind === 'unpack' ? (
-          <span className="loading loading-spinner loading-xs" />
-        ) : (
-          <Package size={15} weight="bold" />
-        )}
-        {activeTaskKind === 'unpack' ? '正在解包…' : '选择文件解包'}
-      </button>
-    </div>
-  )
-
-  const reduceMotion = useReducedMotion()
-  const backdropMotion = getAnimatedBackdropMotion(reduceMotion)
-  const panelMotion = getAnimatedModalMotion('large', reduceMotion)
-
-  return createPortal(
-    <AnimatePresence>
-      {open ? (
-        <motion.div
-          key="super-toolbox-backdrop"
-          className="fixed inset-0 z-55 flex items-center justify-center bg-black/44 p-4 sm:p-6 backdrop-blur-[4px]"
-          style={ANIMATED_MODAL_BACKDROP_STYLE}
-          {...backdropMotion}
-          onMouseDown={event => {
-            if (event.target === event.currentTarget) onClose?.()
-          }}
-        >
-          <motion.div
-            role="dialog"
-            aria-modal="true"
-            aria-label="工具箱"
-            className="grid h-[min(82vh,640px)] w-full max-w-[920px] grid-cols-1 overflow-hidden rounded-[22px] border border-base-300/80 bg-base-100 text-base-content shadow-2xl md:grid-cols-[200px_minmax(0,1fr)]"
-            {...panelMotion}
-          >
-            {/* Left Sidebar Rail */}
-            <aside className="flex shrink-0 flex-col border-b border-base-300/60 bg-base-200/48 md:border-r md:border-b-0">
-              <div className="flex items-center gap-2.5 px-5 pt-5 pb-3">
-                <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-primary/14 text-primary">
-                  <Toolbox size={16} weight="fill" />
-                </span>
-                <h2 className="text-[17px] font-semibold tracking-tight">工具箱</h2>
+      {sidebarTab === 'cleanup' ? (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 items-stretch gap-3.5 md:grid-cols-3">
+            <div className="flex h-full flex-col justify-between rounded-2xl border border-base-300/75 bg-base-200/42 p-4">
+              <div>
+                <h3 className="flex items-center gap-2 text-sm font-semibold"><MagnifyingGlass size={16} weight="bold" className="shrink-0 text-primary-ink" />重复壁纸</h3>
+                <p className="mt-1 text-xs leading-relaxed text-base-content/68">按画面特征找出内容重复的壁纸，快速释放重复占用的空间。</p>
               </div>
+              <div className="mt-4">
+                <button type="button" className="btn btn-sm wp-action-btn" disabled={!isNative} onClick={() => { onClose?.(); onOpenDuplicates?.() }}>扫描重复壁纸</button>
+              </div>
+            </div>
 
-              <nav
-                className="flex flex-row gap-1 overflow-x-auto px-3 pb-3 md:flex-1 md:flex-col md:overflow-x-visible md:overflow-y-auto md:pb-4"
-                role="tablist"
-                aria-label="工具箱功能分类"
-              >
-                {SIDEBAR_SECTIONS.map(sec => {
-                  const Icon = sec.icon
-                  const active = sidebarTab === sec.id
-                  const countText =
-                    sec.id === 'archive'
-                      ? liveFavoriteIds.length
-                      : sec.id === 'cleanup'
-                        ? largeVideos.length
-                        : sec.id === 'format'
-                          ? toolboxFiles.length
-                          : null
+            <div className="flex h-full flex-col justify-between rounded-2xl border border-base-300/75 bg-base-200/42 p-4">
+              <div>
+                <h3 className="flex items-center gap-2 text-sm font-semibold"><ShieldWarning size={16} weight="fill" className="shrink-0 text-amber-500" />工坊体检</h3>
+                <p className="mt-1 text-xs leading-relaxed text-base-content/68">清理 Steam 退订残留僵尸目录，联网核验作者已删库的绝版壁纸。</p>
+              </div>
+              <div className="mt-4">
+                <button type="button" className="btn btn-sm wp-action-btn" onClick={() => { onClose?.(); onOpenWorkshopHealth?.() }}>开始工坊体检</button>
+              </div>
+            </div>
+
+            <div className="flex h-full flex-col justify-between rounded-2xl border border-base-300/75 bg-base-200/42 p-4">
+              <div>
+                <h3 className="flex items-center gap-2 text-sm font-semibold"><HardDrive size={16} weight="fill" className="shrink-0 text-primary-ink" />目录迁移</h3>
+                <p className="mt-1 select-text break-all text-xs leading-relaxed text-base-content/68">
+                  {migrationStatus?.workshopRoot ? `当前目录：${migrationStatus.workshopRoot}（${formatBytes(migrationStatus.totalBytes)}）` : '正在检测工坊目录…'}
+                </p>
+              </div>
+              {migrationStatus?.isJunction ? (
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-500/12 px-3 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                  <span className="min-w-0 truncate">已映射至：{migrationStatus.linkTarget}</span>
+                  <button type="button" className="btn btn-ghost btn-xs shrink-0 gap-1" disabled={!isNative || !migrationStatus.linkTarget} onClick={() => sendNativeMessage('shell.open-path.request', { path: migrationStatus.linkTarget })}><FolderOpen size={13} weight="bold" />打开目录</button>
+                </div>
+              ) : (
+                <div className="mt-4">
+                  <button type="button" className="btn btn-outline btn-primary btn-sm" disabled={!isNative || busy || !migrationStatus?.workshopRoot} onClick={() => sendNativeMessage('toolbox.migration.execute', {})}>
+                    {activeTaskKind === 'migration' ? <span className="loading loading-spinner loading-xs" /> : null}
+                    {activeTaskKind === 'migration' ? '正在迁移…' : '迁移到其他磁盘'}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <h3 className="flex items-center gap-2 text-sm font-semibold"><FilmStrip size={16} weight="fill" className="shrink-0 text-primary-ink" />视频压缩</h3>
+              <div className="flex items-center gap-1.5">
+                {largeVideos.length > 0 ? <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSelectedVideoIds(allVideosSelected ? [] : largeVideos.map(v => v.id))}>{allVideosSelected ? '清空选择' : '全选'}</button> : null}
+                <button
+                  type="button" className="btn btn-primary btn-sm" disabled={!isNative || busy || (!activeVideoIds.length && !largeVideos.length)}
+                  onClick={() => sendNativeMessage('wallpapers.slim-videos.request', { ids: activeVideoIds.length ? activeVideoIds : largeVideos.map(v => v.id) })}
+                >
+                  {activeTaskKind === 'slim-videos' ? <span className="loading loading-spinner loading-xs" /> : null}
+                  {activeTaskKind === 'slim-videos' ? '正在压缩…' : activeVideoIds.length > 0 ? `压缩已选 (${activeVideoIds.length})` : `全部压缩 (${largeVideos.length})`}
+                </button>
+              </div>
+            </div>
+            {largeVideos.length > 0 ? (
+              <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {largeVideos.map(video => {
+                  const checked = activeVideoIds.includes(video.id)
                   return (
                     <button
-                      key={sec.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => setSidebarTab(sec.id)}
-                      className={`relative flex shrink-0 items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[13.5px] font-medium transition-colors ${
-                        active
-                          ? 'text-primary-content'
-                          : 'text-base-content/72 hover:bg-base-content/6 hover:text-base-content'
-                      }`}
+                      key={video.id} type="button" aria-pressed={checked}
+                      onClick={() => setSelectedVideoIds(prev => (prev.includes(video.id) ? prev.filter(x => x !== video.id) : [...prev, video.id]))}
+                      className={`flex w-full items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left text-xs transition-colors ${checked ? 'border-primary bg-primary/10' : 'border-base-300/75 bg-base-100/80 hover:border-base-content/25'}`}
                     >
-                      {active ? (
-                        <motion.span
-                          layoutId="toolbox-sidebar-active-pill"
-                          className="absolute inset-0 rounded-xl bg-primary shadow-xs"
-                          transition={
-                            reduceMotion
-                              ? { duration: 0.08 }
-                              : { type: 'spring', stiffness: 420, damping: 34 }
-                          }
-                        />
-                      ) : null}
-                      <span className="relative z-10 flex items-center gap-2.5">
-                        <Icon size={16} weight={active ? 'fill' : 'regular'} />
-                        <span>{sec.label}</span>
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <span className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors ${checked ? 'border-primary bg-primary text-primary-content' : 'border-base-content/30 bg-base-100 text-transparent'}`}><Check size={10} weight="bold" /></span>
+                        <span className="truncate font-medium">{video.title}</span>
                       </span>
-                      {countText !== null && countText > 0 ? (
-                        <span
-                          className={`relative z-10 rounded-full px-1.5 py-0.5 text-[11px] leading-none tabular-nums ${
-                            active
-                              ? 'bg-primary-content/20 text-primary-content'
-                              : 'bg-base-300/75 text-base-content/70'
-                          }`}
-                        >
-                          {countText}
-                        </span>
-                      ) : null}
+                      <span className="shrink-0 font-semibold tabular-nums text-primary-ink">{formatBytes(video.fileSize)}</span>
                     </button>
                   )
                 })}
-              </nav>
-            </aside>
-
-            {/* Right Pane */}
-            <div className="flex min-h-0 flex-1 flex-col">
-              <header className="flex shrink-0 items-center justify-between gap-4 border-b border-base-300/55 px-6 py-4">
-                <div className="min-w-0">
-                  <h3 className="text-[16px] font-semibold tracking-tight text-base-content">
-                    {activeSectionMeta.label}
-                  </h3>
-                  <p className="mt-0.5 truncate text-xs text-base-content/55">
-                    {activeSectionMeta.subtitle}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm h-8 w-8 min-w-0 shrink-0 rounded-full px-0"
-                  onClick={onClose}
-                  aria-label="关闭工具箱"
-                >
-                  <X size={16} weight="bold" />
-                </button>
-              </header>
-
-              {ffmpegStatus && !ffmpegStatus.available ? (
-                <div className="shrink-0 border-b border-base-300/60 px-6 py-2.5">
-                  <FfmpegStatusBanner
-                    compact
-                    status={ffmpegStatus}
-                    isNative={isNative}
-                    onRefresh={() => sendNativeMessage('ffmpeg.status.request', {})}
-                    onOpenToolsDir={() => sendNativeMessage('ffmpeg.open-tools-dir.request', {})}
-                    onPickExe={() => sendNativeMessage('ffmpeg.pick-exe.request', {})}
-                    onClearCustom={() => sendNativeMessage('ffmpeg.clear-custom.request', {})}
-                  />
-                </div>
-              ) : null}
-
-              <AnimatePresence initial={false}>
-                {busy && taskProgress ? (
-                  <motion.div
-                    initial={{ opacity: 0, height: 0 }}
-                    animate={{ opacity: 1, height: 'auto' }}
-                    exit={{ opacity: 0, height: 0 }}
-                    transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-                    className="shrink-0 overflow-hidden border-b border-base-300/60 bg-base-200/35 px-6"
-                  >
-                    <div className="py-3">
-                      <FluxProgressBar
-                        progress={taskProgress}
-                        cancelling={cancelling}
-                        onCancel={onCancelTask}
-                      />
-                    </div>
-                  </motion.div>
-                ) : null}
-              </AnimatePresence>
-
-              <div className="wp-subtle-scroll min-h-0 flex-1 overflow-y-auto px-6 py-5">
-                <AnimatePresence mode="wait" initial={false}>
-                  <motion.div
-                    key={sidebarTab}
-                    initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 8 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
-                    transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                  >
-                    {sidebarTab === 'archive' ? renderArchiveCard() : null}
-                    {sidebarTab === 'cleanup' ? (
-                      <div className="space-y-4">
-                        <div className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-2">
-                          {renderDuplicateCard()}
-                          {renderMigrationCard()}
-                        </div>
-                        {renderVideoSlimCard()}
-                      </div>
-                    ) : null}
-                    {sidebarTab === 'format' ? renderFormatCard() : null}
-                    {sidebarTab === 'unpack' ? renderUnpackCard() : null}
-                  </motion.div>
-                </AnimatePresence>
               </div>
-            </div>
-          </motion.div>
-        </motion.div>
+            ) : <p className="mt-3 text-xs text-base-content/68">当前壁纸库内暂无超过 35 MB 的大体积视频文件。</p>}
+          </div>
+        </div>
       ) : null}
-    </AnimatePresence>,
-    document.body,
+
+      {sidebarTab === 'archive' ? (
+        <div className="rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
+          <div className="flex flex-wrap items-center gap-2">
+            <Vault size={17} weight="fill" className="shrink-0 text-primary-ink" />
+            <h3 className="text-sm font-semibold">收藏离线备份</h3>
+            <span className="rounded-full bg-base-300/60 px-2.5 py-0.5 text-[11px] font-medium text-base-content/75 tabular-nums">已收藏 {liveFavoriteIds.length} 项 · 已备份 {archivedFavoriteCount} 项</span>
+          </div>
+          {migrationStatus?.archiveDirectory ? <p className="mt-2 select-text break-all text-xs text-base-content/68">备份目录：{migrationStatus.archiveDirectory}</p> : null}
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" className="btn btn-primary btn-sm" disabled={!isNative || busy || !unarchivedFavoriteIds.length} onClick={() => sendNativeMessage('wallpapers.archive-offline.request', { ids: unarchivedFavoriteIds })}>
+                {activeTaskKind === 'archive' ? <span className="loading loading-spinner loading-xs" /> : null}{archiveButtonLabel}
+              </button>
+              <button type="button" className="btn btn-sm wp-action-btn gap-1.5" disabled={!isNative} onClick={() => sendNativeMessage('wallpapers.open-archive-dir.request', {})}><FolderOpen size={15} weight="bold" />打开目录</button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs text-base-content/65">卡片备份角标</span>
+              <SegmentedControl layoutId="archive-badge-pill" ariaLabel="卡片备份角标显示方式" options={BADGE_OPTIONS} value={Boolean(settings?.showArchivedBadge)} itemClassName="text-xs" onChange={showArchivedBadge => persistSettings?.({ showArchivedBadge })} />
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {sidebarTab === 'unpack' ? (
+        <ParticleWorkStage
+          ext={inferExtFromTask(taskProgress?.message, 'unpack')}
+          status={activeTaskKind === 'unpack' ? 'active' : recentDoneKind === 'unpack' ? 'done' : 'idle'}
+          progress={activeTaskKind === 'unpack' ? taskProgress?.overallPercent ?? null : recentDoneKind === 'unpack' ? 100 : 0}
+          heading={activeTaskKind === 'unpack' ? '正在解包场景素材…' : recentDoneKind === 'unpack' ? '素材解包已完成' : '解包 .pkg / .tex 素材包'}
+          subtitle={activeTaskKind === 'unpack'
+            ? (taskProgress?.message || '移动鼠标可引导粒子流汇入像素文档')
+            : recentDoneKind === 'unpack'
+              ? '已将里面的图片与素材导出到所选目录。'
+              : '选取本地 Wallpaper Engine 场景资源包或贴图文件，将里面的图片与素材还原导出到指定目录。'}
+          cancellable={taskProgress?.cancellable !== false}
+          cancelling={cancelling}
+          onCancel={onCancelTask}
+          action={
+            <button
+              type="button"
+              disabled={!isNative || busy}
+              onClick={() => sendNativeMessage('toolbox.packages.unpack', {})}
+              className="btn btn-primary btn-sm h-8 gap-1.5 rounded-full px-4"
+            >
+              {activeTaskKind === 'unpack' ? <span className="loading loading-spinner loading-xs" /> : <Package size={14} weight="bold" />}
+              <span>{activeTaskKind === 'unpack' ? '正在解包…' : '选择文件解包'}</span>
+            </button>
+          }
+        />
+      ) : null}
+    </SidebarModalShell>
   )
 }

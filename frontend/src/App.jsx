@@ -1,85 +1,122 @@
 import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import {
-  ArrowsClockwise,
-  CaretLeft,
-  CaretRight,
-  CheckSquare,
-  DownloadSimple,
-  FadersHorizontal,
-  GearSix,
-  Heart,
-  Moon,
-  PaperPlaneTilt,
-  Sun,
-  Toolbox,
-  Trash,
-  WarningCircle,
-  X,
+  ArrowsClockwise, CheckSquare, DownloadSimple, Eye, EyeSlash, FadersHorizontal,
+  GearSix, Heart, PaperPlaneTilt, Toolbox, Trash, UploadSimple, WarningCircle, X,
 } from '@phosphor-icons/react'
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import FusionDemo from './components/FusionDemo.jsx'
+import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'motion/react'
+import AiUpscaleDialog from './components/AiUpscaleDialog.jsx'
 import CardContextMenu from './components/CardContextMenu.jsx'
 import ClickSpark from './components/ClickSpark.jsx'
+import CloudUpdateDialog from './components/CloudUpdateDialog.jsx'
 import DeleteConfirmDialog from './components/DeleteConfirmDialog.jsx'
 import DuplicateInspectorDialog from './components/DuplicateInspectorDialog.jsx'
+import FilterPopover from './components/FilterPopover.jsx'
+import ImageCropDialog from './components/ImageCropDialog.jsx'
+import LocalImportDialog from './components/LocalImportDialog.jsx'
+import LocalSendModals from './components/LocalSendModals.jsx'
+import QuickLookOverlay from './components/QuickLookOverlay.jsx'
+import RenameWallpaperDialog from './components/RenameWallpaperDialog.jsx'
 import SceneLayerStudioDialog from './components/SceneLayerStudioDialog.jsx'
+import SceneRecordDialog from './components/SceneRecordDialog.jsx'
+import SettingsPage from './components/SettingsPage.jsx'
 import SuperToolboxDialog from './components/SuperToolboxDialog.jsx'
 import VideoFrameCaptureDialog from './components/VideoFrameCaptureDialog.jsx'
-import ImageCropDialog from './components/ImageCropDialog.jsx'
-import FilterPopover from './components/FilterPopover.jsx'
+import WallpaperDetailDialog from './components/WallpaperDetailDialog.jsx'
+import WallpaperGalleryGrid from './components/WallpaperGalleryGrid.jsx'
+import WallpaperLensOverlay from './components/WallpaperLensOverlay.jsx'
+import WorkshopHealthDialog from './components/WorkshopHealthDialog.jsx'
+import AnimatedPagination from './components/ui/AnimatedPagination.jsx'
 import BlurDistanceTabs from './components/ui/BlurDistanceTabs.jsx'
 import FloatingActivityIsland from './components/ui/FloatingActivityIsland.jsx'
-import OtpPinInput from './components/ui/OtpPinInput.jsx'
+import { EmptyGalleryPixelStage } from './components/ui/PixelFlowShowcase.jsx'
 import SeekSearch from './components/ui/SeekSearch.jsx'
 import StackedToaster from './components/ui/StackedToaster.jsx'
+import ThemeToggleIcon from './components/ui/ThemeToggleIcon.jsx'
 import LatticeLoader from './components/reactbits/LatticeLoader.jsx'
 import ShinyText from './components/reactbits/ShinyText.jsx'
-import TechText from './components/reactbits/TechText.jsx'
-import SettingsPage from './components/SettingsPage.jsx'
-import WallpaperDetailDialog from './components/WallpaperDetailDialog.jsx'
-import WallpaperLensOverlay from './components/WallpaperLensOverlay.jsx'
 import TargetCursor from './components/reactbits/TargetCursor.jsx'
-import { EmptyGalleryPixelStage } from './components/ui/PixelFlowShowcase.jsx'
+import TechText from './components/reactbits/TechText.jsx'
+import useNativeBridge from './hooks/useNativeBridge.js'
 import useProjectPreview from './hooks/useProjectPreview.js'
+import {
+  clearCompletedTask, dismissToast, dismissToastsByActionKind, getCloudUpdateState, setCloudUpdateState,
+  setColorIndexProgress, setCompletedTask, setToolboxTask, showToast,
+  useCloudUpdateOpen, useColorIndexProgress, useLibraryStatus, useScanProgress,
+} from './hooks/useActivityStore.js'
+import { pauseGlobalAudio, syncDetailAutoAudio } from './hooks/useGlobalAudio.js'
 import { flushThemeRippleSession, isThemeRippleActive, runAnimatedThemeToggle } from './utils/themeTransition.js'
-import { ANIMATED_MODAL_BACKDROP_STYLE, getAnimatedBackdropMotion, getAnimatedModalMotion } from './utils/animatedModalMotion.js'
-import { preloadWallpaperBatch, resetRevealedMedia } from './utils/mediaRevealState.js'
-import { getCachedColorBucket, resetColorCache, sniffWallpaperColors } from './utils/colorSniffer.js'
+import { preloadWallpaperBatch, preloadWallpaperBatchNow } from './utils/mediaRevealState.js'
+import { getCachedColorBucket, sniffWallpaperColors } from './utils/colorSniffer.js'
 import { captureVideoFrameToPng } from './utils/videoFrameCapture.js'
 import {
-  APP_INFO,
-  COLOR_BUCKETS,
-  DEFAULT_CARD_SIZE,
-  DEFAULT_SETTINGS,
-  MOCK_WALLPAPERS,
-  TYPE_FILTERS,
-  createRequestId,
-  formatBytes,
-  isNewerVersion,
-  isValidHexColor,
-  parseResolutionDimensions,
-  parseResolutionPixels,
-  readableAccentInk,
-  readableTextColor,
+  APP_FONT_FAMILY, APP_INFO, COLOR_BUCKETS, DEFAULT_CARD_SIZE, DEFAULT_SETTINGS, TYPE_FILTERS,
+  applyAccentCssVars, formatBytes, isNewerVersion, isValidHexColor,
+  parseResolutionDimensions, parseResolutionPixels, sameValue, sumDistinctWorkshopBytes,
 } from './appConfig.js'
 
 const ZH_COLLATOR = new Intl.Collator('zh-CN')
+const EMPTY_COLOR_COUNTS = { dark: 0, light: 0, blue: 0, purple: 0, green: 0, warm: 0 }
+const CAPTION_BTN = 'wv-caption-btn inline-flex h-12 w-[46px] items-center justify-center border-0 bg-transparent text-base-content/80 outline-none transition-colors'
+const CURSOR_TARGETS = ".holo-card__rotor, .fusion-magnet-inner, .wp-sek-skin, .wp-compare-knob, button:not(.wake-slider__handle):not(.wv-caption-btn):not(.wp-sek-hit):not(.wp-sek-clear):not(:disabled), input:not([type='range']):not(.wp-sek-field):not(:disabled), .glide-select__trigger:not(:disabled), .glide-select__option"
 
 function extractWorkshopIdQuery(raw) {
   const text = String(raw || '').trim()
   if (!text) return ''
   if (/^\d{5,}$/.test(text)) return text
-  const urlMatch = text.match(/[?&]id=(\d{5,})/i)
-  if (urlMatch) return urlMatch[1]
-  const pathMatch = text.match(/(?:^|[\\/])431960[\\/](\d{5,})(?:[\\/]|$)/)
-  if (pathMatch) return pathMatch[1]
-  return ''
+  return text.match(/[?&]id=(\d{5,})/i)?.[1] || text.match(/(?:^|[\\/])431960[\\/](\d{5,})(?:[\\/]|$)/)?.[1] || ''
+}
+
+function useOpenedOnce(open) {
+  const [mounted, setMounted] = useState(Boolean(open))
+  useEffect(() => { if (open && !mounted) setMounted(true) }, [mounted, open])
+  return mounted || Boolean(open)
+}
+
+function LibraryStatusBadges({ loading, isDark, sparkColor }) {
+  const status = useLibraryStatus()
+  const scanProgress = useScanProgress()
+  const colorIndexProgress = useColorIndexProgress()
+  if (!loading && !colorIndexProgress.running) return null
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-2.5 text-sm text-base-content/65">
+      {loading && scanProgress?.phase === 'color-index' ? (
+        <LatticeLoader pattern="orbit" cellSize={4} gap={2} fontSize={13} color={sparkColor} label={scanProgress.message} />
+      ) : loading ? (
+        <ShinyText text={status} color={isDark ? '#a0a0b4' : '#6d5f7c'} shineColor={isDark ? '#ffffff' : sparkColor} speed={1.8} />
+      ) : null}
+      {!loading && colorIndexProgress.running ? (
+        <LatticeLoader pattern="dots" cellSize={3.5} gap={1.5} fontSize={12} color={sparkColor} label={`色彩索引 ${colorIndexProgress.indexed}/${colorIndexProgress.total}`} />
+      ) : null}
+    </div>
+  )
+}
+
+function WindowCaptionButtons({ isMaximized, sendNativeMessage }) {
+  const buttons = [
+    { msg: 'window.minimize', label: '最小化', cls: 'hover:bg-base-content/8 hover:text-base-content', icon: <path d="M0 5h10" stroke="currentColor" strokeWidth="1" /> },
+    {
+      msg: 'window.toggle-maximize',
+      label: isMaximized ? '还原窗口' : '最大化',
+      cls: 'hover:bg-base-content/8 hover:text-base-content',
+      icon: isMaximized
+        ? <><rect x="0.5" y="2.5" width="7" height="7" stroke="currentColor" strokeWidth="1" /><path d="M2.5 2.5V0.5H9.5V7.5H7.5" stroke="currentColor" strokeWidth="1" /></>
+        : <rect x="0.5" y="0.5" width="9" height="9" stroke="currentColor" strokeWidth="1" />,
+    },
+    { msg: 'window.close', label: '关闭', cls: 'hover:bg-[#c42b1c] hover:text-white', icon: <path d="M1 1l8 8M9 1L1 9" stroke="currentColor" strokeWidth="1.05" /> },
+  ]
+  return (
+    <div className="absolute top-0 right-0 flex h-12 items-stretch" style={{ WebkitAppRegion: 'no-drag' }}>
+      {buttons.map(b => (
+        <button key={b.msg} type="button" tabIndex={-1} className={`${CAPTION_BTN} ${b.cls}`} aria-label={b.label} onMouseDown={e => e.preventDefault()} onClick={() => sendNativeMessage(b.msg)}>
+          <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">{b.icon}</svg>
+        </button>
+      ))}
+    </div>
+  )
 }
 
 export default function App() {
   const [page, setPage] = useState('library')
-  const [wallpapers, setWallpapers] = useState([])
   const [filter, setFilter] = useState('all')
   const [filterTransitionDir, setFilterTransitionDir] = useState(1)
   const [specFilter, setSpecFilter] = useState('all')
@@ -89,2678 +126,1185 @@ export default function App() {
   const [sortBy, setSortBy] = useState('default')
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false)
   const [query, setQuery] = useState('')
+  const [deferredQuery, setDeferredQuery] = useState('')
   const [currentPage, setCurrentPage] = useState(1)
   const [detailItem, setDetailItem] = useState(null)
   const [detailOriginRect, setDetailOriginRect] = useState(null)
   const [contextMenu, setContextMenu] = useState(null)
   const [selectedIds, setSelectedIds] = useState([])
-  const [settings, setSettings] = useState(DEFAULT_SETTINGS)
-  const [savedSettings, setSavedSettings] = useState(DEFAULT_SETTINGS)
-  const [cacheSizeBytes, setCacheSizeBytes] = useState(0)
-  const [defaultCacheDirectory, setDefaultCacheDirectory] = useState('')
-  const [skippedScanEntries, setSkippedScanEntries] = useState([])
-  const searchInputRef = useRef(null)
-  const filterPopoverRef = useRef(null)
-  const [status, setStatus] = useState('正在连接本机壁纸库…')
-  const [errorMessage, setErrorMessage] = useState(null)
-  const [toasts, setToasts] = useState([])
-  const [loading, setLoading] = useState(true)
-  const [isMaximized, setIsMaximized] = useState(false)
-  const [customCaptionButtons, setCustomCaptionButtons] = useState(false)
-  const [appVersion, setAppVersion] = useState(APP_INFO.version)
-  const [checkingUpdate, setCheckingUpdate] = useState(false)
-  const toastTimersRef = useRef(new Map())
-  const toastHoveredRef = useRef(false)
-  const nextToastIdRef = useRef(1)
-  const [sparkSizeText, setSparkSizeText] = useState(String(DEFAULT_SETTINGS.sparkSizePercent))
-  const [stageBounds, setStageBounds] = useState({
-    width: 1280,
-    height: 720,
-    viewportWidth: 1440,
-  })
-  const [ffmpegStatus, setFfmpegStatus] = useState(null)
+  const [stageBounds, setStageBounds] = useState({ width: 1280, height: 720, viewportWidth: 1440 })
   const [frameCaptureState, setFrameCaptureState] = useState(null)
   const [cropState, setCropState] = useState(null)
-  const [cropActionSeq, setCropActionSeq] = useState(0)
-  const [detectedWorkshopRoots, setDetectedWorkshopRoots] = useState([])
-  const [gpuAdapters, setGpuAdapters] = useState([])
-  const [activeHardwareAccelerationMode, setActiveHardwareAccelerationMode] = useState('gpu')
   const [toolboxOpen, setToolboxOpen] = useState(false)
-  const [toolboxBusy, setToolboxBusy] = useState(false)
-  const [toolboxProgress, setToolboxProgress] = useState(null)
-  const [toolboxCancelling, setToolboxCancelling] = useState(false)
-  const [toolboxFiles, setToolboxFiles] = useState([])
-  const [migrationStatus, setMigrationStatus] = useState(null)
-  const [wePropertiesState, setWePropertiesState] = useState({ id: null, loading: false, properties: [] })
-  const [studioState, setStudioState] = useState({ open: false, loading: false, rendering: false })
-  const [dupState, setDupState] = useState({ open: false, loading: false, result: null })
   const [deleteTargets, setDeleteTargets] = useState([])
-  const [localsendStatus, setLocalsendStatus] = useState({ enabled: true, alias: 'WallPull PC', port: 53417, localIps: [], peers: [] })
-  const [localsendProgress, setLocalsendProgress] = useState(null)
   const [peerPickerState, setPeerPickerState] = useState(null)
-  const [pairingPromptState, setPairingPromptState] = useState(null)
-  const [scanProgress, setScanProgress] = useState(null)
-  const [colorIndexProgress, setColorIndexProgress] = useState({ running: false, indexed: 0, total: 0 })
-  // Calm 180ms search debounce so typing never violently thrashes the gallery grid on every keystroke
-  const [deferredQuery, setDeferredQuery] = useState('')
-  useEffect(() => {
-    const trimmed = query.trim()
-    if (!trimmed) {
-      startTransition(() => setDeferredQuery(''))
-      return undefined
-    }
-    const timer = globalThis.setTimeout(() => {
-      startTransition(() => setDeferredQuery(query))
-    }, 180)
-    return () => globalThis.clearTimeout(timer)
-  }, [query])
-  const stageSectionRef = useRef(null)
-  const latestScanRequestId = useRef(null)
-  const activeToolboxRequestId = useRef(null)
-  const latestUpdateCheckReqIdRef = useRef(null)
-  const latestWePropsReqIdRef = useRef(null)
-  const latestStudioReqIdRef = useRef(null)
-  const latestDupScanReqIdRef = useRef(null)
-  const latestSettingsSaveReqIdRef = useRef(null)
-  const pairingPromptRef = useRef(null)
-  pairingPromptRef.current = pairingPromptState
+  const [showHiddenOnly, setShowHiddenOnly] = useState(false)
+  const [quickLookItem, setQuickLookItem] = useState(null)
+  const [renameTarget, setRenameTarget] = useState(null)
+  const [sceneRecordTarget, setSceneRecordTarget] = useState(null)
+  const sceneRecordTargetRef = useRef(null)
+  sceneRecordTargetRef.current = sceneRecordTarget
+  const [bgSceneRecordTarget, setBgSceneRecordTarget] = useState(null)
+  const bgSceneRecordTargetRef = useRef(null)
+  bgSceneRecordTargetRef.current = bgSceneRecordTarget
+  const [upscaleTarget, setUpscaleTarget] = useState(null)
+  const upscaleTargetRef = useRef(null)
+  upscaleTargetRef.current = upscaleTarget
+  const [bgUpscaleTarget, setBgUpscaleTarget] = useState(null)
+  const bgUpscaleTargetRef = useRef(null)
+  bgUpscaleTargetRef.current = bgUpscaleTarget
+
+  const searchInputRef = useRef(null), filterPopoverRef = useRef(null), stageSectionRef = useRef(null)
   const lastSelectedIdRef = useRef(null)
-  const hasHydratedFiltersRef = useRef(false)
-  const [globalAudio, setGlobalAudio] = useState(null)
-  const globalAudioRef = useRef(null)
-  const globalAudioItemIdRef = useRef(null)
-  globalAudioItemIdRef.current = globalAudio?.item?.id ?? null
-  const detailAutoAudioIdRef = useRef(null)
-  const pendingAutoPlayRef = useRef(false)
+  const hoveredItemRef = useRef(null)
+  const filterPopoverOpenRef = useRef(false)
+  filterPopoverOpenRef.current = filterPopoverOpen
+  const colorFilterRef = useRef(null)
+  colorFilterRef.current = colorFilter
   const reduceMotion = useReducedMotion()
-  const compactBackdropMotion = getAnimatedBackdropMotion(reduceMotion)
-  const compactModalMotion = getAnimatedModalMotion('compact', reduceMotion)
   const isNative = Boolean(globalThis.chrome?.webview)
 
-  useEffect(() => () => {
-    const timers = toastTimersRef.current
-    timers.forEach(t => globalThis.clearTimeout(t))
-    timers.clear()
+  const onHydrateFilters = useCallback(inc => {
+    if (typeof inc.mediaFilter === 'string') setFilter(inc.mediaFilter)
+    if (typeof inc.specFilter === 'string') setSpecFilter(inc.specFilter)
+    if (typeof inc.ratingFilter === 'string') setRatingFilter(inc.ratingFilter)
+    if (typeof inc.sortBy === 'string') setSortBy(inc.sortBy === 'title' ? 'default' : inc.sortBy)
+    if (inc.colorFilter !== undefined) setColorFilter(inc.colorFilter ?? null)
   }, [])
+
+  const sendBridgeRef = useRef(() => null)
+  const stableSendForPreview = useCallback((type, payload) => sendBridgeRef.current(type, payload), [])
+  const projectPreview = useProjectPreview(stableSendForPreview)
+
+  const handleUpscaleCompleted = useCallback(payload => {
+    const isOpenForSame = Boolean(upscaleTargetRef.current)
+      && (!payload?.wallpaperId || upscaleTargetRef.current.item?.id === payload.wallpaperId)
+    const dims = payload?.width && payload?.height ? `${payload.width}×${payload.height}` : ''
+    const kindTitle = payload?.isVideo ? 'AI 视频超分完成' : 'AI 图片超分完成'
+    const wpTitle = bgUpscaleTargetRef.current?.item?.title || ''
+    if (isOpenForSame) {
+      clearCompletedTask('upscale')
+      dismissToastsByActionKind('open-upscale-result')
+      showToast(`${kindTitle}${dims ? `：${dims}` : ''}`)
+    } else {
+      setCompletedTask({
+        kind: 'upscale',
+        title: kindTitle,
+        subtitle: [dims, wpTitle].filter(Boolean).join(' · ') || '点击查看并保存成品',
+        actionLabel: '查看并保存',
+        wallpaperId: payload?.wallpaperId ?? bgUpscaleTargetRef.current?.item?.id ?? null,
+      })
+      dismissToastsByActionKind('open-upscale-result')
+      showToast(
+        `${kindTitle}${dims ? `（${dims}）` : ''}，点此查看并保存`,
+        { actionLabel: '查看并保存', actionKind: 'open-upscale-result', persistent: true },
+      )
+    }
+  }, [])
+
+  const handleSceneRecordCompleted = useCallback(payload => {
+    const isOpenForSame = Boolean(sceneRecordTargetRef.current)
+      && (!payload?.wallpaperId || sceneRecordTargetRef.current.id === payload.wallpaperId)
+    if (isOpenForSame) {
+      clearCompletedTask('scene-record')
+      dismissToastsByActionKind('open-scene-record-result')
+    } else {
+      const dims = payload?.width && payload?.height ? `${payload.width}×${payload.height}` : ''
+      const wpTitle = payload?.title || bgSceneRecordTargetRef.current?.title || ''
+      setCompletedTask({
+        kind: 'scene-record',
+        title: '动态视频录制完成',
+        subtitle: [dims, wpTitle].filter(Boolean).join(' · ') || '点击查看录制成品',
+        actionLabel: '查看结果',
+        wallpaperId: payload?.wallpaperId ?? bgSceneRecordTargetRef.current?.id ?? null,
+      })
+    }
+  }, [])
+
+  const {
+    wallpapers, settings, setSettings, savedSettings, savedSettingsRef, sparkSizeText, setSparkSizeText,
+    meta, loading, errorMessage, setErrorMessage, checkingUpdate, setCheckingUpdate, cropActionSeq,
+    wePropertiesState, toolboxFiles, setToolboxFiles, studioState, setStudioState, dupState, setDupState,
+    pairingPromptState, setPairingPromptState, localImportState, setLocalImportState,
+    upscalerState, setUpscalerState, sceneRecordResult, setSceneRecordResult, healthState, setHealthState,
+    sendNativeMessage, persistSettings, scheduleSettingsPatch, requestScan,
+  } = useNativeBridge({
+    isNative, detailItem, setDetailItem, setDetailOriginRect, setSelectedIds, setCurrentPage,
+    onHydrateFilters, onUpscaleCompleted: handleUpscaleCompleted, onSceneRecordCompleted: handleSceneRecordCompleted,
+    handleProjectPreviewMessage: projectPreview.handleMessage, resetProjectPreviews: projectPreview.reset,
+  })
+  sendBridgeRef.current = sendNativeMessage
+
+  const openSceneRecordModal = useCallback(item => {
+    const sameBg = bgSceneRecordTargetRef.current?.id === item?.id
+    if (!sameBg) setSceneRecordResult(null)
+    else {
+      clearCompletedTask('scene-record')
+      dismissToastsByActionKind('open-scene-record-result')
+    }
+    setSceneRecordTarget(item)
+  }, [setSceneRecordResult])
+
+  const openUpscaleModal = useCallback(target => {
+    const sameBg = bgUpscaleTargetRef.current?.item?.id === target?.item?.id
+    if (!sameBg) {
+      setUpscalerState(prev => ({ ...prev, result: null, error: '', downloadError: '' }))
+    } else {
+      clearCompletedTask('upscale')
+      dismissToastsByActionKind('open-upscale-result')
+      setUpscalerState(prev => (prev.error || prev.downloadError ? { ...prev, error: '', downloadError: '' } : prev))
+    }
+    setUpscaleTarget(target)
+  }, [setUpscalerState])
+
+  const reopenBackgroundTask = useCallback(taskKind => {
+    if (taskKind === 'upscale' && bgUpscaleTargetRef.current) {
+      clearCompletedTask('upscale')
+      dismissToastsByActionKind('open-upscale-result')
+      setUpscaleTarget(bgUpscaleTargetRef.current)
+    } else if (taskKind === 'scene-record' && bgSceneRecordTargetRef.current) {
+      clearCompletedTask('scene-record')
+      dismissToastsByActionKind('open-scene-record-result')
+      setSceneRecordTarget(bgSceneRecordTargetRef.current)
+    } else {
+      setToolboxOpen(true)
+    }
+  }, [])
+
+  const openCompletedBackgroundTask = useCallback(task => {
+    if (!task) return
+    clearCompletedTask(task.kind)
+    if (task.kind === 'upscale') {
+      dismissToastsByActionKind('open-upscale-result')
+      if (bgUpscaleTargetRef.current) setUpscaleTarget(bgUpscaleTargetRef.current)
+    } else if (task.kind === 'scene-record') {
+      dismissToastsByActionKind('open-scene-record-result')
+      if (bgSceneRecordTargetRef.current) setSceneRecordTarget(bgSceneRecordTargetRef.current)
+    }
+  }, [])
+
+  const updateOpen = useCloudUpdateOpen()
+  const mountedSettings = useOpenedOnce(page === 'settings')
+  const mountedLocalImport = useOpenedOnce(localImportState.open)
+  const mountedToolbox = useOpenedOnce(toolboxOpen)
+  const mountedFilterPopover = useOpenedOnce(filterPopoverOpen)
+  const mountedDetail = useOpenedOnce(Boolean(detailItem))
+  const mountedDelete = useOpenedOnce(deleteTargets.length > 0)
+  const mountedLocalSend = useOpenedOnce(Boolean(peerPickerState || pairingPromptState))
+  const mountedStudio = useOpenedOnce(studioState.open)
+  const mountedDup = useOpenedOnce(dupState.open)
+  const mountedHealth = useOpenedOnce(healthState.open)
+  const mountedSceneRecord = useOpenedOnce(Boolean(sceneRecordTarget))
+  const mountedUpscale = useOpenedOnce(Boolean(upscaleTarget))
+  const mountedRename = useOpenedOnce(Boolean(renameTarget))
+  const mountedQuickLook = useOpenedOnce(Boolean(quickLookItem))
+  const mountedCrop = useOpenedOnce(Boolean(cropState))
+  const mountedCapture = useOpenedOnce(Boolean(frameCaptureState))
+  const mountedUpdate = useOpenedOnce(updateOpen)
 
   useEffect(() => {
-    const preventDropNavigation = event => {
-      event.preventDefault()
-    }
-    globalThis.addEventListener('dragover', preventDropNavigation)
-    globalThis.addEventListener('drop', preventDropNavigation)
-    return () => {
-      globalThis.removeEventListener('dragover', preventDropNavigation)
-      globalThis.removeEventListener('drop', preventDropNavigation)
-    }
-  }, [])
+    if (!query.trim()) { startTransition(() => setDeferredQuery('')); return undefined }
+    const t = globalThis.setTimeout(() => startTransition(() => setDeferredQuery(query)), 180)
+    return () => globalThis.clearTimeout(t)
+  }, [query])
 
-  const sendNativeMessage = useCallback((type, payload = {}) => {
-    if (!isNative) return null
-    const requestId = createRequestId()
-    if (type === 'wallpapers.we-properties.get') {
-      latestWePropsReqIdRef.current = requestId
-      setWePropertiesState({ id: payload?.id ?? null, loading: true, properties: [] })
-    }
-    if (type === 'app.check-update.request') {
-      latestUpdateCheckReqIdRef.current = requestId
-    }
-    if (type === 'settings.update.request') {
-      latestSettingsSaveReqIdRef.current = requestId
-    }
-    if (type === 'settings.clear-cache.request') {
-      resetRevealedMedia()
-      resetColorCache()
-      setWallpapers([])
-      setScanProgress(null)
-      setLoading(true)
-      latestScanRequestId.current = requestId
-    }
-    if ([
-      'toolbox.media.convert',
-      'toolbox.packages.unpack',
-      'wallpapers.archive-offline.request',
-      'toolbox.migration.execute',
-      'wallpapers.slim-videos.request',
-    ].includes(type)) {
-      activeToolboxRequestId.current = requestId
-      setToolboxBusy(true)
-      setToolboxCancelling(false)
-      setToolboxProgress({
-        taskKind: type === 'wallpapers.slim-videos.request'
-          ? 'slim-videos'
-          : type === 'toolbox.media.convert'
-            ? 'convert'
-            : type === 'wallpapers.archive-offline.request'
-              ? 'archive'
-              : type === 'toolbox.packages.unpack'
-                ? 'unpack'
-                : 'migration',
-        message: '正在准备任务…',
-        currentIndex: 0,
-        totalCount: 0,
-        overallPercent: null,
-        cancellable: type !== 'toolbox.migration.execute',
-      })
-    }
-    globalThis.chrome.webview.postMessage({
-      version: 1,
-      type,
-      requestId,
-      payload,
-    })
-    return requestId
-  }, [isNative])
-
-  const savedSettingsRef = useRef(savedSettings)
-  savedSettingsRef.current = savedSettings
-  const settingsRef = useRef(settings)
-  settingsRef.current = settings
-
-  const persistSettings = useCallback((patchOrFull, uiSettings = null) => {
-    const base = savedSettingsRef.current
-    const nextSaved = { ...base, ...patchOrFull }
-    const isPatchOnly = uiSettings === null && Object.keys(patchOrFull || {}).length < Object.keys(base || {}).length
-    const nextUi = uiSettings ?? (isPatchOnly ? { ...settingsRef.current, ...patchOrFull } : nextSaved)
-    savedSettingsRef.current = nextSaved
-    settingsRef.current = nextUi
-    setSettings(nextUi)
-    setSavedSettings(nextSaved)
-    sendNativeMessage('settings.update.request', nextSaved)
-  }, [sendNativeMessage])
-
-  const layoutPersistTimerRef = useRef(null)
-  const filterPersistTimerRef = useRef(null)
-  useEffect(() => () => {
-    if (filterPersistTimerRef.current) {
-      globalThis.clearTimeout(filterPersistTimerRef.current)
-    }
-    if (layoutPersistTimerRef.current) {
-      globalThis.clearTimeout(layoutPersistTimerRef.current)
-    }
-  }, [])
-
-  const updateGalleryCardLayout = useCallback(nextLayout => {
-    const nextUi = { ...settingsRef.current, galleryCardLayout: nextLayout }
-    const nextSaved = { ...savedSettingsRef.current, galleryCardLayout: nextLayout }
-    settingsRef.current = nextUi
-    savedSettingsRef.current = nextSaved
-    setSettings(nextUi)
-    if (layoutPersistTimerRef.current) {
-      globalThis.clearTimeout(layoutPersistTimerRef.current)
-    }
-    layoutPersistTimerRef.current = globalThis.setTimeout(() => {
-      layoutPersistTimerRef.current = null
-      setSavedSettings(savedSettingsRef.current)
-      sendNativeMessage('settings.update.request', savedSettingsRef.current)
-    }, 520)
-  }, [sendNativeMessage])
-
-  const updateFilterPreferences = useCallback(patch => {
-    const nextMedia = patch.mediaFilter !== undefined ? patch.mediaFilter : filter
-    const nextSpec = patch.specFilter !== undefined ? patch.specFilter : specFilter
-    const nextRating = patch.ratingFilter !== undefined ? patch.ratingFilter : ratingFilter
-    const nextSort = patch.sortBy !== undefined ? patch.sortBy : sortBy
-    const nextColor = patch.colorFilter !== undefined ? patch.colorFilter : colorFilter
-
-    if (patch.mediaFilter !== undefined) {
-      const prevIdx = TYPE_FILTERS.findIndex(entry => entry.value === filter)
-      const nextIdx = TYPE_FILTERS.findIndex(entry => entry.value === nextMedia)
-      if (prevIdx >= 0 && nextIdx >= 0 && prevIdx !== nextIdx) {
-        setFilterTransitionDir(nextIdx > prevIdx ? 1 : -1)
-      }
-      setFilter(nextMedia)
-      setCurrentPage(1)
-    }
-    startTransition(() => {
-      if (patch.specFilter !== undefined) setSpecFilter(nextSpec)
-      if (patch.ratingFilter !== undefined) setRatingFilter(nextRating)
-      if (patch.sortBy !== undefined) setSortBy(nextSort)
-      if (patch.colorFilter !== undefined) setColorFilter(nextColor)
-      if (patch.mediaFilter === undefined) setCurrentPage(1)
-      setSelectedIds(prev => (prev.length ? [] : prev))
-    })
-
-    if (filterPersistTimerRef.current) {
-      globalThis.clearTimeout(filterPersistTimerRef.current)
-    }
-    filterPersistTimerRef.current = globalThis.setTimeout(() => {
-      filterPersistTimerRef.current = null
-      const filterPatch = {
-        mediaFilter: nextMedia,
-        specFilter: nextSpec,
-        ratingFilter: nextRating,
-        sortBy: nextSort,
-        colorFilter: nextColor,
-      }
-      const nextSaved = { ...savedSettingsRef.current, ...filterPatch }
-      const nextUi = { ...settingsRef.current, ...filterPatch }
-      savedSettingsRef.current = nextSaved
-      settingsRef.current = nextUi
-      sendNativeMessage('settings.update.request', nextSaved)
-    }, 320)
-  }, [colorFilter, filter, ratingFilter, sendNativeMessage, sortBy, specFilter])
-
-  const dismissToast = useCallback(id => {
-    const timer = toastTimersRef.current.get(id)
-    if (timer) {
-      globalThis.clearTimeout(timer)
-      toastTimersRef.current.delete(id)
-    }
-    setToasts(prev => prev.filter(t => t.id !== id))
-  }, [])
-
-  const scheduleToastDismiss = useCallback((id, delayMs) => {
-    const existing = toastTimersRef.current.get(id)
-    if (existing) globalThis.clearTimeout(existing)
-    const timer = globalThis.setTimeout(() => {
-      toastTimersRef.current.delete(id)
-      if (toastHoveredRef.current) {
-        scheduleToastDismiss(id, 1200)
-        return
-      }
-      setToasts(prev => prev.filter(t => t.id !== id))
-    }, delayMs)
-    toastTimersRef.current.set(id, timer)
-  }, [])
-
-  const showToast = useCallback((message, options = {}) => {
-    if (!message) return
-    const nextStatus = options.status || 'done'
-    const id = nextToastIdRef.current++
-    const entry = {
-      id,
-      message,
-      status: nextStatus,
-      destination: options.destination || null,
-      actionLabel: options.actionLabel || null,
-      actionUrl: options.actionUrl || null,
-    }
-    setToasts(prev => [...prev.slice(-4), entry])
-    if (nextStatus !== 'running') {
-      scheduleToastDismiss(id, options.destination || options.actionUrl ? 5000 : 2800)
-    }
-  }, [scheduleToastDismiss])
-
-  const openExternalUrl = useCallback(({ url, copyText, toastMessage } = {}) => {
-    if (!url) return
-    if (isNative) {
-      sendNativeMessage('shell.open-url.request', {
-        url,
-        copyText: copyText || null,
-        toastMessage: toastMessage || null,
-      })
-      return
-    }
-    globalThis.open(url, '_blank', 'noopener,noreferrer')
-    if (copyText) {
-      globalThis.navigator?.clipboard?.writeText?.(copyText).catch(() => {})
-    }
-    if (toastMessage) {
-      showToast(toastMessage)
-    }
-  }, [isNative, sendNativeMessage, showToast])
-
-  const checkLatestUpdate = useCallback(async () => {
-    if (checkingUpdate) return
-    if (isNative) {
-      setCheckingUpdate(true)
-      sendNativeMessage('app.check-update.request', { currentVersion: appVersion })
-      return
-    }
-    setCheckingUpdate(true)
-    try {
-      const resp = await globalThis.fetch('https://api.github.com/repos/XiaonanXY/WallPull/releases/latest', {
-        headers: { Accept: 'application/vnd.github+json' },
-      })
-      if (resp.status === 403) {
-        showToast('GitHub API 当前触发频率限制，请点击「GitHub 链接」查看最新版本', {
-          status: 'error',
-          actionLabel: '前往发布页',
-          actionUrl: APP_INFO.releasesUrl,
-        })
-        return
-      }
-      if (!resp.ok) {
-        throw new Error(`检查更新失败（状态码 ${resp.status}）`)
-      }
-      const data = await resp.json()
-      const tag = String(data?.tag_name || '').trim()
-      if (!tag) {
-        throw new Error('GitHub 响应中缺少版本号信息。')
-      }
-      if (isNewerVersion(tag, appVersion)) {
-        showToast(`发现新版本 ${tag}（当前 v${appVersion}）`, {
-          actionLabel: '前往下载',
-          actionUrl: data?.html_url || APP_INFO.releasesUrl,
-        })
-      } else {
-        showToast(`当前已是最新版本（v${appVersion}）`)
-      }
-    } catch (err) {
-      showToast(err?.message || '无法连接到 GitHub 检查更新，请稍后再试。', { status: 'error' })
-    } finally {
-      setCheckingUpdate(false)
-    }
-  }, [appVersion, checkingUpdate, isNative, sendNativeMessage, showToast])
-
-  const projectPreview = useProjectPreview(sendNativeMessage)
-  const { reset: resetProjectPreviews, handleMessage: handleProjectPreviewMessage } = projectPreview
-
-  const requestScan = useCallback((force = false) => {
-    resetProjectPreviews()
-    resetRevealedMedia()
-    if (force) {
-      resetColorCache()
-    }
-    setWallpapers([])
-    setErrorMessage(null)
-    setScanProgress(null)
-    setCurrentPage(1)
-    setLoading(true)
-    setStatus(force ? '正在强制重新扫描创意工坊…' : '正在解析创意工坊中的原图与原视频…')
-    const requestId = sendNativeMessage('wallpapers.scan.request', { force: Boolean(force) })
-    latestScanRequestId.current = requestId
-    if (!requestId) {
-      globalThis.setTimeout(() => {
-        setWallpapers(MOCK_WALLPAPERS)
-        setLoading(false)
-        setStatus('浏览器预览模式')
-      }, 250)
-    }
-  }, [resetProjectPreviews, sendNativeMessage])
+  const anyModalOpenRef = useRef(false)
 
   useEffect(() => {
-    if (!isNative) {
-      setWallpapers(MOCK_WALLPAPERS)
-      setSettings({
-        ...DEFAULT_SETTINGS,
-        workshopRoot: 'C:\\Program Files (x86)\\Steam\\steamapps\\workshop\\content\\431960',
-        exportDirectory: 'C:\\Users\\Public\\Pictures\\WallPull',
-      })
-      setLoading(false)
-      setStatus('浏览器预览模式')
-      return undefined
-    }
-
-    const handleNativeMessage = event => {
-      let message
-      try {
-        message = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
-      } catch {
-        return
-      }
-      if (!message || message.version !== 1) return
-      if (handleProjectPreviewMessage(message)) return
-      if (
-        ['wallpapers.scan.status', 'wallpapers.item', 'wallpapers.list'].includes(message.type) &&
-        latestScanRequestId.current &&
-        message.requestId &&
-        message.requestId !== latestScanRequestId.current
-      ) return
-
-      if (message.type === 'app.state') {
-        if (message.payload?.settings) {
-          const incomingSettings = message.payload.settings
-          setSettings(previous => ({ ...previous, ...incomingSettings }))
-          setSavedSettings(previous => ({ ...previous, ...incomingSettings }))
-          setSparkSizeText(String(incomingSettings.sparkSizePercent ?? 0))
-          if (!hasHydratedFiltersRef.current) {
-            hasHydratedFiltersRef.current = true
-            if (typeof incomingSettings.mediaFilter === 'string') setFilter(incomingSettings.mediaFilter)
-            if (typeof incomingSettings.specFilter === 'string') setSpecFilter(incomingSettings.specFilter)
-            if (typeof incomingSettings.ratingFilter === 'string') setRatingFilter(incomingSettings.ratingFilter)
-            if (typeof incomingSettings.sortBy === 'string') setSortBy(incomingSettings.sortBy)
-            if (incomingSettings.colorFilter !== undefined) setColorFilter(incomingSettings.colorFilter ?? null)
-          }
-        }
-        if (Array.isArray(message.payload?.detectedWorkshopRoots)) {
-          setDetectedWorkshopRoots(message.payload.detectedWorkshopRoots)
-        }
-        if (Array.isArray(message.payload?.gpuAdapters)) {
-          setGpuAdapters(message.payload.gpuAdapters)
-        }
-        if (typeof message.payload?.activeHardwareAccelerationMode === 'string') {
-          setActiveHardwareAccelerationMode(message.payload.activeHardwareAccelerationMode)
-        }
-        if (typeof message.payload?.cacheSizeBytes === 'number') {
-          setCacheSizeBytes(message.payload.cacheSizeBytes)
-        }
-        if (typeof message.payload?.defaultCacheDirectory === 'string') {
-          setDefaultCacheDirectory(message.payload.defaultCacheDirectory)
-        }
-        if (typeof message.payload?.maximized === 'boolean') {
-          setIsMaximized(message.payload.maximized)
-        }
-        if (typeof message.payload?.customCaptionButtons === 'boolean') {
-          setCustomCaptionButtons(message.payload.customCaptionButtons)
-        }
-        if (typeof message.payload?.appVersion === 'string' && message.payload.appVersion.trim()) {
-          setAppVersion(message.payload.appVersion.trim())
-        }
-        if (message.payload?.ffmpegStatus) {
-          setFfmpegStatus(message.payload.ffmpegStatus)
-        }
-        sendNativeMessage('localsend.status.request', {})
-      }
-      if (message.type === 'ffmpeg.status') {
-        if (message.payload) {
-          setFfmpegStatus(message.payload)
-        }
-      }
-      if (message.type === 'window.state') {
-        if (typeof message.payload?.maximized === 'boolean') {
-          setIsMaximized(message.payload.maximized)
-        }
-      }
-      if (message.type === 'settings.value') {
-        if (
-          latestSettingsSaveReqIdRef.current &&
-          message.requestId &&
-          message.requestId !== latestSettingsSaveReqIdRef.current
-        ) {
-          return
-        }
-        const incoming = message.payload || {}
-        const entries = Object.entries(incoming)
-        const sameValue = (a, b) => {
-          if (a === b) return true
-          if (Array.isArray(a) && Array.isArray(b)) {
-            return a.length === b.length && a.every((v, idx) => v === b[idx])
-          }
-          return false
-        }
-        setSavedSettings(previous => {
-          const changed = entries.some(([k, v]) => !sameValue(previous[k], v))
-          return changed ? { ...previous, ...incoming } : previous
-        })
-        setSettings(previous => {
-          let changed = false
-          const next = { ...previous }
-          for (const [k, v] of entries) {
-            if ((previous[k] ?? '') === (savedSettingsRef.current[k] ?? '') && !sameValue(previous[k], v)) {
-              next[k] = v
-              changed = true
-            }
-          }
-          return changed ? next : previous
-        })
-        if ((settingsRef.current.sparkSizePercent ?? '') === (savedSettingsRef.current.sparkSizePercent ?? '')) {
-          const nextSparkText = String(incoming.sparkSizePercent ?? 0)
-          setSparkSizeText(prev => (prev === nextSparkText ? prev : nextSparkText))
-        }
-      }
-      if (message.type === 'wallpapers.preview-updated') {
-        const targetId = message.payload?.id
-        const nextPreviewUrl = message.payload?.previewUrl
-        if (targetId && nextPreviewUrl) {
-          setWallpapers(prev =>
-            prev.map(w => (w.id === targetId ? { ...w, previewUrl: nextPreviewUrl } : w)),
-          )
-          setDetailItem(prev =>
-            prev && prev.id === targetId ? { ...prev, previewUrl: nextPreviewUrl } : prev,
-          )
-        }
-        return
-      }
-      if (message.type === 'wallpapers.scan.status') {
-        const msg = message.payload?.message ?? '正在扫描…'
-        setStatus(msg)
-        setScanProgress({
-          message: msg,
-          phase: message.payload?.phase ?? 'scan',
-          current: Number(message.payload?.current) || 0,
-          total: Number(message.payload?.total) || 0,
-        })
-      }
-      if (message.type === 'wallpapers.item') {
-        const incoming = message.payload?.items ?? []
-        const prepend = Boolean(message.payload?.prepend)
-        if (incoming.length > 0) {
-          startTransition(() => {
-            setWallpapers(previous => {
-              if (prepend) {
-                const incomingIds = new Set(incoming.map(item => item.id))
-                return [...incoming, ...previous.filter(item => !incomingIds.has(item.id))]
-              }
-              const byId = new Map(previous.map(item => [item.id, item]))
-              incoming.forEach(item => byId.set(item.id, item))
-              return [...byId.values()]
-            })
-          })
-        }
-      }
-      if (message.type === 'wallpapers.list') {
-        const nextItems = message.payload?.items ?? []
-        setWallpapers(nextItems)
-        const validIds = new Set(nextItems.map(entry => entry.id))
-        setSelectedIds(previous => previous.filter(id => validIds.has(id)))
-        if (Array.isArray(message.payload?.detectedWorkshopRoots)) {
-          setDetectedWorkshopRoots(message.payload.detectedWorkshopRoots)
-        }
-        if (typeof message.payload?.cacheSizeBytes === 'number') {
-          setCacheSizeBytes(message.payload.cacheSizeBytes)
-        }
-        if (Array.isArray(message.payload?.report?.entries)) {
-          setSkippedScanEntries(
-            message.payload.report.entries.filter(
-              entry => entry && (entry.state === 'failed' || entry.state === 'skipped'),
-            ),
-          )
-        }
-        setStatus(message.payload?.status ?? '扫描完成')
-        setScanProgress(null)
-        setLoading(false)
-        setCurrentPage(1)
-      }
-      if (message.type === 'wallpapers.sync') {
-        const nextItems = message.payload?.items ?? []
-        setWallpapers(nextItems)
-        const validIds = new Set(nextItems.map(entry => entry.id))
-        setSelectedIds(previous => previous.filter(id => validIds.has(id)))
-        if (Array.isArray(message.payload?.detectedWorkshopRoots)) {
-          setDetectedWorkshopRoots(message.payload.detectedWorkshopRoots)
-        }
-        if (typeof message.payload?.cacheSizeBytes === 'number') {
-          setCacheSizeBytes(message.payload.cacheSizeBytes)
-        }
-        if (Array.isArray(message.payload?.report?.entries)) {
-          setSkippedScanEntries(
-            message.payload.report.entries.filter(
-              entry => entry && (entry.state === 'failed' || entry.state === 'skipped'),
-            ),
-          )
-        }
-        setStatus(message.payload?.status ?? '扫描完成')
-        setScanProgress(null)
-        const addedCount = Number(message.payload?.addedCount) || 0
-        const removedCount = Number(message.payload?.removedCount) || 0
-        const firstAddedTitle = message.payload?.firstAddedTitle
-        if (addedCount > 0) {
-          showToast(
-            addedCount === 1 && firstAddedTitle
-              ? `已自动同步新订阅：${firstAddedTitle}`
-              : `已自动同步 ${addedCount} 个新订阅壁纸`,
-          )
-        } else if (removedCount > 0) {
-          showToast(`已同步移除 ${removedCount} 个已退订壁纸`)
-        }
-      }
-      if (message.type === 'localsend.status') {
-        if (message.payload) {
-          setLocalsendStatus(message.payload)
-        }
-      }
-      if (message.type === 'localsend.progress') {
-        const p = message.payload
-        setLocalsendProgress(p && typeof p === 'object' ? p : null)
-      }
-      if (message.type === 'localsend.pairing.required') {
-        const p = message.payload
-        if (p?.peerFingerprint) {
-          setPairingPromptState({
-            peerFingerprint: p.peerFingerprint,
-            peerAlias: p.peerAlias || 'WallPull iPad',
-            pendingAction: p,
-            pin: '',
-            submitting: false,
-            error: '',
-          })
-        }
-      }
-      if (message.type === 'localsend.pair.result') {
-        const p = message.payload
-        if (p?.ok) {
-          showToast(p.message || '配对成功')
-          const pending = pairingPromptRef.current?.pendingAction
-          setPairingPromptState(null)
-          if (pending) {
-            const msgType = pending.isStudio ? 'localsend.send-studio.request' : 'localsend.send.request'
-            const retryPayload = pending.isStudio
-              ? {
-                  peerFingerprint: pending.peerFingerprint,
-                  visibleLayerIndices: pending.visibleLayerIndices,
-                  trimBounds: pending.trimBounds,
-                  includeBackground: pending.includeBackground,
-                  targetMode: pending.targetMode || 'vault',
-                }
-              : {
-                  peerFingerprint: pending.peerFingerprint,
-                  ids: pending.ids,
-                  assetIndex: pending.assetIndex,
-                  targetMode: pending.targetMode || 'vault',
-                }
-            sendNativeMessage(msgType, retryPayload)
-          }
-        } else {
-          setPairingPromptState(prev => (
-            prev
-              ? { ...prev, submitting: false, error: p?.message || '配对码错误' }
-              : null
-          ))
-        }
-      }
-      if (message.type === 'localsend.peers.dirty') {
-        sendNativeMessage('localsend.status.request', {})
-      }
-      if (message.type === 'app.toast') {
-        if (latestUpdateCheckReqIdRef.current && message.requestId === latestUpdateCheckReqIdRef.current) {
-          latestUpdateCheckReqIdRef.current = null
-          setCheckingUpdate(false)
-        }
-        const msg = message.payload?.message
-        if (msg) {
-          showToast(msg, {
-            status: message.payload?.status || 'done',
-            actionLabel: message.payload?.actionLabel || null,
-            actionUrl: message.payload?.actionUrl || null,
-          })
-        }
-      }
-      if (message.type === 'media.crop-action.cancelled') {
-        setCropActionSeq(seq => seq + 1)
-      }
-      if (message.type === 'wallpapers.action.result') {
-        setCropActionSeq(seq => seq + 1)
-        if (activeToolboxRequestId.current && message.requestId === activeToolboxRequestId.current) {
-          activeToolboxRequestId.current = null
-          setToolboxBusy(false)
-          setToolboxProgress(null)
-          setToolboxCancelling(false)
-        }
-        const msg = message.payload?.message ?? '操作完成'
-        setStatus(msg)
-        showToast(msg, { destination: message.payload?.destination || null })
-        if (Array.isArray(message.payload?.items)) {
-          setWallpapers(message.payload.items)
-        }
-      }
-      if (message.type === 'toolbox.idle') {
-        if (activeToolboxRequestId.current && message.requestId === activeToolboxRequestId.current) {
-          activeToolboxRequestId.current = null
-          setToolboxBusy(false)
-          setToolboxProgress(null)
-          setToolboxCancelling(false)
-        }
-      }
-      if (message.type === 'toolbox.cancelled') {
-        activeToolboxRequestId.current = null
-        setToolboxBusy(false)
-        setToolboxProgress(null)
-        setToolboxCancelling(false)
-        showToast(message.payload?.message ?? '任务已安全停止')
-      }
-      if (message.type === 'wallpapers.sync-meta') {
-        const archived = new Set(message.payload?.archivedIds ?? [])
-        if (archived.size > 0) {
-          setWallpapers(prev => prev.map(w => (archived.has(w.id) ? { ...w, isArchivedOffline: true } : w)))
-          setDetailItem(prev => (prev && archived.has(prev.id) ? { ...prev, isArchivedOffline: true } : prev))
-        }
-      }
-      if (message.type === 'wallpapers.we-properties.value') {
-        if (!latestWePropsReqIdRef.current || !message.requestId || message.requestId === latestWePropsReqIdRef.current) {
-          setWePropertiesState({
-            id: message.payload?.id ?? null,
-            loading: false,
-            properties: message.payload?.properties ?? [],
-          })
-        }
-      }
-      if (message.type === 'toolbox.progress') {
-        setToolboxProgress(message.payload ?? null)
-      }
-      if (message.type === 'toolbox.media.picked') {
-        const incoming = message.payload?.files ?? []
-        if (incoming.length > 0) {
-          setToolboxFiles(prev => {
-            const seen = new Set(prev.map(f => f.path))
-            return [...prev, ...incoming.filter(f => !seen.has(f.path))]
-          })
-        }
-      }
-      if (message.type === 'toolbox.migration.status') {
-        setMigrationStatus(message.payload ?? null)
-      }
-      if (message.type === 'wallpapers.scene-studio.opened') {
-        const p = message.payload
-        setStudioState(previous => (
-          previous.open && previous.wallpaperId === p?.wallpaperId
-            ? {
-                ...previous,
-                loading: false,
-                rendering: false,
-                wallpaperId: p?.wallpaperId ?? previous.wallpaperId,
-                title: p?.title ?? previous.title,
-                manifest: p?.manifest ?? null,
-                previewUrl: p?.previewUrl ?? '',
-                baselinePreviewUrl: p?.baselinePreviewUrl || p?.previewUrl || '',
-                previewWidth: p?.previewWidth ?? 0,
-                previewHeight: p?.previewHeight ?? 0,
-                hasPixels: p?.hasPixels ?? true,
-              }
-            : previous
-        ))
-      }
-      if (message.type === 'wallpapers.scene-studio.preview') {
-        const p = message.payload
-        if (p?.error) {
-          showToast(p.error, { status: 'error' })
-        }
-        setStudioState(previous => (
-          previous.open && previous.wallpaperId === p?.wallpaperId
-            ? {
-                ...previous,
-                rendering: false,
-                previewUrl: p?.previewUrl ?? previous.previewUrl,
-                previewWidth: p?.previewWidth ?? previous.previewWidth,
-                previewHeight: p?.previewHeight ?? previous.previewHeight,
-                hasPixels: p?.hasPixels ?? previous.hasPixels,
-              }
-            : previous
-        ))
-      }
-      if (message.type === 'wallpapers.duplicates.result') {
-        setDupState(previous => ({
-          ...previous,
-          loading: false,
-          result: message.payload ?? { groups: [], totalReclaimableBytes: 0, scannedCount: 0 },
-        }))
-      }
-      if (message.type === 'wallpapers.deleted') {
-        const deletedSet = new Set(message.payload?.deletedIds ?? [])
-        const nextItems = message.payload?.items ?? []
-        setWallpapers(nextItems)
-        setSelectedIds(previous => previous.filter(id => !deletedSet.has(id)))
-        setDetailItem(previous => {
-          if (previous && deletedSet.has(previous.id)) {
-            setDetailOriginRect(null)
-            return null
-          }
-          return previous
-        })
-        if (message.payload?.settings) {
-          setSettings(previous => ({ ...previous, ...message.payload.settings }))
-          setSavedSettings(previous => ({ ...previous, ...message.payload.settings }))
-        }
-        if (typeof message.payload?.cacheSizeBytes === 'number') {
-          setCacheSizeBytes(message.payload.cacheSizeBytes)
-        }
-        if (message.payload?.status) {
-          setStatus(message.payload.status)
-        }
-      }
-      if (message.type === 'error') {
-        setCropActionSeq(seq => seq + 1)
-        if (latestUpdateCheckReqIdRef.current && message.requestId === latestUpdateCheckReqIdRef.current) {
-          latestUpdateCheckReqIdRef.current = null
-          setCheckingUpdate(false)
-        }
-        if (activeToolboxRequestId.current && message.requestId === activeToolboxRequestId.current) {
-          activeToolboxRequestId.current = null
-          setToolboxBusy(false)
-          setToolboxProgress(null)
-          setToolboxCancelling(false)
-        }
-        const msg = message.payload?.message ?? '操作失败'
-        const isScanError = Boolean(
-          latestScanRequestId.current &&
-          message.requestId &&
-          message.requestId === latestScanRequestId.current,
-        )
-        if (isScanError) {
-          setStatus(msg)
-          setErrorMessage(msg)
-          setScanProgress(null)
-          setLoading(false)
-        }
-        showToast(msg, { status: 'error' })
-        const reqId = message.requestId || null
-        const matchesStudio = !reqId || reqId === latestStudioReqIdRef.current
-        const matchesDup = !reqId || reqId === latestDupScanReqIdRef.current
-        const matchesWeProps = !reqId || reqId === latestWePropsReqIdRef.current
-        if (matchesStudio) {
-          if (reqId) latestStudioReqIdRef.current = null
-          setStudioState(previous => (
-            previous.loading && !previous.manifest
-              ? { open: false, loading: false, rendering: false }
-              : { ...previous, loading: false, rendering: false }
-          ))
-        }
-        if (matchesDup) {
-          if (reqId) latestDupScanReqIdRef.current = null
-          setDupState(previous => ({ ...previous, loading: false }))
-        }
-        if (matchesWeProps) {
-          if (reqId) latestWePropsReqIdRef.current = null
-          setWePropertiesState(previous => ({ ...previous, loading: false }))
-        }
+    const prevent = e => e.preventDefault()
+    const onDragEnter = e => {
+      if (anyModalOpenRef.current) return
+      const types = e.dataTransfer?.types
+      if (types && Array.from(types).includes('Files')) {
+        setLocalImportState(prev => (prev.open ? prev : { ...prev, open: true, error: '' }))
       }
     }
-
-    globalThis.chrome.webview.addEventListener('message', handleNativeMessage)
-    sendNativeMessage('app.ready')
-    requestScan(false)
-    return () => globalThis.chrome.webview.removeEventListener('message', handleNativeMessage)
-  }, [handleProjectPreviewMessage, isNative, requestScan, sendNativeMessage, showToast])
-
-  useEffect(() => {
+    globalThis.addEventListener('dragenter', onDragEnter)
+    globalThis.addEventListener('dragover', prevent)
+    globalThis.addEventListener('drop', prevent)
     document.documentElement.toggleAttribute('data-native', isNative)
-  }, [isNative])
+    return () => {
+      globalThis.removeEventListener('dragenter', onDragEnter)
+      globalThis.removeEventListener('dragover', prevent)
+      globalThis.removeEventListener('drop', prevent)
+    }
+  }, [isNative, setLocalImportState])
+
+  useEffect(() => { syncDetailAutoAudio(detailItem) }, [detailItem])
 
   useEffect(() => {
     if (!filterPopoverOpen) return undefined
-    const handleOutside = event => {
-      if (!filterPopoverRef.current?.contains(event.target)) {
-        setFilterPopoverOpen(false)
-      }
-    }
+    const handleOutside = e => { if (!filterPopoverRef.current?.contains(e.target)) setFilterPopoverOpen(false) }
     globalThis.addEventListener('pointerdown', handleOutside)
     return () => globalThis.removeEventListener('pointerdown', handleOutside)
   }, [filterPopoverOpen])
 
-  useEffect(() => {
-    setCurrentPage(1)
-    setSelectedIds(prev => (prev.length ? [] : prev))
-  }, [colorFilter, filter, query, ratingFilter, sortBy, specFilter])
+  useEffect(() => { setCurrentPage(1); setSelectedIds(prev => (prev.length ? [] : prev)) }, [colorFilter, deferredQuery, filter, ratingFilter, sortBy, specFilter])
+  useEffect(() => { if (selectedIds.length === 0) lastSelectedIdRef.current = null }, [selectedIds.length])
 
   useEffect(() => {
-    if (loading || wallpapers.length === 0) return undefined
+    if (loading || !wallpapers.length) return undefined
     return sniffWallpaperColors(wallpapers, info => {
-      setColorVersion(v => v + 1)
+      if (info?.changed && (colorFilterRef.current || filterPopoverOpenRef.current)) setColorVersion(v => v + 1)
       if (info && typeof info === 'object') {
-        setColorIndexProgress({
-          running: Boolean(info.running),
-          indexed: Number(info.indexed) || 0,
-          total: Number(info.total) || wallpapers.length,
-        })
+        setColorIndexProgress({ running: Boolean(info.running), indexed: Number(info.indexed) || 0, total: Number(info.total) || wallpapers.length })
       }
     })
   }, [loading, wallpapers])
 
-  const favoriteIds = useMemo(
-    () => (Array.isArray(settings.favoriteIds) ? settings.favoriteIds : []),
-    [settings.favoriteIds],
-  )
+  const updateGalleryCardLayout = useCallback(galleryCardLayout => scheduleSettingsPatch({ galleryCardLayout }, 520), [scheduleSettingsPatch])
+
+  const updateFilterPreferences = useCallback(patch => {
+    const next = {
+      mediaFilter: patch.mediaFilter !== undefined ? patch.mediaFilter : filter,
+      specFilter: patch.specFilter !== undefined ? patch.specFilter : specFilter,
+      ratingFilter: patch.ratingFilter !== undefined ? patch.ratingFilter : ratingFilter,
+      sortBy: patch.sortBy !== undefined ? patch.sortBy : sortBy,
+      colorFilter: patch.colorFilter !== undefined ? patch.colorFilter : colorFilter,
+    }
+    if (patch.mediaFilter !== undefined) {
+      const pIdx = TYPE_FILTERS.findIndex(e => e.value === filter), nIdx = TYPE_FILTERS.findIndex(e => e.value === next.mediaFilter)
+      if (pIdx >= 0 && nIdx >= 0 && pIdx !== nIdx) setFilterTransitionDir(nIdx > pIdx ? 1 : -1)
+      setFilter(next.mediaFilter); setCurrentPage(1)
+    }
+    startTransition(() => {
+      if (patch.specFilter !== undefined) setSpecFilter(next.specFilter)
+      if (patch.ratingFilter !== undefined) setRatingFilter(next.ratingFilter)
+      if (patch.sortBy !== undefined) setSortBy(next.sortBy)
+      if (patch.colorFilter !== undefined) setColorFilter(next.colorFilter)
+      if (patch.mediaFilter === undefined) setCurrentPage(1)
+      setSelectedIds(prev => (prev.length ? [] : prev))
+    })
+    scheduleSettingsPatch(next, 320)
+  }, [colorFilter, filter, ratingFilter, scheduleSettingsPatch, sortBy, specFilter])
+
+  const openExternalUrl = useCallback(({ url, copyText, toastMessage } = {}) => {
+    if (!url) return
+    if (isNative) { sendNativeMessage('shell.open-url.request', { url, copyText: copyText || null, toastMessage: toastMessage || null }); return }
+    globalThis.open(url, '_blank', 'noopener,noreferrer')
+    if (copyText) globalThis.navigator?.clipboard?.writeText?.(copyText).catch(() => {})
+    if (toastMessage) showToast(toastMessage)
+  }, [isNative, sendNativeMessage])
+
+  const checkLatestUpdate = useCallback(async () => {
+    if (checkingUpdate) return
+    setCheckingUpdate(true)
+    if (isNative) { sendNativeMessage('app.check-update.request', { currentVersion: meta.appVersion }); return }
+    try {
+      const resp = await globalThis.fetch('https://api.github.com/repos/XiaonanXY/WallPull/releases/latest', { headers: { Accept: 'application/vnd.github+json' } })
+      if (resp.status === 403) { showToast('GitHub API 当前触发频率限制，请点击「GitHub 链接」查看最新版本', { status: 'error', actionLabel: '前往发布页', actionUrl: APP_INFO.releasesUrl }); return }
+      if (!resp.ok) throw new Error(`检查更新失败（状态码 ${resp.status}）`)
+      const data = await resp.json(), tag = String(data?.tag_name || '').trim()
+      if (!tag) throw new Error('GitHub 响应中缺少版本号信息。')
+      if (isNewerVersion(tag, meta.appVersion)) {
+        setCloudUpdateState({
+          open: true, downloading: false, progress: null, error: '',
+          info: {
+            hasUpdate: true, currentVersion: meta.appVersion, latestTag: tag,
+            htmlUrl: data?.html_url || APP_INFO.releasesUrl, notes: String(data?.body || ''),
+            publishedAt: data?.published_at || null, assetName: null, downloadUrl: null,
+            assetSize: null, sha256Url: null, canSelfReplace: false, cannotReplaceReason: null,
+          },
+        })
+      } else showToast(`当前已是最新版本（v${meta.appVersion}）`)
+    } catch (err) { showToast(err?.message || '无法连接到 GitHub 检查更新，请稍后再试。', { status: 'error' }) }
+    finally { setCheckingUpdate(false) }
+  }, [checkingUpdate, isNative, meta.appVersion, sendNativeMessage, setCheckingUpdate])
+
+  const startCloudUpdateDownload = useCallback(() => {
+    const cur = getCloudUpdateState()
+    const info = cur.info
+    if (!info || cur.downloading || !isNative || !info.downloadUrl) return
+    setCloudUpdateState(prev => ({
+      ...prev, downloading: true, error: '',
+      progress: { stage: 'connecting', message: '正在连接 GitHub Releases 下载服务器…', downloadedBytes: 0, totalBytes: info.assetSize || 0, percent: 0, bytesPerSecond: 0 },
+    }))
+    sendNativeMessage('app.update.download.request', {
+      latestTag: info.latestTag, downloadUrl: info.downloadUrl, sha256Url: info.sha256Url || null, assetSize: info.assetSize || null,
+    })
+  }, [isNative, sendNativeMessage])
+
+  const cancelCloudUpdateDownload = useCallback(() => {
+    if (isNative) sendNativeMessage('app.update.cancel.request', {})
+  }, [isNative, sendNativeMessage])
+
+  const favoriteIds = useMemo(() => (Array.isArray(settings.favoriteIds) ? settings.favoriteIds : []), [settings.favoriteIds])
   const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds])
+  const customTitles = useMemo(() => (settings.customTitles && typeof settings.customTitles === 'object' ? settings.customTitles : {}), [settings.customTitles])
+  const hiddenIds = useMemo(() => (Array.isArray(settings.hiddenIds) ? settings.hiddenIds : []), [settings.hiddenIds])
+  const hiddenSet = useMemo(() => new Set(hiddenIds), [hiddenIds])
+
+  const displayWallpapers = useMemo(
+    () => wallpapers.map(item => {
+      const alias = customTitles[item.id]
+      if (!alias || alias === item.title) return item
+      return { ...item, originalTitle: item.title, title: alias }
+    }),
+    [customTitles, wallpapers],
+  )
+
+  const hiddenCount = useMemo(
+    () => (hiddenSet.size ? displayWallpapers.reduce((n, w) => n + (hiddenSet.has(w.id) ? 1 : 0), 0) : 0),
+    [displayWallpapers, hiddenSet],
+  )
+
+  useEffect(() => {
+    if (showHiddenOnly && hiddenCount === 0) setShowHiddenOnly(false)
+  }, [hiddenCount, showHiddenOnly])
 
   const contextFilteredWallpapers = useMemo(() => {
-    const normalizedQuery = deferredQuery.trim().toLocaleLowerCase()
-    const extractedWorkshopId = extractWorkshopIdQuery(deferredQuery)
-    return wallpapers.filter(item => {
-      const matchesType =
-        filter === 'all' ||
-        (filter === 'favorite' ? favoriteSet.has(item.id) : item.type === filter)
-      if (!matchesType) return false
-
+    const q = deferredQuery.trim().toLocaleLowerCase(), widQ = extractWorkshopIdQuery(deferredQuery)
+    return displayWallpapers.filter(item => {
+      const isHidden = hiddenSet.has(item.id)
+      if (showHiddenOnly ? !isHidden : isHidden) return false
+      if (!showHiddenOnly && filter !== 'all' && (filter === 'favorite' ? !favoriteSet.has(item.id) : item.type !== filter)) return false
       if (specFilter !== 'all') {
-        if (specFilter === 'audio') {
-          if (!item.hasAudio) return false
-        } else if (specFilter === 'layered') {
-          if (!item.hasSceneLayers) return false
-        } else {
+        if (specFilter === 'audio') { if (!item.hasAudio) return false }
+        else if (specFilter === 'layered') { if (!item.hasSceneLayers) return false }
+        else {
           const { width, height } = parseResolutionDimensions(item.resolution)
-          if (specFilter === '4k' && Math.max(width, height) < 3800) return false
-          if (specFilter === 'landscape' && !(width > height && width > 0)) return false
-          if (specFilter === 'portrait' && !(height > width && height > 0)) return false
+          if ((specFilter === '4k' && Math.max(width, height) < 3800) || (specFilter === 'landscape' && !(width > height && width > 0)) || (specFilter === 'portrait' && !(height > width && height > 0))) return false
         }
       }
-
-      if (ratingFilter === 'everyone' && item.contentRating && item.contentRating !== 'Everyone') {
-        return false
-      }
-      if (ratingFilter === 'mature' &&
-          item.contentRating !== 'Questionable' &&
-          item.contentRating !== 'Mature') {
-        return false
-      }
-
-      return (
-        !normalizedQuery ||
-        String(item.title || '').toLocaleLowerCase().includes(normalizedQuery) ||
-        String(item.workshopId || '').includes(normalizedQuery) ||
-        (extractedWorkshopId && String(item.workshopId || '').includes(extractedWorkshopId))
-      )
+      if (ratingFilter === 'everyone' && item.contentRating && item.contentRating !== 'Everyone') return false
+      if (ratingFilter === 'mature' && item.contentRating !== 'Questionable' && item.contentRating !== 'Mature') return false
+      return !q
+        || String(item.title || '').toLocaleLowerCase().includes(q)
+        || String(item.originalTitle || '').toLocaleLowerCase().includes(q)
+        || String(item.workshopId || '').includes(q)
+        || (widQ && String(item.workshopId || '').includes(widQ))
     })
-  }, [deferredQuery, favoriteSet, filter, ratingFilter, specFilter, wallpapers])
+  }, [deferredQuery, displayWallpapers, favoriteSet, filter, hiddenSet, ratingFilter, showHiddenOnly, specFilter])
 
   const matchedSkippedEntry = useMemo(() => {
-    if (loading || skippedScanEntries.length === 0) return null
-    const normalizedQuery = deferredQuery.trim().toLocaleLowerCase()
-    if (!normalizedQuery) return null
-    const extractedWorkshopId = extractWorkshopIdQuery(deferredQuery)
-    return (
-      skippedScanEntries.find(entry => {
-        const wid = String(entry.workshopId || '')
-        const entryTitle = String(entry.title || '').toLocaleLowerCase()
-        return (
-          (extractedWorkshopId && wid === extractedWorkshopId) ||
-          (wid && wid.includes(normalizedQuery)) ||
-          (entryTitle && entryTitle.includes(normalizedQuery))
-        )
-      }) ?? null
-    )
-  }, [deferredQuery, loading, skippedScanEntries])
+    const q = deferredQuery.trim().toLocaleLowerCase()
+    if (loading || !q || !meta.skippedScanEntries.length) return null
+    const widQ = extractWorkshopIdQuery(deferredQuery)
+    return meta.skippedScanEntries.find(e => {
+      const wid = String(e.workshopId || ''), t = String(e.title || '').toLocaleLowerCase()
+      return (widQ && wid === widQ) || (wid && wid.includes(q)) || (t && t.includes(q))
+    }) ?? null
+  }, [deferredQuery, loading, meta.skippedScanEntries])
 
   const colorCounts = useMemo(() => {
+    if (!filterPopoverOpen) return EMPTY_COLOR_COUNTS
     void colorVersion
-    const counts = { dark: 0, light: 0, blue: 0, purple: 0, green: 0, warm: 0 }
+    const counts = { ...EMPTY_COLOR_COUNTS }
     for (const item of contextFilteredWallpapers) {
-      const bucket = getCachedColorBucket(item)
-      if (bucket && Object.prototype.hasOwnProperty.call(counts, bucket)) {
-        counts[bucket] += 1
-      }
+      const b = getCachedColorBucket(item)
+      if (b && Object.prototype.hasOwnProperty.call(counts, b)) counts[b] += 1
     }
     return counts
-  }, [colorVersion, contextFilteredWallpapers])
-
-  const toggleFavorite = useCallback(id => {
-    if (!id) return
-    const current = Array.isArray(savedSettingsRef.current.favoriteIds) ? savedSettingsRef.current.favoriteIds : []
-    const exists = current.includes(id)
-    const nextFavorites = exists
-      ? current.filter(v => v !== id)
-      : [...current, id]
-    persistSettings({ favoriteIds: nextFavorites })
-    showToast(exists ? '已取消收藏' : '已加入收藏 ♥')
-  }, [persistSettings, showToast])
+  }, [colorVersion, contextFilteredWallpapers, filterPopoverOpen])
 
   const effectiveColorVersion = colorFilter ? colorVersion : 0
-
   const filteredWallpapers = useMemo(() => {
     void effectiveColorVersion
-    const matched = colorFilter
-      ? contextFilteredWallpapers.filter(item => getCachedColorBucket(item) === colorFilter)
-      : contextFilteredWallpapers
-
-    if (sortBy === 'size') {
-      return [...matched].sort(
-        (a, b) => (b.folderSize || b.fileSize || 0) - (a.folderSize || a.fileSize || 0),
-      )
-    }
+    const matched = colorFilter ? contextFilteredWallpapers.filter(it => getCachedColorBucket(it) === colorFilter) : contextFilteredWallpapers
+    if (sortBy === 'size') return [...matched].sort((a, b) => (b.folderSize || b.fileSize || 0) - (a.folderSize || a.fileSize || 0))
     if (sortBy === 'resolution') {
-      const pxMap = new Map()
-      for (const item of matched) pxMap.set(item.id, parseResolutionPixels(item.resolution))
-      return [...matched].sort(
-        (a, b) => (pxMap.get(b.id) || 0) - (pxMap.get(a.id) || 0),
-      )
+      const px = new Map(matched.map(it => [it.id, parseResolutionPixels(it.resolution)]))
+      return [...matched].sort((a, b) => (px.get(b.id) || 0) - (px.get(a.id) || 0))
     }
-    if (sortBy === 'title') {
-      return [...matched].sort((a, b) => ZH_COLLATOR.compare(a.title || '', b.title || ''))
+    if (sortBy === 'subscribed-asc') {
+      return [...matched].sort((a, b) => {
+        const ta = a.subscribedAt > 0 ? a.subscribedAt : Number.MAX_SAFE_INTEGER
+        const tb = b.subscribedAt > 0 ? b.subscribedAt : Number.MAX_SAFE_INTEGER
+        return (ta - tb) || ZH_COLLATOR.compare(a.title || '', b.title || '') || (a.id || '').localeCompare(b.id || '')
+      })
     }
-    // Default sort groups wallpapers smoothly by quantized aspect-ratio bucket (0.05 steps: 21:9 -> 16:9 -> 16:10 -> 4:3 -> 1:1 -> 9:16)
-    // so arrow-browsing inside 1:1 / 16:10 mode never jumps erratically between landscape and portrait wallpapers.
-    const bucketMap = new Map()
-    for (const item of matched) {
-      const { width, height } = parseResolutionDimensions(item.resolution)
-      bucketMap.set(
-        item.id,
-        width > 0 && height > 0 ? Math.round((width / height) * 20) : (item.type === 'video' ? 36 : 20),
-      )
+    if (sortBy === 'subscribed-desc') {
+      return [...matched].sort((a, b) => {
+        const ta = a.subscribedAt > 0 ? a.subscribedAt : 0
+        const tb = b.subscribedAt > 0 ? b.subscribedAt : 0
+        return (tb - ta) || ZH_COLLATOR.compare(a.title || '', b.title || '') || (a.id || '').localeCompare(b.id || '')
+      })
     }
-    return [...matched].sort((a, b) => {
-      const diff = (bucketMap.get(b.id) ?? 20) - (bucketMap.get(a.id) ?? 20)
-      if (diff !== 0) return diff
-      return ZH_COLLATOR.compare(a.title || '', b.title || '') || (a.id || '').localeCompare(b.id || '')
-    })
+    const bm = new Map(matched.map(it => {
+      const { width, height } = parseResolutionDimensions(it.resolution)
+      return [it.id, width > 0 && height > 0 ? Math.round((width / height) * 20) : it.type === 'video' ? 36 : 20]
+    }))
+    return [...matched].sort((a, b) => ((bm.get(b.id) ?? 20) - (bm.get(a.id) ?? 20)) || ZH_COLLATOR.compare(a.title || '', b.title || '') || (a.id || '').localeCompare(b.id || ''))
   }, [colorFilter, contextFilteredWallpapers, effectiveColorVersion, sortBy])
 
   const galleryCardLayout = settings.galleryCardLayout || 'square'
-
   const gridLayout = useMemo(() => {
-    const availableHeight = Math.max(220, stageBounds.height - 74)
-    const availableWidth = Math.max(0, stageBounds.width - 16)
-
-    let cardSize = DEFAULT_CARD_SIZE
-    let cardHeight = DEFAULT_CARD_SIZE
-    let maxCols = 5
-
-    if (galleryCardLayout === 'widescreen' || galleryCardLayout === 'adaptive') {
-      cardSize = availableHeight >= 610 ? 300 : (availableHeight >= 496 ? 252 : 224)
-      cardHeight = Math.round(cardSize * 0.625)
-      maxCols = 4
-    } else {
-      cardSize = availableHeight >= 610
-        ? DEFAULT_CARD_SIZE
-        : (availableHeight >= 496
-          ? 186
-          : Math.max(176, Math.min(DEFAULT_CARD_SIZE, availableHeight - 72)))
-      cardHeight = cardSize
-      maxCols = 5
-    }
-
-    const rows = availableHeight >= 496 ? 2 : 1
+    const availH = Math.max(220, stageBounds.height - 74), availW = Math.max(0, stageBounds.width - 16)
+    const isWide = galleryCardLayout === 'widescreen' || galleryCardLayout === 'adaptive'
+    const cardSize = isWide ? (availH >= 610 ? 300 : availH >= 496 ? 252 : 224) : (availH >= 610 ? DEFAULT_CARD_SIZE : availH >= 496 ? 186 : Math.max(176, Math.min(DEFAULT_CARD_SIZE, availH - 72)))
     const columnGap = Math.max(42, Math.min(stageBounds.viewportWidth * 0.05, 82))
-    const roundedGap = Math.round(columnGap)
-    const columns = Math.max(
-      2,
-      Math.min(maxCols, Math.floor((availableWidth + columnGap) / (cardSize + columnGap))),
-    )
-
-    return { columns, rows, cardSize, cardHeight, columnGap: roundedGap }
+    const minCols = availW < cardSize * 2 + columnGap ? 1 : 2
+    const columns = Math.max(minCols, Math.min(isWide ? 4 : 5, Math.floor((availW + columnGap) / (cardSize + columnGap))))
+    return { columns, rows: availH >= 496 ? 2 : 1, cardSize, cardHeight: isWide ? Math.round(cardSize * 0.625) : cardSize, columnGap: Math.round(columnGap) }
   }, [galleryCardLayout, stageBounds.height, stageBounds.viewportWidth, stageBounds.width])
 
-  const effectiveColumns = Math.max(2, gridLayout.columns)
+  const effectiveColumns = Math.max(1, gridLayout.columns)
   const pageSize = effectiveColumns * gridLayout.rows
   const pageCount = Math.max(1, Math.ceil(filteredWallpapers.length / pageSize))
   const safePage = Math.min(currentPage, pageCount)
-  const visibleWallpapers = useMemo(
-    () => filteredWallpapers.slice((safePage - 1) * pageSize, safePage * pageSize),
-    [filteredWallpapers, pageSize, safePage],
-  )
+  const visibleWallpapers = useMemo(() => filteredWallpapers.slice((safePage - 1) * pageSize, safePage * pageSize), [filteredWallpapers, pageSize, safePage])
 
   useEffect(() => {
-    if (filteredWallpapers.length === 0) return
-    const nextStart = safePage * pageSize
-    preloadWallpaperBatch(filteredWallpapers, nextStart, pageSize)
-  }, [filteredWallpapers, pageSize, safePage])
+    if (!filteredWallpapers.length) return undefined
+    const cancelNext = safePage < pageCount ? preloadWallpaperBatch(filteredWallpapers, safePage * pageSize, pageSize) : null
+    const cancelPrev = safePage > 1 ? preloadWallpaperBatch(filteredWallpapers, (safePage - 2) * pageSize, pageSize) : null
+    return () => { cancelNext?.(); cancelPrev?.() }
+  }, [filteredWallpapers, pageCount, pageSize, safePage])
+
+  const prefetchPage = useCallback(targetPage => {
+    if (!Number.isInteger(targetPage) || targetPage < 1 || targetPage > pageCount) return
+    preloadWallpaperBatchNow(filteredWallpapers, (targetPage - 1) * pageSize, pageSize)
+  }, [filteredWallpapers, pageCount, pageSize])
 
   const paginationItems = useMemo(() => {
-    if (pageCount <= 7) {
-      return Array.from({ length: pageCount }, (_, i) => i + 1)
-    }
-    const items = [1]
-    const start = Math.max(2, safePage - 1)
-    const end = Math.min(pageCount - 1, safePage + 1)
+    if (pageCount <= 7) return Array.from({ length: pageCount }, (_, i) => i + 1)
+    const items = [1], start = Math.max(2, safePage - 1), end = Math.min(pageCount - 1, safePage + 1)
     if (start > 2) items.push('ellipsis-left')
     for (let p = start; p <= end; p += 1) items.push(p)
     if (end < pageCount - 1) items.push('ellipsis-right')
-    items.push(pageCount)
-    return items
+    return [...items, pageCount]
   }, [pageCount, safePage])
 
   useEffect(() => {
-    const element = stageSectionRef.current
-    if (!element) return undefined
-
+    const el = stageSectionRef.current
+    if (!el) return undefined
     const measure = () => {
-      if (element.clientWidth <= 0 || element.clientHeight <= 0) return
-      const nextWidth = element.clientWidth
-      const nextHeight = element.clientHeight
-      const nextViewportWidth = globalThis.innerWidth || nextWidth
-      setStageBounds(prev =>
-        prev.width === nextWidth &&
-        prev.height === nextHeight &&
-        prev.viewportWidth === nextViewportWidth
-          ? prev
-          : { width: nextWidth, height: nextHeight, viewportWidth: nextViewportWidth },
-      )
+      if (el.clientWidth <= 0 || el.clientHeight <= 0) return
+      const w = el.clientWidth, h = el.clientHeight, vw = globalThis.innerWidth || w
+      setStageBounds(p => (p.width === w && p.height === h && p.viewportWidth === vw ? p : { width: w, height: h, viewportWidth: vw }))
     }
-
     measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(element)
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
     globalThis.addEventListener('resize', measure, { passive: true })
-    return () => {
-      observer.disconnect()
-      globalThis.removeEventListener('resize', measure)
-    }
+    return () => { ro.disconnect(); globalThis.removeEventListener('resize', measure) }
   }, [])
 
   const prevPageSizeRef = useRef(pageSize)
   useEffect(() => {
-    const prevSize = prevPageSizeRef.current
-    if (prevSize !== pageSize) {
+    if (prevPageSizeRef.current !== pageSize) {
+      const prevSize = prevPageSizeRef.current
       prevPageSizeRef.current = pageSize
-      setCurrentPage(prevPage => {
-        const firstIdx = Math.max(0, (prevPage - 1) * prevSize)
-        return Math.floor(firstIdx / pageSize) + 1
-      })
+      setCurrentPage(p => Math.floor(Math.max(0, (p - 1) * prevSize) / pageSize) + 1)
     }
   }, [pageSize])
 
-  const handleCaptureVideoFrame = useCallback((videoEl, item) => {
-    try {
-      const cap = captureVideoFrameToPng(videoEl)
-      setFrameCaptureState({
-        capture: cap,
-        heading: `${item?.title || '视频'} · 截帧`,
-        suggestedName: item?.title || 'wallpull-frame',
-      })
-    } catch (err) {
-      showToast(err?.message || '截取当前视频帧失败')
-    }
-  }, [showToast])
+  const hasBlockingModal = Boolean(
+    detailItem || studioState.open || dupState.open || healthState.open || toolboxOpen || localImportState.open
+    || sceneRecordTarget || upscaleTarget || renameTarget || quickLookItem
+    || deleteTargets.length > 0 || peerPickerState || pairingPromptState || frameCaptureState || cropState || updateOpen,
+  )
+  const anyModalOpen = Boolean(page !== 'library' || hasBlockingModal)
+  anyModalOpenRef.current = anyModalOpen
 
-  const handlePngAction = useCallback((mode, dataUrl, stem) => {
-    if (!isNative || !dataUrl) return
-    sendNativeMessage('media.png-action.request', { mode, dataUrl, stem })
-  }, [isNative, sendNativeMessage])
-
-  const handleCropAction = useCallback((mode, rect, stem) => {
-    if (!isNative || !cropState) return
-    sendNativeMessage('media.crop-action.request', {
-      sourceKind: cropState.sourceKind || 'dataUrl',
-      wallpaperId: cropState.wallpaperId ?? null,
-      assetIndex: cropState.assetIndex ?? null,
-      layerIndices: cropState.layerIndices ?? null,
-      trimBounds: Boolean(cropState.trimBounds),
-      includeBackground: Boolean(cropState.includeBackground),
-      dataUrl: cropState.dataUrl ?? null,
-      rect,
-      mode,
-      stem,
-    })
-  }, [cropState, isNative, sendNativeMessage])
+  const stepPage = useCallback(dir => {
+    setFilterTransitionDir(dir)
+    setCurrentPage(p => Math.max(1, Math.min(pageCount, Math.min(p, pageCount) + dir)))
+  }, [pageCount])
 
   useEffect(() => {
-    const hasBlockingModal = Boolean(
-      detailItem ||
-      studioState.open ||
-      dupState.open ||
-      toolboxOpen ||
-      deleteTargets.length > 0 ||
-      peerPickerState ||
-      pairingPromptState ||
-      frameCaptureState ||
-      cropState,
-    )
-    const onKeyDown = event => {
-      if (event.key === 'Escape') {
-        if (pairingPromptState) {
-          event.preventDefault()
-          event.stopPropagation()
-          if (!pairingPromptState.submitting) {
-            setPairingPromptState(null)
-          }
-          return
-        }
-        if (peerPickerState) {
-          event.preventDefault()
-          event.stopPropagation()
-          setPeerPickerState(null)
-          return
-        }
-      }
+    const onKeyDown = e => {
       if (deleteTargets.length > 0 || peerPickerState || pairingPromptState) return
-      if ((event.ctrlKey || event.metaKey) && event.key === ',') {
-        if (!hasBlockingModal) {
-          event.preventDefault()
-          setPage(prev => (prev === 'settings' ? 'library' : 'settings'))
-        }
-        return
-      }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
-        if (page === 'library' && !hasBlockingModal) {
-          event.preventDefault()
-          searchInputRef.current?.focus()
-          searchInputRef.current?.select()
-        }
-        return
-      }
-      if (page !== 'library' || hasBlockingModal) return
+      if ((e.ctrlKey || e.metaKey) && e.key === ',') { if (!hasBlockingModal) { e.preventDefault(); setPage(p => (p === 'settings' ? 'library' : 'settings')) } return }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') { if (page === 'library' && !anyModalOpen) { e.preventDefault(); searchInputRef.current?.focus(); searchInputRef.current?.select() } return }
+      if (page !== 'library' || anyModalOpen) return
       const tag = document.activeElement?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
-        if (event.key === 'Escape') {
-          document.activeElement?.blur?.()
-        }
-        return
-      }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
-        if (filteredWallpapers.length === 0) return
-        event.preventDefault()
-        setSelectedIds(previous => {
-          const prevSet = new Set(previous)
-          const allSelected =
-            filteredWallpapers.length > 0 &&
-            filteredWallpapers.every(item => prevSet.has(item.id))
-          if (allSelected) {
-            return []
-          }
-          filteredWallpapers.forEach(item => prevSet.add(item.id))
-          return [...prevSet]
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') { if (e.key === 'Escape') document.activeElement?.blur?.(); return }
+      if (e.key === 'Escape' && selectedIds.length > 0 && !contextMenu && !filterPopoverOpen) { e.preventDefault(); setSelectedIds([]); return }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        if (!filteredWallpapers.length) return
+        e.preventDefault()
+        setSelectedIds(prev => {
+          const s = new Set(prev)
+          if (filteredWallpapers.every(it => s.has(it.id))) return []
+          filteredWallpapers.forEach(it => s.add(it.id))
+          return [...s]
         })
         return
       }
-      if (event.key === 'Delete' && isNative && selectedIds.length > 0) {
-        event.preventDefault()
-        const pickedSet = new Set(selectedIds)
-        const targets = wallpapers.filter(item => pickedSet.has(item.id))
-        if (targets.length > 0) setDeleteTargets(targets)
+      if (e.key === 'Delete' && isNative && selectedIds.length > 0) {
+        e.preventDefault()
+        const picked = new Set(selectedIds), targets = wallpapers.filter(it => picked.has(it.id))
+        if (targets.length) setDeleteTargets(targets)
         return
       }
-      if (event.key === 'Escape' && filterPopoverOpen) {
-        setFilterPopoverOpen(false)
+      if (e.key === ' ' || e.code === 'Space') {
+        if (tag === 'BUTTON' || tag === 'A') return
+        const target = hoveredItemRef.current
+          || (selectedIds.length ? filteredRef.current.find(it => it.id === selectedIds[0]) : null)
+          || visibleWallpapers[0]
+        if (target) {
+          e.preventDefault()
+          e.stopPropagation()
+          setQuickLookItem(target)
+        }
         return
       }
-      if (event.key === 'Escape' && selectedIds.length > 0 && !contextMenu) {
-        setSelectedIds([])
-        return
-      }
-      const activeRole = document.activeElement?.getAttribute?.('role')
-      const inInteractiveWidget =
-        activeRole === 'radio' ||
-        activeRole === 'tab' ||
-        activeRole === 'slider' ||
-        activeRole === 'listbox' ||
-        activeRole === 'option'
-      if (!inInteractiveWidget && (event.key === 'ArrowLeft' || event.key === 'ArrowUp')) {
-        event.preventDefault()
-        event.stopPropagation()
-        setCurrentPage(p => Math.max(1, Math.min(p, pageCount) - 1))
-      } else if (!inInteractiveWidget && (event.key === 'ArrowRight' || event.key === 'ArrowDown')) {
-        event.preventDefault()
-        event.stopPropagation()
-        setCurrentPage(p => Math.min(pageCount, Math.min(p, pageCount) + 1))
-      }
+      if (['radio', 'tab', 'slider', 'listbox', 'option'].includes(document.activeElement?.getAttribute?.('role'))) return
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); stepPage(-1) }
+      else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); stepPage(1) }
     }
     globalThis.addEventListener('keydown', onKeyDown, true)
     return () => globalThis.removeEventListener('keydown', onKeyDown, true)
-  }, [contextMenu, cropState, deleteTargets.length, detailItem, dupState.open, filterPopoverOpen, filteredWallpapers, frameCaptureState, isNative, page, pageCount, pairingPromptState, peerPickerState, selectedIds, studioState.open, toolboxOpen, wallpapers])
+  }, [anyModalOpen, contextMenu, deleteTargets.length, filterPopoverOpen, filteredWallpapers, hasBlockingModal, isNative, page, pairingPromptState, peerPickerState, selectedIds, stepPage, visibleWallpapers, wallpapers])
 
-  const detailIndex = useMemo(
-    () => (detailItem ? filteredWallpapers.findIndex(item => item.id === detailItem.id) : -1),
-    [detailItem, filteredWallpapers],
-  )
+  const toggleFavorite = useCallback(id => {
+    if (!id) return
+    const cur = Array.isArray(savedSettingsRef.current.favoriteIds) ? savedSettingsRef.current.favoriteIds : []
+    const exists = cur.includes(id)
+    persistSettings({ favoriteIds: exists ? cur.filter(v => v !== id) : [...cur, id] })
+    showToast(exists ? '已取消收藏' : '已加入收藏 ♥')
+  }, [persistSettings, savedSettingsRef])
 
-  const stopDetailAutoAudio = useCallback(() => {
-    const autoId = detailAutoAudioIdRef.current
-    if (!autoId) return
-    detailAutoAudioIdRef.current = null
-    if (globalAudioItemIdRef.current === autoId) {
-      if (globalAudioRef.current) {
-        globalAudioRef.current.pause()
-        globalAudioRef.current.currentTime = 0
-      }
-      pendingAutoPlayRef.current = false
-      setGlobalAudio(null)
-    }
-  }, [])
+  const saveCustomTitle = useCallback((id, nextAlias) => {
+    if (!id) return
+    const prevMap = savedSettingsRef.current.customTitles && typeof savedSettingsRef.current.customTitles === 'object' ? { ...savedSettingsRef.current.customTitles } : {}
+    const clean = String(nextAlias || '').trim()
+    if (clean) prevMap[id] = clean
+    else delete prevMap[id]
+    persistSettings({ customTitles: prevMap })
+    setDetailItem(prev => (prev && prev.id === id ? { ...prev, title: clean || prev.originalTitle || prev.title } : prev))
+    showToast(clean ? `已更新备注名：${clean}` : '已恢复原始壁纸名称')
+  }, [persistSettings, savedSettingsRef])
 
-  useEffect(() => {
-    if (!detailItem) {
-      stopDetailAutoAudio()
-      return
-    }
-    if (detailItem.type === 'video') {
-      detailAutoAudioIdRef.current = null
-      if (globalAudioRef.current && !globalAudioRef.current.paused) {
-        globalAudioRef.current.pause()
-        setGlobalAudio(prev => (prev ? { ...prev, playing: false } : null))
-      }
-      return
-    }
-    const isLive2dScene = Boolean(
-      detailItem.originalType === 'scene' && detailItem.canRunOriginal,
-    )
-    const tracks = Array.isArray(detailItem.audioTracks) ? detailItem.audioTracks : []
-    const firstStandaloneIdx = tracks.findIndex(t => t?.url && t.url !== detailItem.mediaUrl)
-    if (isLive2dScene && firstStandaloneIdx >= 0) {
-      if (detailAutoAudioIdRef.current !== detailItem.id) {
-        detailAutoAudioIdRef.current = detailItem.id
-        const track = tracks[firstStandaloneIdx]
-        pendingAutoPlayRef.current = true
-        setGlobalAudio(prev => {
-          const sameUrl = prev?.track?.url === track.url
-          if (sameUrl && globalAudioRef.current) {
-            globalAudioRef.current.play()?.catch(() => {})
-            return { ...prev, item: detailItem, trackIndex: firstStandaloneIdx, track, playing: true }
-          }
-          return {
-            item: detailItem,
-            trackIndex: firstStandaloneIdx,
-            track,
-            playing: true,
-            currentTime: 0,
-            duration: 0,
-          }
-        })
-      }
-    } else {
-      stopDetailAutoAudio()
-    }
-  }, [detailItem, stopDetailAutoAudio])
+  const toggleHiddenWallpaper = useCallback(itemOrIds => {
+    const ids = Array.isArray(itemOrIds) ? itemOrIds : [itemOrIds?.id].filter(Boolean)
+    if (!ids.length) return
+    const cur = Array.isArray(savedSettingsRef.current.hiddenIds) ? savedSettingsRef.current.hiddenIds : []
+    const curSet = new Set(cur)
+    const allHidden = ids.every(id => curSet.has(id))
+    const next = allHidden ? cur.filter(id => !ids.includes(id)) : [...new Set([...cur, ...ids])]
+    persistSettings({ hiddenIds: next })
+    setSelectedIds(prev => prev.filter(id => !ids.includes(id)))
+    showToast(allHidden ? `已恢复显示 ${ids.length} 项壁纸` : `已隐藏 ${ids.length} 项壁纸（可在「筛选与排序」中随时找回）`)
+  }, [persistSettings, savedSettingsRef])
 
-  const handleOpenContextMenu = useCallback((item, x, y) => {
-    setContextMenu({ item, x, y })
-  }, [])
-
-  const playGlobalAudioTrack = useCallback((targetItem, idx = 0) => {
-    const tracks = targetItem?.audioTracks
-    if (!Array.isArray(tracks) || tracks.length === 0) return
-    const safeIdx = ((idx % tracks.length) + tracks.length) % tracks.length
-    const track = tracks[safeIdx]
-    if (!track?.url) return
-    pendingAutoPlayRef.current = true
-    setGlobalAudio(prev => {
-      const sameUrl = prev?.track?.url === track.url
-      if (sameUrl && globalAudioRef.current) {
-        globalAudioRef.current.play()?.catch(() => {})
-        return { ...prev, item: targetItem, trackIndex: safeIdx, track, playing: true }
-      }
-      return {
-        item: targetItem,
-        trackIndex: safeIdx,
-        track,
-        playing: true,
-        currentTime: 0,
-        duration: 0,
-      }
-    })
-  }, [])
-
-  const toggleGlobalAudio = useCallback(() => {
-    const audio = globalAudioRef.current
-    if (!audio || !globalAudio?.track?.url) return
-    if (audio.paused) {
-      audio.play()?.then(() => {
-        setGlobalAudio(prev => (prev ? { ...prev, playing: true } : null))
-      }).catch(() => {})
-    } else {
-      audio.pause()
-      setGlobalAudio(prev => (prev ? { ...prev, playing: false } : null))
-    }
-  }, [globalAudio?.track?.url])
-
-  const seekGlobalAudio = useCallback(sec => {
-    const audio = globalAudioRef.current
-    if (!audio || !Number.isFinite(sec)) return
-    audio.currentTime = Math.max(0, sec)
-    setGlobalAudio(prev => (prev ? { ...prev, currentTime: Math.max(0, sec) } : null))
-  }, [])
-
-  const stepGlobalAudioTrack = useCallback(delta => {
-    const item = globalAudio?.item
-    const tracks = item?.audioTracks
-    if (!Array.isArray(tracks) || tracks.length === 0) return
-    const step = delta >= 0 ? 1 : -1
-    for (let offset = 1; offset <= tracks.length; offset += 1) {
-      const idx = (((globalAudio.trackIndex + step * offset) % tracks.length) + tracks.length) % tracks.length
-      const cand = tracks[idx]
-      if (cand?.url && cand.url !== item.mediaUrl) {
-        playGlobalAudioTrack(item, idx)
-        return
-      }
-    }
-  }, [globalAudio, playGlobalAudioTrack])
-
-  const closeGlobalAudio = useCallback(() => {
-    if (globalAudioRef.current) {
-      globalAudioRef.current.pause()
-      globalAudioRef.current.currentTime = 0
-    }
-    pendingAutoPlayRef.current = false
-    setGlobalAudio(null)
-  }, [])
-
-  const openDetails = useCallback((item, rect = null) => {
-    if (item?.type === 'video' && globalAudioRef.current && !globalAudioRef.current.paused) {
-      globalAudioRef.current.pause()
-      setGlobalAudio(prev => (prev ? { ...prev, playing: false } : null))
-    }
-    setDetailOriginRect(rect)
-    setDetailItem(item)
-  }, [])
-
-  const openLayerStudio = useCallback(item => {
-    if (!isNative || !item?.id) return
-    setStudioState({
+  const openWorkshopHealth = useCallback((checkOnline = true) => {
+    setHealthState({
       open: true,
-      loading: true,
-      rendering: false,
-      wallpaperId: item.id,
-      title: item.title,
-      baselinePreviewUrl: '',
-      manifest: null,
-      previewUrl: '',
-      previewWidth: 0,
-      previewHeight: 0,
-      hasPixels: true,
+      loading: isNative,
+      error: '',
+      report: isNative ? null : {
+        acfFound: true,
+        zombies: [
+          { workshopId: '2891002311', title: '旧版测试动态壁纸（已退订残留）', directory: 'C:\\Steam\\431960\\2891002311', sizeBytes: 186_400_000, reason: '已在 Steam 退订，但本地工坊目录未被自动清理' },
+        ],
+        zombieTotalBytes: 186_400_000,
+        delisted: [
+          { id: 'demo-1', workshopId: '1000000001', title: '极光海岸 4K 动态壁纸', directory: 'C:\\Steam\\431960\\1000000001', sizeBytes: 45_200_000, isArchived: false, reason: '作者已从 Steam 创意工坊删除，本地为绝版副本' },
+        ],
+        onlineChecked: true,
+        onlineNote: '浏览器预览模式示例体检报告',
+      },
     })
-    latestStudioReqIdRef.current = sendNativeMessage('wallpapers.scene-studio.open', { id: item.id })
-  }, [isNative, sendNativeMessage])
+    if (isNative) sendNativeMessage('wallpapers.health.scan', { checkOnline })
+  }, [isNative, sendNativeMessage, setHealthState])
 
-  const closeLayerStudio = useCallback(() => {
-    setStudioState({ open: false, loading: false, rendering: false })
-    if (isNative) {
-      sendNativeMessage('wallpapers.scene-studio.close', {})
-    }
-  }, [isNative, sendNativeMessage])
+  const handleHoverCard = useCallback(it => { hoveredItemRef.current = it }, [])
 
-  const handleStudioPreviewChange = useCallback((wallpaperId, layerIndices) => {
-    if (!isNative || !wallpaperId) return
-    setStudioState(previous => (previous.open ? { ...previous, rendering: true } : previous))
-    latestStudioReqIdRef.current = sendNativeMessage('wallpapers.scene-studio.preview', { id: wallpaperId, layerIndices })
-  }, [isNative, sendNativeMessage])
+  const handleOpenContextMenu = useCallback((item, x, y) => setContextMenu({ item, x, y }), [])
+  const openDetails = useCallback((item, rect = null) => { if (item?.type === 'video') pauseGlobalAudio(); setDetailOriginRect(rect); setDetailItem(item) }, [])
+  const closeDetails = useCallback(() => { setDetailItem(null); setDetailOriginRect(null) }, [])
 
-  const handleStudioExport = useCallback(payload => {
-    if (!isNative) return
-    sendNativeMessage('wallpapers.scene-studio.export', payload)
-  }, [isNative, sendNativeMessage])
-
-  const openDuplicateInspector = useCallback(() => {
-    setDupState({ open: true, loading: true, result: null })
-    if (isNative) {
-      latestDupScanReqIdRef.current = sendNativeMessage('wallpapers.duplicates.scan', {})
-    } else {
-      setDupState({ open: true, loading: false, result: { groups: [], totalReclaimableBytes: 0, scannedCount: 0 } })
-    }
-  }, [isNative, sendNativeMessage])
-
-  const handleRecycleIds = useCallback(ids => {
-    if (!isNative || !Array.isArray(ids) || ids.length === 0) return
-    setDupState({ open: false, loading: false, result: null })
-    sendNativeMessage('wallpapers.recycle-workshop.request', { ids })
-  }, [isNative, sendNativeMessage])
-
+  const filteredRef = useRef(filteredWallpapers)
+  filteredRef.current = filteredWallpapers
   const toggleSelection = useCallback((id, modifiers = {}) => {
     if (!id) return
     if (modifiers?.shiftKey && lastSelectedIdRef.current) {
-      const startIndex = filteredWallpapers.findIndex(item => item.id === lastSelectedIdRef.current)
-      const endIndex = filteredWallpapers.findIndex(item => item.id === id)
-      if (startIndex >= 0 && endIndex >= 0) {
-        const from = Math.min(startIndex, endIndex)
-        const to = Math.max(startIndex, endIndex)
-        const rangeIds = filteredWallpapers.slice(from, to + 1).map(item => item.id)
-        setSelectedIds(previous => {
-          const next = new Set(previous)
-          rangeIds.forEach(rangeId => next.add(rangeId))
-          return [...next]
-        })
+      const list = filteredRef.current, s = list.findIndex(it => it.id === lastSelectedIdRef.current), e = list.findIndex(it => it.id === id)
+      if (s >= 0 && e >= 0) {
+        const range = list.slice(Math.min(s, e), Math.max(s, e) + 1).map(it => it.id)
+        setSelectedIds(prev => [...new Set([...prev, ...range])])
         lastSelectedIdRef.current = id
         return
       }
     }
-
     lastSelectedIdRef.current = id
-    setSelectedIds(previous => (previous.includes(id)
-      ? previous.filter(value => value !== id)
-      : [...previous, id]))
-  }, [filteredWallpapers])
+    setSelectedIds(prev => (prev.includes(id) ? prev.filter(v => v !== id) : [...prev, id]))
+  }, [])
 
-  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
+  const openLayerStudio = useCallback(item => {
+    if (!isNative || !item?.id) return
+    setStudioState({ open: true, loading: true, rendering: false, wallpaperId: item.id, title: item.title, baselinePreviewUrl: '', manifest: null, previewUrl: '', previewWidth: 0, previewHeight: 0, hasPixels: true })
+    sendNativeMessage('wallpapers.scene-studio.open', { id: item.id })
+  }, [isNative, sendNativeMessage, setStudioState])
 
-  const selectedTotalBytes = useMemo(() => {
-    if (selectedIds.length === 0) return 0
-    const seenWorkshops = new Set()
-    let total = 0
-    wallpapers.forEach(item => {
-      if (!selectedSet.has(item.id)) return
-      const key = item.workshopId || item.id
-      if (seenWorkshops.has(key)) return
-      seenWorkshops.add(key)
-      total += item.folderSize || item.fileSize || 0
+  const closeLayerStudio = useCallback(() => { setStudioState({ open: false, loading: false, rendering: false }); if (isNative) sendNativeMessage('wallpapers.scene-studio.close', {}) }, [isNative, sendNativeMessage, setStudioState])
+  const handleStudioPreviewChange = useCallback((wallpaperId, layerIndices) => { if (!isNative || !wallpaperId) return; setStudioState(p => (p.open ? { ...p, rendering: true } : p)); sendNativeMessage('wallpapers.scene-studio.preview', { id: wallpaperId, layerIndices }) }, [isNative, sendNativeMessage, setStudioState])
+  const handleStudioExport = useCallback(payload => { if (isNative) sendNativeMessage('wallpapers.scene-studio.export', payload) }, [isNative, sendNativeMessage])
+  const openDuplicateInspector = useCallback(() => { setDupState({ open: true, loading: isNative, error: '', result: isNative ? null : { groups: [], totalReclaimableBytes: 0, scannedCount: 0 } }); if (isNative) sendNativeMessage('wallpapers.duplicates.scan', {}) }, [isNative, sendNativeMessage, setDupState])
+  const handleCaptureVideoFrame = useCallback((videoEl, item) => { try { setFrameCaptureState({ capture: captureVideoFrameToPng(videoEl), heading: `${item?.title || '视频'} · 截帧`, suggestedName: item?.title || 'wallpull-frame' }) } catch (err) { showToast(err?.message || '截取当前视频帧失败') } }, [])
+  const handlePngAction = useCallback((mode, dataUrl, stem) => { if (isNative && dataUrl) sendNativeMessage('media.png-action.request', { mode, dataUrl, stem }) }, [isNative, sendNativeMessage])
+
+  const handleCropAction = useCallback((mode, rect, stem) => {
+    if (!isNative || !cropState) return
+    sendNativeMessage('media.crop-action.request', {
+      sourceKind: cropState.sourceKind || 'dataUrl', wallpaperId: cropState.wallpaperId ?? null,
+      assetIndex: cropState.assetIndex ?? null, layerIndices: cropState.layerIndices ?? null,
+      trimBounds: Boolean(cropState.trimBounds), includeBackground: Boolean(cropState.includeBackground),
+      dataUrl: cropState.dataUrl ?? null, rect, mode, stem,
     })
-    return total
-  }, [selectedIds.length, selectedSet, wallpapers])
-
-  const allFilteredSelected = useMemo(
-    () =>
-      filteredWallpapers.length > 0 &&
-      filteredWallpapers.every(item => selectedSet.has(item.id)),
-    [filteredWallpapers, selectedSet],
-  )
-
-  const allSelectedFavorited = useMemo(
-    () =>
-      selectedIds.length > 0 &&
-      selectedIds.every(id => favoriteSet.has(id)),
-    [favoriteSet, selectedIds],
-  )
-
-  const toggleSelectAllFiltered = useCallback(() => {
-    if (filteredWallpapers.length === 0) return
-    if (allFilteredSelected) {
-      setSelectedIds([])
-      return
-    }
-    const next = new Set(selectedIds)
-    filteredWallpapers.forEach(item => next.add(item.id))
-    setSelectedIds([...next])
-  }, [allFilteredSelected, filteredWallpapers, selectedIds])
-
-  const toggleFavoriteBatch = useCallback(() => {
-    if (selectedIds.length === 0) return
-    const current = Array.isArray(savedSettingsRef.current.favoriteIds) ? savedSettingsRef.current.favoriteIds : []
-    let nextFavorites
-    if (allSelectedFavorited) {
-      const removeSet = new Set(selectedIds)
-      nextFavorites = current.filter(id => !removeSet.has(id))
-      showToast(`已取消收藏 ${selectedIds.length} 项`)
-    } else {
-      const merged = new Set(current)
-      selectedIds.forEach(id => merged.add(id))
-      nextFavorites = [...merged]
-      showToast(`已批量收藏 ${selectedIds.length} 项 ♥`)
-    }
-    persistSettings({ favoriteIds: nextFavorites })
-  }, [allSelectedFavorited, persistSettings, selectedIds, showToast])
-
-  const exportSelected = () => {
-    sendNativeMessage('wallpapers.export.request', { ids: selectedIds })
-  }
-
-  const exportSelectedAs = () => {
-    sendNativeMessage('wallpapers.export-as.request', { ids: selectedIds })
-  }
+  }, [cropState, isNative, sendNativeMessage])
 
   const dispatchLocalSendRequest = useCallback((msgType, payload) => {
-    const peers = localsendStatus?.peers ?? []
-    if (peers.length <= 1) {
-      sendNativeMessage(msgType, {
-        ...payload,
-        peerFingerprint: peers[0]?.fingerprint ?? null,
-      })
-      return
-    }
-    setPeerPickerState({ msgType, payload })
-  }, [localsendStatus, sendNativeMessage])
+    const peers = meta.localsendStatus?.peers ?? []
+    if (peers.length <= 1) sendNativeMessage(msgType, { ...payload, peerFingerprint: peers[0]?.fingerprint ?? null })
+    else setPeerPickerState({ msgType, payload })
+  }, [meta.localsendStatus, sendNativeMessage])
 
-  const sendSelectedToTablet = () => {
-    if (selectedIds.length === 0) return
-    dispatchLocalSendRequest('localsend.send.request', {
-      ids: selectedIds,
-      targetMode: 'vault',
-    })
-  }
+  const cancelToolboxTask = useCallback(() => { setToolboxTask({ cancelling: true }); sendNativeMessage('toolbox.task.cancel', {}) }, [sendNativeMessage])
 
-  const closeDetails = () => {
-    setDetailItem(null)
-    setDetailOriginRect(null)
-  }
+  const detailIndex = useMemo(() => (detailItem ? filteredWallpapers.findIndex(it => it.id === detailItem.id) : -1), [detailItem, filteredWallpapers])
+  const quickLookIndex = useMemo(() => (quickLookItem ? filteredWallpapers.findIndex(it => it.id === quickLookItem.id) : -1), [quickLookItem, filteredWallpapers])
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
+  const selectedTotalBytes = useMemo(
+    () => (selectedIds.length ? sumDistinctWorkshopBytes(wallpapers.filter(it => selectedSet.has(it.id))) : 0),
+    [selectedIds.length, selectedSet, wallpapers],
+  )
+
+  const allFilteredSelected = useMemo(() => filteredWallpapers.length > 0 && filteredWallpapers.every(it => selectedSet.has(it.id)), [filteredWallpapers, selectedSet])
+  const allSelectedFavorited = useMemo(() => selectedIds.length > 0 && selectedIds.every(id => favoriteSet.has(id)), [favoriteSet, selectedIds])
 
   const requestDeleteItems = useCallback(target => {
     if (!target) return
-    if (Array.isArray(target)) {
-      if (target.length > 0) setDeleteTargets(target)
-      return
-    }
+    if (Array.isArray(target)) { if (target.length) setDeleteTargets(target); return }
     if (selectedSet.has(target.id) && selectedIds.length > 1) {
       const picked = wallpapers.filter(w => selectedSet.has(w.id))
-      if (picked.length > 0) {
-        setDeleteTargets(picked)
-        return
-      }
+      if (picked.length) { setDeleteTargets(picked); return }
     }
     setDeleteTargets([target])
   }, [selectedIds.length, selectedSet, wallpapers])
 
-  const requestDeleteSelected = useCallback(() => {
-    if (selectedIds.length === 0) return
-    const picked = wallpapers.filter(w => selectedSet.has(w.id))
-    if (picked.length > 0) setDeleteTargets(picked)
-  }, [selectedIds.length, selectedSet, wallpapers])
-
   const confirmDeleteTargets = useCallback((alsoDeleteVault = false) => {
-    if (!isNative || deleteTargets.length === 0) {
-      setDeleteTargets([])
-      return
-    }
-    const ids = deleteTargets.map(item => item.id)
+    if (!isNative || !deleteTargets.length) { setDeleteTargets([]); return }
+    const ids = deleteTargets.map(it => it.id)
     setDeleteTargets([])
-    sendNativeMessage('wallpapers.recycle-workshop.request', {
-      ids,
-      alsoDeleteVault: Boolean(alsoDeleteVault),
-    })
+    sendNativeMessage('wallpapers.recycle-workshop.request', { ids, alsoDeleteVault: Boolean(alsoDeleteVault) })
   }, [deleteTargets, isNative, sendNativeMessage])
 
-  const activeFilterCount =
-    (sortBy !== 'default' ? 1 : 0) +
-    (specFilter !== 'all' ? 1 : 0) +
-    (ratingFilter !== 'all' ? 1 : 0) +
-    (colorFilter ? 1 : 0)
-  const hasActiveFilter = activeFilterCount > 0
-  const activeColorBucket = colorFilter
-    ? COLOR_BUCKETS.find(b => b.value === colorFilter) ?? null
-    : null
-
-  const isSettingsDirty = useMemo(() => {
-    const keys = Object.keys(DEFAULT_SETTINGS)
-    return keys.some(key => {
-      const cur = settings[key]
-      const saved = savedSettings[key]
-      if (Array.isArray(cur) || Array.isArray(saved)) {
-        return JSON.stringify(cur ?? []) !== JSON.stringify(saved ?? [])
-      }
-      return (cur ?? '') !== (saved ?? '')
-    })
-  }, [savedSettings, settings])
-
+  const activeFilterCount = (sortBy !== 'default' ? 1 : 0) + (specFilter !== 'all' ? 1 : 0) + (ratingFilter !== 'all' ? 1 : 0) + (colorFilter ? 1 : 0)
+  const activeColorBucket = colorFilter ? COLOR_BUCKETS.find(b => b.value === colorFilter) ?? null : null
+  const isSettingsDirty = useMemo(() => Object.keys(DEFAULT_SETTINGS).some(k => !sameValue(settings[k] ?? '', savedSettings[k] ?? '')), [savedSettings, settings])
   const isDark = settings.themeMode === 'dark'
-  const sparkColor = isValidHexColor(settings.sparkColor)
-    ? settings.sparkColor
-    : DEFAULT_SETTINGS.sparkColor
+  const sparkColor = isValidHexColor(settings.sparkColor) ? settings.sparkColor : DEFAULT_SETTINGS.sparkColor
   const sparkSize = Math.max(0, Number(settings.sparkSizePercent) || 0)
+  const selectionBarRaised = Boolean(selectedIds.length > 0 && !anyModalOpen)
 
-  const handleAnimatedThemeSwitch = useCallback(
-    (nextMode, triggerElement = null, nextSparkHex = undefined) => {
-      const currentMode = savedSettingsRef.current.themeMode === 'dark' ? 'dark' : 'light'
-      runAnimatedThemeToggle({
-        triggerElement,
-        nextThemeMode: nextMode || 'toggle',
-        nextSparkColor: nextSparkHex,
-        currentThemeMode: currentMode,
-        sparkColor,
-        onPreview: (mode, hex) => {
-          setSettings(prev => ({
-            ...prev,
-            themeMode: mode,
-            ...(hex ? { sparkColor: hex } : {}),
-          }))
-        },
-        onCommit: (mode, hex) => {
-          persistSettings({
-            themeMode: mode,
-            ...(hex ? { sparkColor: hex } : {}),
-          })
-        },
-      })
-    },
-    [persistSettings, sparkColor],
-  )
+  const handleAnimatedThemeSwitch = useCallback((nextMode, triggerElement = null, nextSparkHex = undefined) => {
+    // Accent-only swatch switch: apply CSS vars & state instantaneously with zero DOM clone or ripple delay
+    if (nextMode === 'keep' && nextSparkHex) {
+      flushThemeRippleSession()
+      applyAccentCssVars(document.documentElement, isDark, nextSparkHex)
+      scheduleSettingsPatch({ sparkColor: nextSparkHex })
+      return
+    }
+    runAnimatedThemeToggle({
+      triggerElement, nextThemeMode: nextMode || 'toggle', nextSparkColor: nextSparkHex,
+      currentThemeMode: savedSettingsRef.current.themeMode === 'dark' ? 'dark' : 'light', sparkColor,
+      onPreview: (mode, hex) => setSettings(p => ({ ...p, themeMode: mode, ...(hex ? { sparkColor: hex } : {}) })),
+      onCommit: (mode, hex) => persistSettings({ themeMode: mode, ...(hex ? { sparkColor: hex } : {}) }),
+    })
+  }, [isDark, persistSettings, savedSettingsRef, scheduleSettingsPatch, setSettings, sparkColor])
 
   useEffect(() => {
     const root = document.documentElement
-    if (!isThemeRippleActive()) {
-      root.setAttribute('data-theme', isDark ? 'wallpaper-vault-dark' : 'wallpaper-vault')
-      root.classList.toggle('dark', isDark)
-    }
-    root.style.setProperty('--color-primary', sparkColor)
-    root.style.setProperty('--primary', sparkColor)
-    root.style.setProperty('--primary-strong', sparkColor)
-    root.style.setProperty('--ring', sparkColor)
-    root.style.setProperty(
-      '--primary-subtle',
-      `color-mix(in oklab, ${sparkColor} ${isDark ? 18 : 10}%, transparent)`,
-    )
-    root.style.setProperty(
-      '--primary-soft',
-      `color-mix(in oklab, ${sparkColor} ${isDark ? 26 : 16}%, transparent)`,
-    )
-    root.style.setProperty('--color-secondary', sparkColor)
-    root.style.setProperty('--color-accent', sparkColor)
-    root.style.setProperty('--selection-accent', sparkColor)
-    root.style.setProperty(
-      '--color-primary-ink',
-      readableAccentInk(sparkColor, isDark),
-    )
-    const contentColor = readableTextColor(sparkColor)
-    root.style.setProperty('--color-primary-content', contentColor)
-    root.style.setProperty('--primary-foreground', contentColor)
-    root.style.setProperty('--color-secondary-content', contentColor)
-    root.style.setProperty('--color-accent-content', contentColor)
+    if (!isThemeRippleActive()) { root.setAttribute('data-theme', isDark ? 'wallpaper-vault-dark' : 'wallpaper-vault'); root.classList.toggle('dark', isDark) }
+    applyAccentCssVars(root, isDark, sparkColor)
   }, [isDark, sparkColor])
 
+  const galleryVariants = {
+    enter: dir => (reduceMotion ? { opacity: 0 } : { opacity: 0, x: dir * 28 }),
+    center: { opacity: 1, x: 0 },
+    exit: dir => (reduceMotion ? { opacity: 0 } : { opacity: 0, x: -dir * 28, pointerEvents: 'none' }),
+  }
+
   return (
-    <ClickSpark sparkColor={sparkColor} sizePercent={sparkSize}>
-      <TargetCursor
-        targetSelector=".holo-card__rotor, .fusion-magnet-inner, .wp-sek-skin, button:not(.wake-slider__handle):not(.wv-caption-btn):not(.wp-sek-hit):not(.wp-sek-clear):not(:disabled), input:not([type='range']):not(.wp-sek-field):not(:disabled), .glide-select__trigger:not(:disabled), .glide-select__option"
-        cursorColor="#ffffff"
-        blendMode="difference"
-        size={30}
-        cornerSize={10}
-        thickness={2.5}
-        padding={5}
-        matchRadius
-        showLabel={false}
-      />
-      <WallpaperLensOverlay />
-      <div className="app-shell flex h-full flex-col bg-base-100 text-base-content">
-        <header className="navbar relative h-12 min-h-12 shrink-0 border-b border-transparent pl-8 pr-40">
-          <div className="navbar-start">
-            <div className="brand-wordmark" aria-label="WallPull">
-              <TechText
-                text="WallPull"
-                fontFamily='"MiSans VF", "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif'
-                fontWeight={700}
-                fontSize={22}
-                letterSpacing={-0.03}
-                color="currentColor"
-                accentColor={sparkColor}
-                align="left"
-                reach={90}
-                specks={8}
-                labels={false}
-                selection
-                draggable={false}
-                sweep
-                clickKick
-                style={{ width: '100%', height: '100%' }}
-              />
+    <MotionConfig reducedMotion="user">
+      <ClickSpark sparkColor={sparkColor} sizePercent={sparkSize}>
+        <TargetCursor targetSelector={CURSOR_TARGETS} cursorColor="#ffffff" blendMode="difference" size={30} cornerSize={10} thickness={2.5} padding={5} matchRadius />
+        <WallpaperLensOverlay />
+        <div className="app-shell flex h-full flex-col bg-base-100 text-base-content">
+          <header className="navbar relative h-12 min-h-12 shrink-0 border-b border-transparent pl-8 pr-40">
+            <div className="navbar-start">
+              <div className="brand-wordmark" aria-label="WallPull">
+                <TechText text="WallPull" fontFamily={APP_FONT_FAMILY} fontWeight={700} fontSize={22} letterSpacing={-0.03} color="currentColor" accentColor={sparkColor} align="left" specks={8} selection sweep clickKick style={{ width: '100%', height: '100%' }} />
+              </div>
             </div>
-          </div>
-
-          <div className="navbar-end gap-1.5">
-            <button
-              type="button"
-              className={`btn btn-sm ${toolboxOpen ? 'bg-primary/14 text-primary' : 'btn-ghost'}`}
-              aria-expanded={toolboxOpen}
-              onClick={() => setToolboxOpen(prev => !prev)}
-            >
-              <Toolbox size={15} weight={toolboxOpen ? 'fill' : 'bold'} />
-              工具箱
-            </button>
-            <button
-              type="button"
-              data-wp-ripple-trigger="true"
-              className="btn btn-ghost btn-sm h-8 w-8 min-w-0 rounded-full px-0"
-              aria-label={isDark ? '切换到浅色模式' : '切换到暗色模式'}
-              onPointerDown={event => {
-                if (event.button !== 0) return
-                event.preventDefault()
-                handleAnimatedThemeSwitch('toggle', event.currentTarget)
-              }}
-              onClick={event => {
-                if (event.detail === 0) {
-                  handleAnimatedThemeSwitch('toggle', event.currentTarget)
-                }
-              }}
-            >
-              <Sun size={16} weight="bold" className="wp-theme-icon-sun" />
-              <Moon size={16} weight="bold" className="wp-theme-icon-moon" />
-            </button>
-            <button
-              type="button"
-              className={`btn btn-sm h-8 w-8 min-w-0 rounded-full px-0 ${
-                page === 'settings' ? 'bg-primary/14 text-primary' : 'btn-ghost'
-              }`}
-              aria-label="打开设置"
-              aria-expanded={page === 'settings'}
-              onClick={() => {
-                flushThemeRippleSession()
-                setPage(prev => (prev === 'settings' ? 'library' : 'settings'))
-              }}
-            >
-              <GearSix size={16} weight={page === 'settings' ? 'fill' : 'bold'} />
-            </button>
-            <button
-              className="btn btn-ghost btn-sm gap-1.5"
-              type="button"
-              onClick={() => requestScan(true)}
-              disabled={loading}
-            >
-              {loading
-                ? <span className="loading loading-spinner loading-xs" />
-                : <ArrowsClockwise size={14} weight="bold" />}
-              重新扫描
-            </button>
-          </div>
-          {isNative && customCaptionButtons ? (
-            <div
-              className="absolute top-0 right-0 flex h-12 items-stretch"
-              style={{ WebkitAppRegion: 'no-drag' }}
-            >
+            <div className="navbar-end gap-1.5">
               <button
                 type="button"
-                tabIndex={-1}
-                className="wv-caption-btn inline-flex h-12 w-[46px] items-center justify-center border-0 bg-transparent text-base-content/80 outline-none transition-colors hover:bg-base-content/8 hover:text-base-content"
-                aria-label="最小化"
-                onMouseDown={event => event.preventDefault()}
-                onClick={() => sendNativeMessage('window.minimize')}
+                className={`btn btn-sm ${localImportState.open ? 'bg-primary/14 text-primary-ink' : 'btn-ghost'}`}
+                aria-expanded={localImportState.open}
+                onClick={() => setLocalImportState(prev => ({ ...prev, open: !prev.open, error: '' }))}
               >
-                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-                  <path d="M0 5h10" stroke="currentColor" strokeWidth="1" />
-                </svg>
+                <UploadSimple size={15} weight={localImportState.open ? 'fill' : 'bold'} />导入
               </button>
               <button
                 type="button"
-                tabIndex={-1}
-                className="wv-caption-btn inline-flex h-12 w-[46px] items-center justify-center border-0 bg-transparent text-base-content/80 outline-none transition-colors hover:bg-base-content/8 hover:text-base-content"
-                aria-label={isMaximized ? '还原窗口' : '最大化'}
-                onMouseDown={event => event.preventDefault()}
-                onClick={() => sendNativeMessage('window.toggle-maximize')}
+                className={`btn btn-sm ${toolboxOpen ? 'bg-primary/14 text-primary-ink' : 'btn-ghost'}`}
+                aria-expanded={toolboxOpen}
+                onClick={() => setToolboxOpen(p => !p)}
               >
-                {isMaximized ? (
-                  <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
-                    <rect x="0.5" y="2.5" width="7" height="7" stroke="currentColor" strokeWidth="1" />
-                    <path d="M2.5 2.5V0.5H9.5V7.5H7.5" stroke="currentColor" strokeWidth="1" />
-                  </svg>
+                <Toolbox size={15} weight={toolboxOpen ? 'fill' : 'bold'} />工具箱
+              </button>
+              <button
+                type="button"
+                data-wp-ripple-trigger="true"
+                data-wp-theme-toggle-btn="true"
+                className="btn btn-ghost btn-sm h-8 w-8 min-w-0 rounded-full px-0"
+                aria-label={isDark ? '切换到浅色模式' : '切换到暗色模式'}
+                onPointerDown={e => { if (e.button === 0) { e.preventDefault(); handleAnimatedThemeSwitch('toggle', e.currentTarget) } }}
+                onClick={e => { if (e.detail === 0) handleAnimatedThemeSwitch('toggle', e.currentTarget) }}
+              >
+                <ThemeToggleIcon size={16} />
+              </button>
+              <button
+                type="button"
+                className={`group btn btn-sm h-8 w-8 min-w-0 rounded-full px-0 ${page === 'settings' ? 'bg-primary/14 text-primary-ink' : 'btn-ghost'}`}
+                aria-label="打开设置" aria-expanded={page === 'settings'}
+                onClick={() => { flushThemeRippleSession(); setPage(p => (p === 'settings' ? 'library' : 'settings')) }}
+              >
+                <span className={`inline-flex transition-transform duration-300 ease-out ${page === 'settings' ? 'rotate-45' : 'group-hover:rotate-45'}`}>
+                  <GearSix size={16} weight={page === 'settings' ? 'fill' : 'bold'} />
+                </span>
+              </button>
+              <button
+                className="group btn btn-ghost btn-sm gap-1.5"
+                type="button"
+                onClick={() => requestScan(true)}
+                disabled={loading}
+              >
+                {loading ? (
+                  <span className="loading loading-spinner loading-xs" />
                 ) : (
-                  <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
-                    <rect x="0.5" y="0.5" width="9" height="9" stroke="currentColor" strokeWidth="1" />
-                  </svg>
+                  <span className="inline-flex transition-transform duration-300 ease-out group-hover:rotate-180">
+                    <ArrowsClockwise size={14} weight="bold" />
+                  </span>
                 )}
-              </button>
-              <button
-                type="button"
-                tabIndex={-1}
-                className="wv-caption-btn inline-flex h-12 w-[46px] items-center justify-center border-0 bg-transparent text-base-content/80 outline-none transition-colors hover:bg-[#c42b1c] hover:text-white"
-                aria-label="关闭"
-                onMouseDown={event => event.preventDefault()}
-                onClick={() => sendNativeMessage('window.close')}
-              >
-                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-                  <path d="M1 1l8 8M9 1L1 9" stroke="currentColor" strokeWidth="1.05" />
-                </svg>
+                重新扫描
               </button>
             </div>
-          ) : null}
-        </header>
+            {isNative && meta.customCaptionButtons ? <WindowCaptionButtons isMaximized={meta.isMaximized} sendNativeMessage={sendNativeMessage} /> : null}
+          </header>
 
-        <div className="relative flex min-h-0 flex-1 overflow-hidden">
-          <main className="library-main relative mx-auto flex min-h-0 w-full max-w-[1600px] flex-1 flex-col gap-6 px-8 py-6">
-            <section className="library-heading flex shrink-0 items-end justify-between gap-6">
-              <div>
-                <h1 className="text-2xl font-semibold tracking-tight">本机壁纸</h1>
-                {(loading || colorIndexProgress.running) ? (
-                  <div className="mt-1 flex flex-wrap items-center gap-2.5 text-sm text-base-content/65">
-                    {loading && scanProgress?.phase === 'color-index' ? (
-                      <LatticeLoader
-                        status="working"
-                        pattern="orbit"
-                        grid={3}
-                        cellSize={4}
-                        gap={2}
-                        fontSize={13}
-                        color={sparkColor}
-                        label={scanProgress.message}
-                        showTimer={false}
-                      />
-                    ) : loading ? (
-                      <ShinyText
-                        text={status}
-                        color={isDark ? '#a0a0b4' : '#6d5f7c'}
-                        shineColor={isDark ? '#ffffff' : sparkColor}
-                        speed={1.8}
-                      />
-                    ) : null}
-                    {!loading && colorIndexProgress.running ? (
-                      <LatticeLoader
-                        status="working"
-                        pattern="dots"
-                        grid={3}
-                        cellSize={3.5}
-                        gap={1.5}
-                        fontSize={12}
-                        color={sparkColor}
-                        label={`色彩索引 ${colorIndexProgress.indexed}/${colorIndexProgress.total}`}
-                        showTimer={false}
+          <div className="relative flex min-h-0 flex-1 overflow-hidden">
+            <main className="library-main relative mx-auto flex min-h-0 w-full max-w-[1600px] flex-1 flex-col gap-6 px-8 py-6">
+              <section className="library-heading flex shrink-0 items-end justify-between gap-6">
+                <div>
+                  <h1 className="text-2xl font-semibold tracking-tight">本机壁纸</h1>
+                  <LibraryStatusBadges loading={loading} isDark={isDark} sparkColor={sparkColor} />
+                </div>
+                <div className="library-controls flex flex-wrap items-center justify-end gap-2.5">
+                  <BlurDistanceTabs items={TYPE_FILTERS} value={filter} onChange={mediaFilter => updateFilterPreferences({ mediaFilter })} ariaLabel="壁纸类型" />
+                  <SeekSearch ref={searchInputRef} value={query} onChange={setQuery} paused={anyModalOpen} placeholder="搜索标题或 ID (Ctrl+F)" ariaLabel="搜索壁纸" />
+                  {activeColorBucket ? (
+                    <button type="button" aria-label={`清除主色调筛选：${activeColorBucket.label}`} onClick={() => updateFilterPreferences({ colorFilter: null })} className="inline-flex h-8 items-center gap-1.5 rounded-full border border-base-300/80 bg-base-200/75 px-2.5 text-xs font-medium text-base-content/85 transition-colors hover:bg-base-200">
+                      <span className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-black/15" style={{ backgroundColor: activeColorBucket.swatch }} />
+                      <span>{activeColorBucket.label}</span><X size={12} weight="bold" className="text-base-content/68" />
+                    </button>
+                  ) : null}
+                  <div ref={filterPopoverRef} className="relative">
+                    <button
+                      type="button" aria-expanded={filterPopoverOpen}
+                      onClick={() => setFilterPopoverOpen(p => !p)}
+                      className={`btn btn-sm gap-1.5 ${activeFilterCount > 0 ? 'bg-primary/12 text-primary-ink border border-primary/28 pr-2.5 pl-3' : filterPopoverOpen ? 'bg-base-100 text-primary-ink border border-primary/35 shadow-xs' : 'btn-ghost'}`}
+                    >
+                      <span className={`inline-flex transition-transform duration-200 ease-out ${filterPopoverOpen ? 'rotate-90' : ''}`}>
+                        <FadersHorizontal size={15} weight="bold" />
+                      </span>
+                      <span>筛选与排序</span>
+                      {activeFilterCount > 0 ? (
+                        <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-primary px-1 text-[11px] font-bold text-primary-content tabular-nums" style={{ lineHeight: 1 }}>
+                          <span className="block" style={{ lineHeight: 1, transform: 'translateY(1px)', textBoxTrim: 'trim-both', textBoxEdge: 'cap alphabetic' }}>{activeFilterCount}</span>
+                        </span>
+                      ) : null}
+                    </button>
+                    {mountedFilterPopover ? (
+                      <FilterPopover
+                        open={filterPopoverOpen} galleryCardLayout={galleryCardLayout} sortBy={sortBy} specFilter={specFilter} ratingFilter={ratingFilter} colorFilter={colorFilter}
+                        hiddenCount={hiddenCount} showHiddenOnly={showHiddenOnly} onToggleShowHidden={() => { setShowHiddenOnly(p => !p); setFilterPopoverOpen(false) }}
+                        activeFilterCount={activeFilterCount} hasActiveFilter={activeFilterCount > 0} colorCounts={colorCounts} sparkColor={sparkColor}
+                        onChangeCardLayout={updateGalleryCardLayout} onUpdateFilters={updateFilterPreferences}
+                        onResetFilters={() => updateFilterPreferences({ sortBy: 'default', specFilter: 'all', ratingFilter: 'all', colorFilter: null })}
+                        onClose={() => setFilterPopoverOpen(false)}
                       />
                     ) : null}
                   </div>
-                ) : null}
-              </div>
-              <div className="library-controls flex flex-wrap items-center justify-end gap-2.5">
-                <BlurDistanceTabs
-                  items={TYPE_FILTERS}
-                  value={filter}
-                  onChange={nextMedia => updateFilterPreferences({ mediaFilter: nextMedia })}
-                  ariaLabel="壁纸类型"
-                />
-                <SeekSearch
-                  ref={searchInputRef}
-                  value={query}
-                  onChange={setQuery}
-                  placeholder="搜索标题或 ID (Ctrl+F)"
-                  ariaLabel="搜索壁纸"
-                />
-                {activeColorBucket ? (
-                  <button
-                    type="button"
-                    aria-label={`清除主色调筛选：${activeColorBucket.label}`}
-                    onClick={() => updateFilterPreferences({ colorFilter: null })}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-full border border-base-300/80 bg-base-200/75 px-2.5 text-xs font-medium text-base-content/85 transition-colors hover:bg-base-200"
-                  >
-                    <span
-                      className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-black/15"
-                      style={{ backgroundColor: activeColorBucket.swatch }}
-                    />
-                    <span>{activeColorBucket.label}</span>
-                    <X size={12} weight="bold" className="text-base-content/55" />
+                </div>
+              </section>
+
+              {showHiddenOnly ? (
+                <div className="flex shrink-0 items-center justify-between gap-3 rounded-xl border border-primary/25 bg-primary/8 px-4 py-2 text-xs">
+                  <span className="inline-flex items-center gap-2 font-medium text-primary-ink">
+                    <EyeSlash size={15} weight="bold" />正在查看已隐藏壁纸（共 {hiddenCount} 项）· 右键卡片可恢复显示
+                  </span>
+                  <button type="button" onClick={() => setShowHiddenOnly(false)} className="btn btn-xs btn-primary rounded-full px-3">
+                    <Eye size={12} weight="bold" />返回壁纸库
                   </button>
-                ) : null}
-                <div ref={filterPopoverRef} className="relative">
-                  <button
-                    type="button"
-                    className={`btn btn-sm gap-1.5 ${
-                      hasActiveFilter
-                        ? 'bg-primary/12 text-[var(--color-primary-ink)] border border-primary/28 pr-2.5 pl-3'
-                        : filterPopoverOpen
-                          ? 'bg-base-100 text-[var(--color-primary-ink)] border border-primary/35 shadow-xs'
-                          : 'btn-ghost'
-                    }`}
-                    aria-expanded={filterPopoverOpen}
-                    onClick={() => setFilterPopoverOpen(prev => !prev)}
-                  >
-                    <FadersHorizontal size={15} weight="bold" />
-                    <span>筛选与排序</span>
-                    {hasActiveFilter ? (
-                      <span
-                        className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-primary px-1 text-[11px] font-bold text-primary-content tabular-nums"
-                        style={{ lineHeight: 1 }}
-                      >
-                        <span
-                          className="block"
-                          style={{
-                            lineHeight: 1,
-                            transform: 'translateY(1px)',
-                            textBoxTrim: 'trim-both',
-                            textBoxEdge: 'cap alphabetic',
-                          }}
-                        >
-                          {activeFilterCount}
-                        </span>
-                      </span>
-                    ) : null}
-                  </button>
-                  <FilterPopover
-                    open={filterPopoverOpen}
-                    galleryCardLayout={galleryCardLayout}
-                    sortBy={sortBy}
-                    specFilter={specFilter}
-                    ratingFilter={ratingFilter}
-                    colorFilter={colorFilter}
-                    activeFilterCount={activeFilterCount}
-                    hasActiveFilter={hasActiveFilter}
-                    colorCounts={colorCounts}
-                    colorIndexRunning={colorIndexProgress.running || scanProgress?.phase === 'color-index'}
-                    sparkColor={sparkColor}
-                    onChangeCardLayout={updateGalleryCardLayout}
-                    onUpdateFilters={updateFilterPreferences}
-                    onResetFilters={() => {
-                      updateFilterPreferences({
-                        sortBy: 'default',
-                        specFilter: 'all',
-                        ratingFilter: 'all',
-                        colorFilter: null,
-                      })
-                    }}
+                </div>
+              ) : null}
+
+              {errorMessage ? (
+                <div role="alert" className="flex shrink-0 items-center justify-between gap-4 rounded-xl border border-error/25 bg-error/8 px-4 py-3 text-sm text-error">
+                  <div className="flex items-center gap-2"><WarningCircle size={18} weight="fill" /><span>{errorMessage}</span></div>
+                  <div className="flex items-center gap-2">
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => requestScan(true)}>重试扫描</button>
+                    <button type="button" className="btn btn-sm btn-ghost" onClick={() => setErrorMessage(null)}>忽略</button>
+                  </div>
+                </div>
+              ) : null}
+
+              <section ref={stageSectionRef} className="flex min-h-0 flex-1 flex-col">
+                <div className="relative flex min-h-0 flex-1 flex-col">
+                  <AnimatePresence mode="popLayout" initial={false} custom={filterTransitionDir}>
+                    {visibleWallpapers.length || loading ? (
+                      <motion.div key="gallery-grid" custom={filterTransitionDir} className="flex min-h-0 flex-1 flex-col" variants={galleryVariants} initial="enter" animate="center" exit="exit" transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}>
+                        <WallpaperGalleryGrid
+                          items={visibleWallpapers} mode={settings.cardMode} dragMode={settings.cardDragMode || 'spline'} layoutMode={galleryCardLayout}
+                          transitionDir={filterTransitionDir} projectPreview={projectPreview} livePreviewEnabled={isNative}
+                          cardSize={gridLayout.cardSize} cardHeight={gridLayout.cardHeight} columnGap={gridLayout.columnGap} gridColumns={effectiveColumns}
+                          selectionBorderMode={settings.selectionBorderMode} badgeScheme={settings.showArchivedBadge ? 'C' : 'B'} showSize={sortBy === 'size'} showSubscribedDate={sortBy === 'subscribed-asc' || sortBy === 'subscribed-desc'}
+                          favoriteIds={favoriteIds} onToggleFavorite={toggleFavorite} onContextMenuItem={handleOpenContextMenu}
+                          selectedIds={selectedIds} onToggleSelect={toggleSelection} onSelect={openDetails} onHoverItem={handleHoverCard}
+                          skeletonCount={loading && wallpapers.length === 0 ? pageSize : 0} paused={false}
+                        />
+                      </motion.div>
+                    ) : (
+                      <motion.div key="gallery-empty" custom={filterTransitionDir} className="flex min-h-0 flex-1 flex-col" variants={galleryVariants} initial="enter" animate="center" exit="exit" transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}>
+                        <EmptyGalleryPixelStage
+                          variant={wallpapers.length > 0 || matchedSkippedEntry ? 'no-match' : 'empty-library'}
+                          displayText={String(settings.localsendAlias || meta.localsendStatus?.alias || 'WallPull PC').trim() || 'WallPull PC'}
+                          isDark={isDark} accentColor={sparkColor} matchedSkippedEntry={matchedSkippedEntry}
+                          onOpenSkippedFolder={e => { if (e) sendNativeMessage('wallpapers.open-workshop-dir.request', { workshopId: e.workshopId, path: e.workshopDirectory || '' }) }}
+                          onResetFilters={() => { setQuery(''); updateFilterPreferences({ mediaFilter: 'all', specFilter: 'all', ratingFilter: 'all', colorFilter: null }) }}
+                          onOpenSettings={() => setPage('settings')} onRequestScan={() => requestScan(true)}
+                        />
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+
+                <div className="flex shrink-0 items-center justify-between border-t border-base-300/60 pt-4">
+                  <span className="text-sm text-base-content/68">共 {filteredWallpapers.length} 项</span>
+                  <AnimatedPagination
+                    items={paginationItems}
+                    currentPage={safePage}
+                    pageCount={pageCount}
+                    onStep={stepPage}
+                    onPrefetchPage={prefetchPage}
+                    onSelect={entry => { setFilterTransitionDir(entry > safePage ? 1 : -1); setCurrentPage(entry) }}
                   />
                 </div>
-              </div>
-            </section>
+              </section>
 
-            {errorMessage ? (
-              <div
-                role="alert"
-                className="flex shrink-0 items-center justify-between gap-4 rounded-xl border border-error/25 bg-error/8 px-4 py-3 text-sm text-error"
-              >
-                <div className="flex items-center gap-2">
-                  <WarningCircle size={18} weight="fill" />
-                  <span>{errorMessage}</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    onClick={() => requestScan(true)}
-                  >
-                    重试扫描
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => setErrorMessage(null)}
-                  >
-                    忽略
-                  </button>
-                </div>
-              </div>
-            ) : null}
-
-            <section ref={stageSectionRef} className="flex min-h-0 flex-1 flex-col">
-              <div className="relative flex min-h-0 flex-1 flex-col">
-                <AnimatePresence mode="popLayout" initial={false} custom={filterTransitionDir}>
-                  {visibleWallpapers.length || loading ? (
-                    <motion.div
-                      key="gallery-grid"
-                      custom={filterTransitionDir}
-                      className="flex min-h-0 flex-1 flex-col"
-                      variants={{
-                        enter: dir => (reduceMotion ? { opacity: 0 } : { opacity: 0, x: dir * 28 }),
-                        center: { opacity: 1, x: 0 },
-                        exit: dir => (reduceMotion ? { opacity: 0 } : { opacity: 0, x: -dir * 28, pointerEvents: 'none' }),
-                      }}
-                      initial="enter"
-                      animate="center"
-                      exit="exit"
-                      transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
-                    >
-                      <FusionDemo
-                        items={visibleWallpapers}
-                        mode={settings.cardMode}
-                        dragMode={settings.cardDragMode || 'spline'}
-                        layoutMode={galleryCardLayout}
-                        transitionDir={filterTransitionDir}
-                        projectPreview={projectPreview}
-                        livePreviewEnabled={isNative}
-                        cardSize={gridLayout.cardSize}
-                        cardHeight={gridLayout.cardHeight}
-                        columnGap={gridLayout.columnGap}
-                        gridColumns={effectiveColumns}
-                        selectionBorderMode={settings.selectionBorderMode}
-                        badgeScheme={settings.showArchivedBadge ? 'C' : 'B'}
-                        showSize={sortBy === 'size'}
-                        favoriteIds={favoriteIds}
-                        onToggleFavorite={toggleFavorite}
-                        onContextMenuItem={handleOpenContextMenu}
-                        selectedIds={selectedIds}
-                        onToggleSelect={toggleSelection}
-                        onSelect={openDetails}
-                        skeletonCount={loading && wallpapers.length === 0 ? pageSize : 0}
-                        isDark={isDark}
-                        paused={false}
-                      />
-                    </motion.div>
-                  ) : (
-                    <motion.div
-                      key="gallery-empty"
-                      custom={filterTransitionDir}
-                      className="flex min-h-0 flex-1 flex-col"
-                      variants={{
-                        enter: dir => (reduceMotion ? { opacity: 0 } : { opacity: 0, x: dir * 28 }),
-                        center: { opacity: 1, x: 0 },
-                        exit: dir => (reduceMotion ? { opacity: 0 } : { opacity: 0, x: -dir * 28, pointerEvents: 'none' }),
-                      }}
-                      initial="enter"
-                      animate="center"
-                      exit="exit"
-                      transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
-                    >
-                      <EmptyGalleryPixelStage
-                        variant={wallpapers.length > 0 || matchedSkippedEntry ? 'no-match' : 'empty-library'}
-                        displayText={String(settings.localsendAlias || localsendStatus?.alias || 'WallPull PC').trim() || 'WallPull PC'}
-                        isDark={isDark}
-                        accentColor={sparkColor}
-                        matchedSkippedEntry={matchedSkippedEntry}
-                        onOpenSkippedFolder={entry => {
-                          if (!entry) return
-                          sendNativeMessage('wallpapers.open-workshop-dir.request', {
-                            workshopId: entry.workshopId,
-                            path: entry.workshopDirectory || '',
-                          })
-                        }}
-                        onResetFilters={() => {
-                          setQuery('')
-                          updateFilterPreferences({
-                            mediaFilter: 'all',
-                            specFilter: 'all',
-                            ratingFilter: 'all',
-                            colorFilter: null,
-                          })
-                        }}
-                        onOpenSettings={() => setPage('settings')}
-                        onRequestScan={() => requestScan(true)}
-                      />
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-              </div>
-
-              <div className="flex shrink-0 items-center justify-between border-t border-base-300/60 pt-4">
-                <span className="text-sm text-base-content/65">共 {filteredWallpapers.length} 项</span>
-                <nav className="flex items-center gap-1" aria-label="分页导航">
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm h-8 w-8 min-w-0 px-0"
-                    disabled={safePage <= 1}
-                    onClick={() => {
-                      setFilterTransitionDir(-1)
-                      setCurrentPage(p => Math.max(1, Math.min(p, pageCount) - 1))
-                    }}
-                    aria-label="上一页"
-                  >
-                    <CaretLeft size={15} weight="bold" />
-                  </button>
-                  {paginationItems.map(entry =>
-                    typeof entry === 'string' ? (
-                      <span
-                        key={entry}
-                        className="inline-flex h-8 w-6 items-center justify-center text-sm text-base-content/45 select-none"
-                        aria-hidden="true"
-                      >
-                        …
-                      </span>
-                    ) : (
+              <AnimatePresence>
+                {selectedIds.length ? (
+                  <motion.div className="selection-actions" role="toolbar" aria-label="已选择壁纸操作" initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 16, scale: 0.96 }} animate={reduceMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }} exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 14, scale: 0.97 }} transition={reduceMotion ? { duration: 0.08 } : { duration: 0.18, ease: [0.2, 0, 0, 1] }}>
+                    <div className="flex items-center gap-2 pr-1">
+                      <CheckSquare size={16} weight="fill" className="text-primary-ink" />
+                      <span className="text-sm font-medium whitespace-nowrap">已选 <strong className="font-semibold text-primary-ink">{selectedIds.length}</strong> 项</span>
+                      <span className="text-xs text-base-content/68 tabular-nums whitespace-nowrap">· {formatBytes(selectedTotalBytes)}</span>
+                    </div>
+                    <div className="h-4 w-px bg-base-300" />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button type="button" className="btn btn-sm btn-ghost" onClick={() => setSelectedIds(allFilteredSelected ? [] : [...new Set([...selectedIds, ...filteredWallpapers.map(it => it.id)])])}>{allFilteredSelected ? '全不选' : `全选当前 (${filteredWallpapers.length})`}</button>
                       <button
-                        key={entry}
-                        type="button"
-                        className={`btn btn-sm h-8 min-w-8 px-2.5 ${
-                          entry === safePage ? 'btn-primary' : 'btn-ghost'
-                        }`}
-                        aria-current={entry === safePage ? 'page' : undefined}
+                        type="button" className="btn btn-sm btn-ghost"
                         onClick={() => {
-                          if (entry !== safePage) {
-                            setFilterTransitionDir(entry > safePage ? 1 : -1)
-                            setCurrentPage(entry)
-                          }
+                          const cur = Array.isArray(savedSettingsRef.current.favoriteIds) ? savedSettingsRef.current.favoriteIds : []
+                          const rem = new Set(selectedIds)
+                          persistSettings({ favoriteIds: allSelectedFavorited ? cur.filter(id => !rem.has(id)) : [...new Set([...cur, ...selectedIds])] })
+                          showToast(allSelectedFavorited ? `已取消收藏 ${selectedIds.length} 项` : `已批量收藏 ${selectedIds.length} 项 ♥`)
                         }}
                       >
-                        {entry}
+                        <Heart size={14} weight={allSelectedFavorited ? 'fill' : 'regular'} className={allSelectedFavorited ? 'text-rose-500' : ''} />
+                        {allSelectedFavorited ? '取消收藏' : '批量收藏'}
                       </button>
-                    ),
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm h-8 w-8 min-w-0 px-0"
-                    disabled={safePage >= pageCount}
-                    onClick={() => {
-                      setFilterTransitionDir(1)
-                      setCurrentPage(p => Math.min(pageCount, Math.min(p, pageCount) + 1))
-                    }}
-                    aria-label="下一页"
-                  >
-                    <CaretRight size={15} weight="bold" />
-                  </button>
-                </nav>
-              </div>
-            </section>
+                      <button type="button" className="btn btn-sm btn-ghost" disabled={!isNative} onClick={() => sendNativeMessage('wallpapers.export-as.request', { ids: selectedIds })}>另存到…</button>
+                      <button type="button" className="btn btn-sm btn-ghost text-error hover:bg-error/10" disabled={!isNative} onClick={() => { const picked = wallpapers.filter(w => selectedSet.has(w.id)); if (picked.length) setDeleteTargets(picked) }}><Trash size={14} weight="bold" />删除</button>
+                      <button type="button" className="btn btn-sm btn-ghost text-primary-ink hover:bg-primary/10" disabled={!isNative} onClick={() => dispatchLocalSendRequest('localsend.send.request', { ids: selectedIds, targetMode: 'vault' })}><PaperPlaneTilt size={14} weight="bold" />发到 iPad</button>
+                      <button type="button" className="btn btn-sm btn-primary" disabled={!isNative} onClick={() => sendNativeMessage('wallpapers.export.request', { ids: selectedIds })}><DownloadSimple size={14} weight="bold" />导出全部</button>
+                      <button type="button" className="btn btn-sm btn-ghost px-2" aria-label="取消选择" onClick={() => setSelectedIds([])}><X size={14} weight="bold" /></button>
+                    </div>
+                  </motion.div>
+                ) : null}
+              </AnimatePresence>
+            </main>
 
-            <AnimatePresence>
-              {selectedIds.length ? (
-                <motion.div
-                  className="selection-actions"
-                  role="toolbar"
-                  aria-label="已选择壁纸操作"
-                  initial={{ opacity: 0, y: 16, scale: 0.96 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: 14, scale: 0.97 }}
-                  transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-                >
-                  <div className="flex items-center gap-2 pr-1">
-                    <CheckSquare size={16} weight="fill" className="text-primary" />
-                    <span className="text-sm font-medium whitespace-nowrap">
-                      已选 <strong className="font-semibold text-primary">{selectedIds.length}</strong> 项
-                    </span>
-                    <span className="text-xs text-base-content/55 tabular-nums whitespace-nowrap">
-                      · {formatBytes(selectedTotalBytes)}
-                    </span>
-                  </div>
-                  <div className="h-4 w-px bg-base-300" />
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      onClick={toggleSelectAllFiltered}
-                    >
-                      {allFilteredSelected ? '全不选' : `全选当前 (${filteredWallpapers.length})`}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      onClick={toggleFavoriteBatch}
-                    >
-                      <Heart
-                        size={14}
-                        weight={allSelectedFavorited ? 'fill' : 'regular'}
-                        className={allSelectedFavorited ? 'text-rose-500' : ''}
-                      />
-                      {allSelectedFavorited ? '取消收藏' : '批量收藏'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      disabled={!isNative}
-                      onClick={exportSelectedAs}
-                    >
-                      另存到…
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost text-error hover:bg-error/10"
-                      disabled={!isNative}
-                      onClick={requestDeleteSelected}
-                    >
-                      <Trash size={14} weight="bold" />
-                      删除
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost text-primary hover:bg-primary/10"
-                      disabled={!isNative}
-                      onClick={sendSelectedToTablet}
-                    >
-                      <PaperPlaneTilt size={14} weight="bold" />
-                      发到平板
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      disabled={!isNative}
-                      onClick={exportSelected}
-                    >
-                      <DownloadSimple size={14} weight="bold" />
-                      导出全部
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost px-2"
-                      aria-label="取消选择"
-                      onClick={() => setSelectedIds([])}
-                    >
-                      <X size={14} weight="bold" />
-                    </button>
-                  </div>
-                </motion.div>
-              ) : null}
-            </AnimatePresence>
-          </main>
-          <SettingsPage
-            visible={page === 'settings'}
-            onClose={() => setPage('library')}
-            settings={settings}
-            savedSettings={savedSettings}
-            setSettings={setSettings}
+            {mountedSettings ? (
+              <SettingsPage
+                visible={page === 'settings'} onClose={() => setPage('library')}
+                settings={settings} savedSettings={savedSettings} setSettings={setSettings} isDark={isDark} isDirty={isSettingsDirty}
+                cacheSizeBytes={meta.cacheSizeBytes} defaultCacheDirectory={meta.defaultCacheDirectory}
+                detectedWorkshopRoots={meta.detectedWorkshopRoots} gpuAdapters={meta.gpuAdapters}
+                activeHardwareAccelerationMode={meta.activeHardwareAccelerationMode}
+                sparkColor={sparkColor} sparkSize={sparkSize} sparkSizeText={sparkSizeText} setSparkSizeText={setSparkSizeText}
+                isNative={isNative} appVersion={meta.appVersion} checkingUpdate={checkingUpdate} localsendStatus={meta.localsendStatus}
+                onRefreshLocalsend={() => sendNativeMessage('localsend.scan.request', {})}
+                onRotatePin={() => sendNativeMessage('localsend.rotate-pin.request', {})}
+                onUnpairAll={() => sendNativeMessage('localsend.unpair-all.request', {})}
+                onCheckUpdate={checkLatestUpdate} onOpenExternalUrl={openExternalUrl}
+                sendNativeMessage={sendNativeMessage} persistSettings={persistSettings}
+                onSwitchThemeMode={handleAnimatedThemeSwitch} ffmpegStatus={meta.ffmpegStatus}
+              />
+            ) : null}
+          </div>
+
+          {mountedDetail ? (
+            <WallpaperDetailDialog
+                item={detailItem} originRect={detailOriginRect} isDark={isDark} projectPreview={projectPreview}
+                isFavorited={detailItem ? favoriteSet.has(detailItem.id) : false}
+                hasPrev={detailIndex > 0} hasNext={detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1}
+                prevItem={detailIndex > 0 ? filteredWallpapers[detailIndex - 1] : null}
+                nextItem={detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1 ? filteredWallpapers[detailIndex + 1] : null}
+                wePropertiesState={wePropertiesState}
+                onPrev={() => { if (detailIndex > 0) setDetailItem(filteredWallpapers[detailIndex - 1]) }}
+                onNext={() => { if (detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1) setDetailItem(filteredWallpapers[detailIndex + 1]) }}
+                onToggleFavorite={toggleFavorite} isNative={isNative} sendNativeMessage={sendNativeMessage}
+                onSendToTablet={(item, assetIndex) => dispatchLocalSendRequest('localsend.send.request', { ids: [item.id], assetIndex, targetMode: 'vault' })}
+                onPushClipboardToTablet={(item, assetIndex) => dispatchLocalSendRequest('localsend.send.request', { ids: [item.id], assetIndex, targetMode: 'clipboard' })}
+                onOpenLayerStudio={item => { setDetailItem(null); setDetailOriginRect(null); openLayerStudio(item) }}
+                onRecordScene={openSceneRecordModal}
+                onOpenUpscale={openUpscaleModal}
+                onRename={item => setRenameTarget(item)}
+                onCaptureFrame={handleCaptureVideoFrame} onOpenCrop={setCropState} onDelete={item => setDeleteTargets([item])} onClose={closeDetails}
+              />
+            ) : null}
+            <CardContextMenu
+                state={contextMenu} isSelected={contextMenu?.item ? selectedSet.has(contextMenu.item.id) : false}
+                selectedCount={selectedIds.length} isFavorited={contextMenu?.item ? favoriteSet.has(contextMenu.item.id) : false}
+                isHidden={contextMenu?.item ? hiddenSet.has(contextMenu.item.id) : false}
+                isNative={isNative} onClose={() => setContextMenu(null)} onToggleSelect={toggleSelection}
+                onToggleFavorite={toggleFavorite} onOpenLayerStudio={openLayerStudio}
+                onRecordScene={openSceneRecordModal}
+                onOpenUpscale={item => openUpscaleModal({ item, assetIndex: null, src: item.originalType === 'scene' ? (item.previewUrl || item.mediaUrl) : (item.mediaUrl || item.previewUrl) })}
+                onRename={item => setRenameTarget(item)}
+                onToggleHidden={item => toggleHiddenWallpaper(item)}
+                onCopy={item => sendNativeMessage('wallpapers.copy.request', { id: item.id })}
+                onSetDesktop={item => sendNativeMessage('wallpapers.set-desktop.request', { id: item.id })}
+                onSendToTablet={item => dispatchLocalSendRequest('localsend.send.request', { ids: selectedSet.has(item.id) && selectedIds.length > 1 ? selectedIds : [item.id], targetMode: 'vault' })}
+                onPushClipboardToTablet={item => dispatchLocalSendRequest('localsend.send.request', { ids: [item.id], targetMode: 'clipboard' })}
+                onExport={item => sendNativeMessage('wallpapers.export.request', { ids: [item.id] })}
+                onOpenFolder={item => sendNativeMessage('wallpapers.open-folder.request', { id: item.id })}
+                onOpenWorkshop={item => sendNativeMessage('wallpapers.open-workshop.request', { id: item.id })}
+                onDelete={requestDeleteItems}
+              />
+            {mountedDelete ? (
+              <DeleteConfirmDialog items={deleteTargets} isNative={isNative} onOpenWorkshop={item => sendNativeMessage('wallpapers.open-workshop.request', { id: item.id })} onConfirm={confirmDeleteTargets} onCancel={() => setDeleteTargets([])} />
+            ) : null}
+            {mountedStudio ? (
+              <SceneLayerStudioDialog open={studioState.open} state={studioState} isNative={isNative} onPreviewChange={handleStudioPreviewChange} onExport={handleStudioExport} onOpenCrop={setCropState} onSendToTablet={req => dispatchLocalSendRequest('localsend.send-studio.request', req)} onClose={closeLayerStudio} />
+            ) : null}
+            {mountedDup ? (
+              <DuplicateInspectorDialog
+                open={dupState.open} loading={dupState.loading} result={dupState.result} error={dupState.error} isNative={isNative}
+                onRescan={() => { setDupState(p => ({ ...p, loading: true, error: '' })); if (isNative) sendNativeMessage('wallpapers.duplicates.scan', {}) }}
+                onPreview={item => { setDupState(p => ({ ...p, open: false })); openDetails(item, null) }}
+                onOpenWorkshop={item => sendNativeMessage('wallpapers.open-workshop.request', { id: item.id })}
+                onRecycleIds={ids => { if (isNative && ids?.length) { setDupState({ open: false, loading: false, result: null, error: '' }); sendNativeMessage('wallpapers.recycle-workshop.request', { ids }) } }}
+                onClose={() => setDupState(p => ({ ...p, open: false }))}
+              />
+            ) : null}
+            {mountedLocalImport ? (
+              <LocalImportDialog
+                open={localImportState.open}
+                isNative={isNative}
+                importState={localImportState}
+                onPickNative={() => sendNativeMessage('wallpapers.import-local.pick', {})}
+                onDropFiles={files => sendNativeMessage('wallpapers.import-local.drop', { files })}
+                onResetState={() => setLocalImportState(prev => ({ ...prev, importing: false, progress: null, items: [], error: '' }))}
+                onOpenDetail={item => {
+                  setLocalImportState(prev => ({ ...prev, open: false, items: [], error: '' }))
+                  if (item) openDetails(item, null)
+                }}
+                onClose={() => setLocalImportState(prev => ({ ...prev, open: false, items: [], error: '' }))}
+              />
+            ) : null}
+            {mountedToolbox ? (
+              <SuperToolboxDialog
+                open={toolboxOpen} onCancelTask={cancelToolboxTask} onClose={() => setToolboxOpen(false)}
+                wallpapers={displayWallpapers} favoriteIds={favoriteIds} toolboxFiles={toolboxFiles} setToolboxFiles={setToolboxFiles}
+                migrationStatus={meta.migrationStatus} settings={settings} persistSettings={persistSettings}
+                isNative={isNative} sendNativeMessage={sendNativeMessage} onOpenDuplicates={openDuplicateInspector}
+                onOpenWorkshopHealth={() => openWorkshopHealth(true)} upscalerState={upscalerState} ffmpegStatus={meta.ffmpegStatus}
+              />
+            ) : null}
+            {mountedHealth ? (
+              <WorkshopHealthDialog
+                open={healthState.open} loading={healthState.loading} report={healthState.report} error={healthState.error}
+                isNative={isNative}
+                onRescan={online => openWorkshopHealth(online)}
+                onCleanZombies={dirs => sendNativeMessage('wallpapers.health.clean-zombies', { dirs })}
+                onArchiveDelisted={ids => sendNativeMessage('wallpapers.archive-offline.request', { ids })}
+                onOpenFolder={dir => sendNativeMessage('shell.open-path.request', { path: dir })}
+                onClose={() => setHealthState(prev => ({ ...prev, open: false }))}
+              />
+            ) : null}
+            {mountedSceneRecord ? (
+              <SceneRecordDialog
+                item={sceneRecordTarget}
+                runningItem={bgSceneRecordTarget}
+                isNative={isNative}
+                hasIpadPeer={(meta.localsendStatus?.peers ?? []).some(p => p.isWallpullIpad)}
+                result={sceneRecordResult}
+                onStartRecord={req => {
+                  setBgSceneRecordTarget(sceneRecordTarget)
+                  sendNativeMessage('wallpapers.scene.record-video', req)
+                }}
+                onCancelRecord={cancelToolboxTask}
+                onSwitchToRunning={() => { if (bgSceneRecordTargetRef.current) setSceneRecordTarget(bgSceneRecordTargetRef.current) }}
+                onRevealOutput={path => sendNativeMessage('shell.open-path.request', { path })}
+                onResetResult={() => setSceneRecordResult(null)}
+                onClose={() => setSceneRecordTarget(null)}
+              />
+            ) : null}
+            {mountedUpscale ? (
+              <AiUpscaleDialog
+                target={upscaleTarget}
+                runningTarget={bgUpscaleTarget}
+                isNative={isNative}
+                upscalerState={upscalerState}
+                onRefreshStatus={() => sendNativeMessage('upscaler.status.request', {})}
+                onDownloadTargets={targets => sendNativeMessage('upscaler.download.request', { targets })}
+                onCancelDownload={() => sendNativeMessage('upscaler.download.cancel', {})}
+                onImportCustom={() => sendNativeMessage('upscaler.import-custom.request', {})}
+                onOpenModelsDir={() => sendNativeMessage('upscaler.open-dir.request', {})}
+                onRunUpscale={req => {
+                  const curTarget = upscaleTarget
+                  setBgUpscaleTarget(curTarget)
+                  setUpscalerState(prev => ({
+                    ...prev,
+                    runningMeta: {
+                      wallpaperId: curTarget?.item?.id ?? req.id,
+                      title: curTarget?.item?.title || '',
+                      modelName: req.modelName || '',
+                      scale: req.scale,
+                      isRife: Boolean(req.isRife),
+                      isVideo: Boolean(req.isVideo),
+                    },
+                  }))
+                  sendNativeMessage('upscaler.run.request', {
+                    id: req.id,
+                    assetIndex: req.assetIndex,
+                    modelId: req.modelId,
+                    scale: req.scale,
+                    denoise: req.denoise,
+                  })
+                }}
+                onCancelUpscale={cancelToolboxTask}
+                onSwitchToRunning={() => { if (bgUpscaleTargetRef.current) setUpscaleTarget(bgUpscaleTargetRef.current) }}
+                onSaveResult={req => sendNativeMessage('upscaler.save-result.request', req)}
+                onClearResult={() => setUpscalerState(prev => ({ ...prev, result: null, error: '', downloadError: '' }))}
+                onClearError={() => setUpscalerState(prev => (prev.error || prev.downloadError ? { ...prev, error: '', downloadError: '' } : prev))}
+                onClose={() => setUpscaleTarget(null)}
+              />
+            ) : null}
+            {mountedRename ? (
+              <RenameWallpaperDialog
+                item={renameTarget}
+                currentAlias={renameTarget ? (customTitles[renameTarget.id] || '') : ''}
+                onSave={saveCustomTitle}
+                onClose={() => setRenameTarget(null)}
+              />
+            ) : null}
+            {mountedQuickLook ? (
+              <QuickLookOverlay
+                item={quickLookItem}
+                hasPrev={quickLookIndex > 0}
+                hasNext={quickLookIndex >= 0 && quickLookIndex < filteredWallpapers.length - 1}
+                isNative={isNative}
+                projectPreview={projectPreview}
+                onPrev={() => { if (quickLookIndex > 0) setQuickLookItem(filteredWallpapers[quickLookIndex - 1]) }}
+                onNext={() => { if (quickLookIndex >= 0 && quickLookIndex < filteredWallpapers.length - 1) setQuickLookItem(filteredWallpapers[quickLookIndex + 1]) }}
+                onSetDesktop={it => sendNativeMessage('wallpapers.set-desktop.request', { id: it.id })}
+                onOpenDetail={it => { setQuickLookItem(null); openDetails(it, null) }}
+                onClose={() => setQuickLookItem(null)}
+              />
+            ) : null}
+            {mountedCapture ? (
+              <VideoFrameCaptureDialog
+                open={Boolean(frameCaptureState)} capture={frameCaptureState?.capture || null}
+                heading={frameCaptureState?.heading || '视频高清截帧'} suggestedName={frameCaptureState?.suggestedName || 'wallpull-frame'}
+                isNative={isNative} onPngAction={handlePngAction}
+                onOpenCrop={cap => {
+                  const suggestedName = frameCaptureState?.suggestedName || 'wallpull-frame'
+                  setFrameCaptureState(null)
+                  setCropState({ src: cap.dataUrl, heading: frameCaptureState?.suggestedName ? `${frameCaptureState.suggestedName} · 截帧比例裁切` : '视频截帧比例裁切', suggestedName, sourceKind: 'dataUrl', dataUrl: cap.dataUrl, nativeSize: cap.width > 0 && cap.height > 0 ? { w: cap.width, h: cap.height } : null })
+                }}
+                onClose={() => setFrameCaptureState(null)}
+              />
+            ) : null}
+            {mountedCrop ? (
+              <ImageCropDialog
+                open={Boolean(cropState)} sourceKind={cropState?.sourceKind || 'dataUrl'} src={cropState?.src || ''}
+                heading={cropState?.heading || '智能比例裁切台'} suggestedName={cropState?.suggestedName || 'wallpull-crop'}
+                nativeSize={cropState?.nativeSize || null} actionDoneSeq={cropActionSeq} isNative={isNative}
+                onCropAction={handleCropAction} onPngAction={handlePngAction} onClose={() => setCropState(null)}
+              />
+            ) : null}
+            {mountedUpdate ? (
+              <CloudUpdateDialog
+                isNative={isNative}
+                onStartDownload={startCloudUpdateDownload} onCancelDownload={cancelCloudUpdateDownload}
+                onOpenReleasePage={openExternalUrl}
+                onClose={() => {
+                  const cur = getCloudUpdateState()
+                  if (cur.downloading && isNative) {
+                    sendNativeMessage('app.update.cancel.request', {})
+                  }
+                  setCloudUpdateState(prev => ({ ...prev, open: false, downloading: false, progress: null, error: '' }))
+                }}
+              />
+            ) : null}
+          {mountedLocalSend ? (
+            <LocalSendModals
+              peerPickerState={peerPickerState} onClosePeerPicker={() => setPeerPickerState(null)}
+              onRefreshPeers={() => sendNativeMessage('localsend.scan.request', {})}
+              peers={meta.localsendStatus?.peers ?? []}
+              onPickPeer={peer => { const req = peerPickerState; setPeerPickerState(null); if (req) sendNativeMessage(req.msgType, { ...req.payload, peerFingerprint: peer.fingerprint }) }}
+              pairingPromptState={pairingPromptState}
+              onClosePairing={() => { if (!pairingPromptState?.submitting) setPairingPromptState(null) }}
+              onChangePin={(nextPin, preserveError) => setPairingPromptState(p => (p ? { ...p, pin: nextPin, error: preserveError ? p.error : '' } : null))}
+              onSubmitPin={cleanPin => {
+                if (!pairingPromptState || pairingPromptState.submitting) return
+                if (cleanPin.length !== 4) { setPairingPromptState(p => (p ? { ...p, error: '请输入 4 位数字配对码' } : null)); return }
+                setPairingPromptState(p => (p ? { ...p, submitting: true, error: '' } : null))
+                sendNativeMessage('localsend.pair.request', { peerFingerprint: pairingPromptState.peerFingerprint, pin: cleanPin })
+              }}
+            />
+          ) : null}
+
+          <StackedToaster
+            isDark={isDark} offsetBottomClass={selectionBarRaised ? 'bottom-[84px]' : 'bottom-6'}
+            onAction={t => {
+              if (t.actionKind === 'open-cloud-update') {
+                dismissToast(t.id)
+                setCloudUpdateState(prev => ({ ...prev, open: true, error: '' }))
+              } else if (t.actionKind === 'open-upscale-result') {
+                dismissToast(t.id)
+                clearCompletedTask('upscale')
+                if (bgUpscaleTargetRef.current) setUpscaleTarget(bgUpscaleTargetRef.current)
+              } else if (t.actionKind === 'open-scene-record-result') {
+                dismissToast(t.id)
+                clearCompletedTask('scene-record')
+                if (bgSceneRecordTargetRef.current) setSceneRecordTarget(bgSceneRecordTargetRef.current)
+              } else if (t.actionUrl) openExternalUrl({ url: t.actionUrl })
+              else if (t.destination && isNative) sendNativeMessage('shell.open-path.request', { path: t.destination })
+            }}
+          />
+          <FloatingActivityIsland
+            toolboxOpen={toolboxOpen}
+            upscaleOpen={Boolean(upscaleTarget)}
+            sceneRecordOpen={Boolean(sceneRecordTarget)}
+            onReopenTask={reopenBackgroundTask}
+            onOpenCompleted={openCompletedBackgroundTask}
+            onDismissCompleted={() => { clearCompletedTask(); dismissToastsByActionKind('open-upscale-result') }}
+            onCancelToolbox={cancelToolboxTask}
             isDark={isDark}
-            isDirty={isSettingsDirty}
-            cacheSizeBytes={cacheSizeBytes}
-            defaultCacheDirectory={defaultCacheDirectory}
-            detectedWorkshopRoots={detectedWorkshopRoots}
-            gpuAdapters={gpuAdapters}
-            activeHardwareAccelerationMode={activeHardwareAccelerationMode}
-            sparkColor={sparkColor}
-            sparkSize={sparkSize}
-            sparkSizeText={sparkSizeText}
-            setSparkSizeText={setSparkSizeText}
-            isNative={isNative}
-            appVersion={appVersion}
-            checkingUpdate={checkingUpdate}
-            localsendStatus={localsendStatus}
-            onRefreshLocalsend={() => sendNativeMessage('localsend.scan.request', {})}
-            onRotatePin={() => sendNativeMessage('localsend.rotate-pin.request', {})}
-            onUnpairAll={() => sendNativeMessage('localsend.unpair-all.request', {})}
-            suppressEscape={Boolean(peerPickerState || pairingPromptState || toolboxOpen || dupState.open || detailItem || studioState.open || deleteTargets.length > 0 || frameCaptureState || cropState)}
-            onCheckUpdate={checkLatestUpdate}
-            onOpenExternalUrl={openExternalUrl}
-            sendNativeMessage={sendNativeMessage}
-            persistSettings={persistSettings}
-            onSwitchThemeMode={handleAnimatedThemeSwitch}
-            ffmpegStatus={ffmpegStatus}
+            raised={selectionBarRaised}
           />
         </div>
-
-        <WallpaperDetailDialog
-          item={detailItem}
-          originRect={detailOriginRect}
-          isDark={isDark}
-          projectPreview={projectPreview}
-          isFavorited={detailItem ? favoriteSet.has(detailItem.id) : false}
-          hasPrev={detailIndex > 0}
-          hasNext={detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1}
-          prevItem={detailIndex > 0 ? filteredWallpapers[detailIndex - 1] : null}
-          nextItem={detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1 ? filteredWallpapers[detailIndex + 1] : null}
-          wePropertiesState={wePropertiesState}
-          onPrev={() => {
-            if (detailIndex > 0) setDetailItem(filteredWallpapers[detailIndex - 1])
-          }}
-          onNext={() => {
-            if (detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1) {
-              setDetailItem(filteredWallpapers[detailIndex + 1])
-            }
-          }}
-          onToggleFavorite={toggleFavorite}
-          isNative={isNative}
-          sendNativeMessage={sendNativeMessage}
-          globalAudio={globalAudio}
-          onPlayGlobalAudio={playGlobalAudioTrack}
-          onToggleGlobalAudio={toggleGlobalAudio}
-          onSeekGlobalAudio={seekGlobalAudio}
-          onSendToTablet={(item, assetIndex) => dispatchLocalSendRequest('localsend.send.request', {
-            ids: [item.id],
-            assetIndex,
-            targetMode: 'vault',
-          })}
-          onPushClipboardToTablet={(item, assetIndex) => dispatchLocalSendRequest('localsend.send.request', {
-            ids: [item.id],
-            assetIndex,
-            targetMode: 'clipboard',
-          })}
-          onOpenLayerStudio={item => {
-            setDetailItem(null)
-            openLayerStudio(item)
-          }}
-          onCaptureFrame={handleCaptureVideoFrame}
-          onOpenCrop={payload => setCropState(payload)}
-          onDelete={item => setDeleteTargets([item])}
-          suppressHotkeys={Boolean(deleteTargets.length > 0 || peerPickerState || pairingPromptState || frameCaptureState || cropState)}
-          onClose={closeDetails}
-        />
-        <CardContextMenu
-          state={contextMenu}
-          isSelected={contextMenu?.item ? selectedSet.has(contextMenu.item.id) : false}
-          selectedCount={selectedIds.length}
-          isFavorited={contextMenu?.item ? favoriteSet.has(contextMenu.item.id) : false}
-          isNative={isNative}
-          onClose={() => setContextMenu(null)}
-          onToggleSelect={toggleSelection}
-          onToggleFavorite={toggleFavorite}
-          onOpenLayerStudio={openLayerStudio}
-          onCopy={item => sendNativeMessage('wallpapers.copy.request', { id: item.id })}
-          onSetDesktop={item => sendNativeMessage('wallpapers.set-desktop.request', { id: item.id })}
-          onSendToTablet={item => {
-            const ids =
-              selectedSet.has(item.id) && selectedIds.length > 1 ? selectedIds : [item.id]
-            dispatchLocalSendRequest('localsend.send.request', {
-              ids,
-              targetMode: 'vault',
-            })
-          }}
-          onPushClipboardToTablet={item => dispatchLocalSendRequest('localsend.send.request', {
-            ids: [item.id],
-            targetMode: 'clipboard',
-          })}
-          onExport={item => sendNativeMessage('wallpapers.export.request', { ids: [item.id] })}
-          onOpenFolder={item => sendNativeMessage('wallpapers.open-folder.request', { id: item.id })}
-          onOpenWorkshop={item => sendNativeMessage('wallpapers.open-workshop.request', { id: item.id })}
-          onDelete={requestDeleteItems}
-        />
-        <DeleteConfirmDialog
-          items={deleteTargets}
-          isNative={isNative}
-          onOpenWorkshop={item => sendNativeMessage('wallpapers.open-workshop.request', { id: item.id })}
-          onConfirm={confirmDeleteTargets}
-          onCancel={() => setDeleteTargets([])}
-        />
-        <SceneLayerStudioDialog
-          open={studioState.open}
-          state={studioState}
-          isNative={isNative}
-          suppressHotkeys={Boolean(peerPickerState || pairingPromptState || cropState)}
-          onPreviewChange={handleStudioPreviewChange}
-          onExport={handleStudioExport}
-          onOpenCrop={payload => setCropState(payload)}
-          onSendToTablet={req => dispatchLocalSendRequest('localsend.send-studio.request', req)}
-          onClose={closeLayerStudio}
-        />
-        <DuplicateInspectorDialog
-          open={dupState.open}
-          loading={dupState.loading}
-          result={dupState.result}
-          isNative={isNative}
-          onRescan={() => {
-            setDupState(prev => ({ ...prev, loading: true }))
-            if (isNative) sendNativeMessage('wallpapers.duplicates.scan', {})
-          }}
-          onPreview={item => {
-            setDupState(prev => ({ ...prev, open: false }))
-            setDetailItem(item)
-          }}
-          onOpenWorkshop={item => sendNativeMessage('wallpapers.open-workshop.request', { id: item.id })}
-          onRecycleIds={handleRecycleIds}
-          onClose={() => setDupState(prev => ({ ...prev, open: false }))}
-        />
-        <SuperToolboxDialog
-          open={toolboxOpen}
-          busy={toolboxBusy}
-          taskProgress={toolboxProgress}
-          cancelling={toolboxCancelling}
-          onCancelTask={() => {
-            setToolboxCancelling(true)
-            sendNativeMessage('toolbox.task.cancel', {})
-          }}
-          onClose={() => setToolboxOpen(false)}
-          wallpapers={wallpapers}
-          favoriteIds={favoriteIds}
-          toolboxFiles={toolboxFiles}
-          setToolboxFiles={setToolboxFiles}
-          migrationStatus={migrationStatus}
-          settings={settings}
-          persistSettings={persistSettings}
-          isNative={isNative}
-          sendNativeMessage={sendNativeMessage}
-          onOpenDuplicates={openDuplicateInspector}
-          ffmpegStatus={ffmpegStatus}
-        />
-        <VideoFrameCaptureDialog
-          open={Boolean(frameCaptureState)}
-          capture={frameCaptureState?.capture || null}
-          heading={frameCaptureState?.heading || '视频高清截帧'}
-          suggestedName={frameCaptureState?.suggestedName || 'wallpull-frame'}
-          isNative={isNative}
-          onPngAction={handlePngAction}
-          onOpenCrop={cap => {
-            const heading = frameCaptureState?.suggestedName
-              ? `${frameCaptureState.suggestedName} · 截帧比例裁切`
-              : '视频截帧比例裁切'
-            const suggestedName = frameCaptureState?.suggestedName || 'wallpull-frame'
-            setFrameCaptureState(null)
-            setCropState({
-              src: cap.dataUrl,
-              heading,
-              suggestedName,
-              sourceKind: 'dataUrl',
-              dataUrl: cap.dataUrl,
-              nativeSize: cap.width > 0 && cap.height > 0 ? { w: cap.width, h: cap.height } : null,
-            })
-          }}
-          onClose={() => setFrameCaptureState(null)}
-        />
-        <ImageCropDialog
-          open={Boolean(cropState)}
-          sourceKind={cropState?.sourceKind || 'dataUrl'}
-          src={cropState?.src || ''}
-          heading={cropState?.heading || '智能比例裁切台'}
-          suggestedName={cropState?.suggestedName || 'wallpull-crop'}
-          nativeSize={cropState?.nativeSize || null}
-          actionDoneSeq={cropActionSeq}
-          isNative={isNative}
-          onCropAction={handleCropAction}
-          onPngAction={handlePngAction}
-          onClose={() => setCropState(null)}
-        />
-        <audio
-          ref={globalAudioRef}
-          src={globalAudio?.track?.url || undefined}
-          preload="metadata"
-          onCanPlay={event => {
-            if (pendingAutoPlayRef.current) {
-              pendingAutoPlayRef.current = false
-              event.currentTarget.play()?.catch(() => {})
-            }
-          }}
-          onLoadedMetadata={event => {
-            const dur = event.currentTarget.duration
-            setGlobalAudio(prev => (prev ? { ...prev, duration: Number.isFinite(dur) ? dur : 0 } : null))
-          }}
-          onTimeUpdate={event => {
-            const cur = event.currentTarget.currentTime
-            const dur = event.currentTarget.duration
-            setGlobalAudio(prev => (prev
-              ? {
-                  ...prev,
-                  currentTime: Number.isFinite(cur) ? cur : 0,
-                  duration: Number.isFinite(dur) ? dur : prev.duration,
-                }
-              : null))
-          }}
-          onPlay={() => setGlobalAudio(prev => (prev ? { ...prev, playing: true } : null))}
-          onPause={() => setGlobalAudio(prev => (prev ? { ...prev, playing: false } : null))}
-          onEnded={() => stepGlobalAudioTrack(1)}
-        />
-        <StackedToaster
-          toasts={toasts}
-          isDark={isDark}
-          offsetBottomClass={
-            selectedIds.length > 0 &&
-            page === 'library' &&
-            !detailItem &&
-            !toolboxOpen &&
-            !studioState.open &&
-            !dupState.open &&
-            deleteTargets.length === 0
-              ? 'bottom-[84px]'
-              : 'bottom-6'
-          }
-          onDismiss={dismissToast}
-          onHoverChange={hovered => { toastHoveredRef.current = hovered }}
-          onAction={toast => {
-            if (toast.actionUrl) openExternalUrl({ url: toast.actionUrl })
-            else if (toast.destination && isNative) sendNativeMessage('shell.open-path.request', { path: toast.destination })
-          }}
-        />
-        <FloatingActivityIsland
-          localsendProgress={localsendProgress}
-          toolboxProgress={toolboxProgress}
-          toolboxBusy={!toolboxOpen && toolboxBusy}
-          toolboxCancelling={toolboxCancelling}
-          onCancelToolbox={() => {
-            setToolboxCancelling(true)
-            sendNativeMessage('toolbox.task.cancel', {})
-          }}
-          globalAudio={globalAudio}
-          onToggleAudio={toggleGlobalAudio}
-          onPrevAudio={() => stepGlobalAudioTrack(-1)}
-          onNextAudio={() => stepGlobalAudioTrack(1)}
-          onSeekAudio={seekGlobalAudio}
-          onCloseAudio={closeGlobalAudio}
-          isDark={isDark}
-          raised={Boolean(
-            selectedIds.length > 0 &&
-            page === 'library' &&
-            !detailItem &&
-            !toolboxOpen &&
-            !studioState.open &&
-            !dupState.open &&
-            deleteTargets.length === 0
-          )}
-        />
-        {createPortal(
-          <AnimatePresence>
-            {peerPickerState ? (
-              <motion.div
-                key="peer-picker-backdrop"
-                className="fixed inset-0 z-70 flex items-center justify-center bg-black/42 p-5 backdrop-blur-[3px]"
-                style={ANIMATED_MODAL_BACKDROP_STYLE}
-                {...compactBackdropMotion}
-                onMouseDown={e => {
-                  if (e.target === e.currentTarget) setPeerPickerState(null)
-                }}
-              >
-                <motion.div
-                  role="dialog"
-                  aria-modal="true"
-                  aria-label="选择接收设备"
-                  className="w-full max-w-sm rounded-[22px] border border-base-300/85 bg-base-100 p-5 shadow-2xl"
-                  {...compactModalMotion}
-                >
-                  <div className="mb-3.5 flex items-center justify-between">
-                    <h3 className="text-sm font-semibold">选择接收设备</h3>
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-ghost h-7 w-7 min-w-0 rounded-full p-0"
-                      aria-label="关闭选择设备"
-                      onClick={() => setPeerPickerState(null)}
-                    >
-                      <X size={14} weight="bold" />
-                    </button>
-                  </div>
-                  <div className="space-y-2">
-                    {(localsendStatus?.peers ?? []).map(peer => (
-                      <button
-                        key={peer.fingerprint}
-                        type="button"
-                        className="flex w-full items-center justify-between rounded-xl border border-base-300/75 bg-base-200/45 px-3.5 py-2.5 text-left transition hover:border-primary/50 hover:bg-primary/8"
-                        onClick={() => {
-                          const req = peerPickerState
-                          setPeerPickerState(null)
-                          sendNativeMessage(req.msgType, {
-                            ...req.payload,
-                            peerFingerprint: peer.fingerprint,
-                          })
-                        }}
-                      >
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-medium">{peer.alias}</p>
-                          <p className="tabular-nums text-xs text-base-content/55">{peer.ip}:{peer.port}</p>
-                        </div>
-                        <span className={`badge badge-sm ${peer.isWallpullIpad ? 'badge-primary' : 'badge-ghost'}`}>
-                          {peer.isWallpullIpad ? 'WallPull iPad' : (peer.deviceModel || 'WallPull')}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </motion.div>
-              </motion.div>
-            ) : null}
-          </AnimatePresence>,
-          document.body,
-        )}
-        {createPortal(
-          <AnimatePresence>
-            {pairingPromptState ? (
-              <motion.div
-                key="pairing-pin-backdrop"
-                className="fixed inset-0 z-75 flex items-center justify-center bg-black/46 p-5 backdrop-blur-[3px]"
-                style={ANIMATED_MODAL_BACKDROP_STYLE}
-                {...compactBackdropMotion}
-                onMouseDown={e => {
-                  if (e.target === e.currentTarget && !pairingPromptState.submitting) {
-                    setPairingPromptState(null)
-                  }
-                }}
-              >
-                <motion.form
-                  role="dialog"
-                  aria-modal="true"
-                  aria-label="设备配对验证"
-                  className="w-full max-w-sm rounded-[22px] border border-base-300/85 bg-base-100 p-5 shadow-2xl"
-                  {...compactModalMotion}
-                  onSubmit={event => {
-                    event.preventDefault()
-                    if (!pairingPromptState || pairingPromptState.submitting) return
-                    const cleanPin = pairingPromptState.pin.replace(/\D/g, '').slice(0, 4)
-                    if (cleanPin.length !== 4) {
-                      setPairingPromptState(prev => (prev ? { ...prev, error: '请输入 4 位数字配对码' } : null))
-                      return
-                    }
-                    setPairingPromptState(prev => (prev ? { ...prev, submitting: true, error: '' } : null))
-                    sendNativeMessage('localsend.pair.request', {
-                      peerFingerprint: pairingPromptState.peerFingerprint,
-                      pin: cleanPin,
-                    })
-                  }}
-                >
-                  <div className="mb-3 flex items-center justify-between">
-                    <h3 className="text-sm font-semibold">配对「{pairingPromptState.peerAlias}」</h3>
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-ghost h-7 w-7 min-w-0 rounded-full p-0"
-                      aria-label="取消配对"
-                      disabled={pairingPromptState.submitting}
-                      onClick={() => setPairingPromptState(null)}
-                    >
-                      <X size={14} weight="bold" />
-                    </button>
-                  </div>
-                  <p className="mb-4 text-center text-xs text-base-content/65">
-                    输入平板「局域网传图」中显示的 4 位配对码
-                  </p>
-                  <OtpPinInput
-                    length={4}
-                    label="跨端配对码"
-                    value={pairingPromptState.pin}
-                    error={pairingPromptState.error}
-                    disabled={pairingPromptState.submitting}
-                    autoFocus
-                    onChange={nextPin => {
-                      setPairingPromptState(prev => (prev ? { ...prev, pin: nextPin, error: '' } : null))
-                    }}
-                    onComplete={cleanPin => {
-                      if (!pairingPromptState || pairingPromptState.submitting) return
-                      setPairingPromptState(prev => (prev ? { ...prev, submitting: true, error: '' } : null))
-                      sendNativeMessage('localsend.pair.request', {
-                        peerFingerprint: pairingPromptState.peerFingerprint,
-                        pin: cleanPin,
-                      })
-                    }}
-                  />
-                  {pairingPromptState.error ? (
-                    <p className="mt-2.5 text-center text-xs font-medium text-error">{pairingPromptState.error}</p>
-                  ) : null}
-                  <div className="mt-5 flex items-center justify-end gap-2">
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      disabled={pairingPromptState.submitting}
-                      onClick={() => setPairingPromptState(null)}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="submit"
-                      className="btn btn-primary btn-sm"
-                      disabled={pairingPromptState.submitting || pairingPromptState.pin.length !== 4}
-                    >
-                      {pairingPromptState.submitting ? <span className="loading loading-spinner loading-xs" /> : null}
-                      确认配对
-                    </button>
-                  </div>
-                </motion.form>
-              </motion.div>
-            ) : null}
-          </AnimatePresence>,
-          document.body,
-        )}
-      </div>
-    </ClickSpark>
+      </ClickSpark>
+    </MotionConfig>
   )
 }

@@ -10,7 +10,6 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@appica/ui-react": "^1.5.0",
     "@phosphor-icons/react": "^2.1.10",
     "misans": "^5.0.0",
     "motion": "^12.42.2",

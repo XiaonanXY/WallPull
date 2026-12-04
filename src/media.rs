@@ -1,24 +1,39 @@
+use crate::image_capture::load_oriented_image;
 use crate::models::{MediaInfo, clean_path_str};
 use crate::process_runner::{os_args, run_output, run_status};
 use crate::settings::cache_root;
-use image::codecs::ico::{IcoEncoder, IcoFrame};
-use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
-use image::imageops::FilterType;
-use image::{ColorType, DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader};
+use image::codecs::{ico::{IcoEncoder, IcoFrame}, jpeg::JpegEncoder, png::PngEncoder};
+use image::{ColorType, DynamicImage, ExtendedColorType, ImageEncoder, imageops::FilterType};
 use serde::Serialize;
-use std::ffi::OsString;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::BufWriter;
-use std::io::Read;
+use std::io::{BufWriter, Read, Seek, SeekFrom};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+use windows::core::PCWSTR;
 
 const MAX_THUMB_EDGE: u32 = 800;
+const THUMB_FFMPEG_ARGS: &[&str] = &[
+    "-frames:v", "1", "-vf", "scale='min(800,iw)':'min(800,ih)':force_original_aspect_ratio=decrease:flags=bicubic", "-q:v", "4",
+];
+const CLIP_FFMPEG_ARGS: &[&str] = &[
+    "-t", "8", "-an",
+    "-vf", "scale='max(2,trunc(iw*min(1,min(640/iw,640/ih))/2)*2)':'max(2,trunc(ih*min(1,min(640/iw,640/ih))/2)*2)':flags=fast_bilinear,fps=24",
+    "-c:v", "libx264", "-preset", "superfast", "-crf", "25", "-threads", "2", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+];
+const FTYP_IMAGE_BRANDS: &[&[u8; 4]] = &[
+    b"avif", b"avis", b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1", b"miaf", b"jp2 ",
+];
+const FTYP_AUDIO_BRANDS: &[&[u8; 4]] = &[b"M4A ", b"M4B ", b"M4P ", b"M4R ", b"f4a ", b"3ga "];
+
 static TMP_MEDIA_SEQ: AtomicU64 = AtomicU64::new(1);
 static CUSTOM_FFMPEG_OVERRIDE: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+static EXE_CACHE: OnceLock<RwLock<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,700 +47,356 @@ pub struct FfmpegStatus {
     pub custom_path: Option<String>,
 }
 
-fn custom_override_lock() -> &'static RwLock<Option<PathBuf>> {
-    CUSTOM_FFMPEG_OVERRIDE.get_or_init(|| RwLock::new(None))
+#[derive(Debug, Default)]
+struct Mp4Meta {
+    width: i32,
+    height: i32,
+    duration: Option<f64>,
+    saw_video: bool,
+    saw_audio: bool,
 }
 
+fn custom_override_lock() -> &'static RwLock<Option<PathBuf>> { CUSTOM_FFMPEG_OVERRIDE.get_or_init(|| RwLock::new(None)) }
+fn exe_cache() -> &'static RwLock<HashMap<String, Option<PathBuf>>> { EXE_CACHE.get_or_init(|| RwLock::new(HashMap::new())) }
+
 pub fn set_custom_ffmpeg_override(path: Option<&str>) {
-    let next = path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    if let Ok(mut guard) = custom_override_lock().write() {
-        *guard = next;
-    }
+    let next = path.map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from);
+    if let Ok(mut guard) = custom_override_lock().write() { *guard = next; }
+    if let Ok(mut cache) = exe_cache().write() { cache.clear(); }
 }
 
 fn resolve_custom_executable(exe_name: &str, custom: &Path) -> Option<PathBuf> {
-    if !custom.is_file() {
-        return None;
-    }
+    if !custom.is_file() { return None; }
     if exe_name.eq_ignore_ascii_case("ffmpeg.exe") {
-        let is_ffmpeg = custom
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("ffmpeg.exe"));
-        if is_ffmpeg {
-            return Some(custom.to_path_buf());
-        }
-        return None;
+        let ok = custom.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("ffmpeg.exe"));
+        return ok.then(|| custom.to_path_buf());
     }
     if exe_name.eq_ignore_ascii_case("ffprobe.exe") {
-        if let Some(parent) = custom.parent() {
-            let sibling = parent.join("ffprobe.exe");
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-        }
+        let sibling = custom.parent()?.join("ffprobe.exe");
+        return sibling.is_file().then_some(sibling);
     }
     None
 }
 
-fn locate_executable_with_source(
-    exe_name: &str,
-    custom_override: Option<&Path>,
-) -> Option<(PathBuf, &'static str)> {
-    if let Some(custom) = custom_override {
-        if let Some(found) = resolve_custom_executable(exe_name, custom) {
-            return Some((found, "custom"));
+fn locate_executable_with_source(exe_name: &str, custom_override: Option<&Path>) -> Option<(PathBuf, &'static str)> {
+    if let Some(found) = custom_override.and_then(|c| resolve_custom_executable(exe_name, c)) {
+        return Some((found, "custom"));
+    }
+    if let Ok(cur) = std::env::current_exe() && let Some(dir) = cur.parent() {
+        for p in [dir.join("Tools").join(exe_name), dir.join(exe_name)] {
+            if p.is_file() { return Some((p, "bundled")); }
         }
     }
-
-    if let Ok(cur_exe) = std::env::current_exe() {
-        if let Some(dir) = cur_exe.parent() {
-            let bundled = dir.join("Tools").join(exe_name);
-            if bundled.is_file() {
-                return Some((bundled, "bundled"));
-            }
-            let same_dir = dir.join(exe_name);
-            if same_dir.is_file() {
-                return Some((same_dir, "bundled"));
-            }
-        }
-    }
-
-    let local_tools = crate::settings::local_app_data_root()
-        .join("Tools")
-        .join(exe_name);
-    if local_tools.is_file() {
-        return Some((local_tools, "local"));
-    }
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(exe_name);
-            if candidate.is_file() {
-                return Some((candidate, "path"));
-            }
-        }
-    }
-    None
+    let local_tools = crate::settings::local_app_data_root().join("Tools").join(exe_name);
+    if local_tools.is_file() { return Some((local_tools, "local")); }
+    std::env::var_os("PATH")
+        .and_then(|v| std::env::split_paths(&v).map(|d| d.join(exe_name)).find(|p| p.is_file()))
+        .map(|p| (p, "path"))
 }
 
 pub fn find_executable(exe_name: &str) -> Option<PathBuf> {
-    let custom = custom_override_lock()
-        .read()
-        .ok()
-        .and_then(|g| g.clone());
-    locate_executable_with_source(exe_name, custom.as_deref()).map(|(p, _)| p)
+    let key = exe_name.to_ascii_lowercase();
+    if let Ok(g) = exe_cache().read() && let Some(Some(p)) = g.get(&key) && p.is_file() {
+        return Some(p.clone());
+    }
+    let custom = custom_override_lock().read().ok().and_then(|g| g.clone());
+    let found = locate_executable_with_source(exe_name, custom.as_deref()).map(|(p, _)| p);
+    if let Some(ref path) = found && let Ok(mut g) = exe_cache().write() {
+        g.insert(key, Some(path.clone()));
+    }
+    found
 }
 
 pub fn detect_ffmpeg_status(custom_path: Option<&str>) -> FfmpegStatus {
-    let clean_custom = custom_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let clean_custom = custom_path.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
     let custom_buf = clean_custom.as_deref().map(PathBuf::from);
-    let ffmpeg_found = locate_executable_with_source("ffmpeg.exe", custom_buf.as_deref());
-    let ffprobe_found = locate_executable_with_source("ffprobe.exe", custom_buf.as_deref());
-    let tools_dir = clean_path_str(&crate::settings::preferred_tools_dir());
-    let (available, ffmpeg_path, source) = match ffmpeg_found {
+    let ff = locate_executable_with_source("ffmpeg.exe", custom_buf.as_deref());
+    let fp = locate_executable_with_source("ffprobe.exe", custom_buf.as_deref());
+    if let Ok(mut g) = exe_cache().write() {
+        match &ff { Some((p, _)) => { g.insert("ffmpeg.exe".into(), Some(p.clone())); } None => { g.remove("ffmpeg.exe"); } }
+        match &fp { Some((p, _)) => { g.insert("ffprobe.exe".into(), Some(p.clone())); } None => { g.remove("ffprobe.exe"); } }
+    }
+    let (available, ffmpeg_path, source) = match ff {
         Some((p, src)) => (true, Some(clean_path_str(&p)), src.to_string()),
         None => (false, None, "missing".to_string()),
     };
     FfmpegStatus {
-        available,
-        ffmpeg_path,
-        ffprobe_available: ffprobe_found.is_some(),
-        ffprobe_path: ffprobe_found.map(|(p, _)| clean_path_str(&p)),
-        source,
-        tools_dir,
-        custom_path: clean_custom,
+        available, ffmpeg_path, ffprobe_available: fp.is_some(),
+        ffprobe_path: fp.map(|(p, _)| clean_path_str(&p)), source,
+        tools_dir: clean_path_str(&crate::settings::preferred_tools_dir()), custom_path: clean_custom,
     }
 }
 
 pub fn detect_media_type(path: &Path) -> Option<&'static str> {
-    if !path.is_file() {
-        return None;
-    }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    if matches!(
-        ext.as_str(),
-        "mp3" | "wav" | "ogg" | "flac" | "m4a" | "m4b" | "aac" | "opus" | "wma"
-    ) {
-        return None;
-    }
-    if matches!(ext.as_str(), "heic" | "heif" | "avif") {
-        return Some("image");
-    }
-    let mut header = [0u8; 16];
-    let read = {
-        let mut f = File::open(path).ok()?;
-        f.read(&mut header).ok()?
-    };
-    let bytes = &header[..read];
-    if is_image_signature(bytes) {
-        return Some("image");
-    }
-    if is_video_signature(bytes) {
-        return Some("video");
-    }
-    detect_by_extension(path)
+    if !path.is_file() { return None; }
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+    if matches!(ext.as_str(), "mp3" | "wav" | "ogg" | "flac" | "m4a" | "m4b" | "m4r" | "mka" | "aac" | "opus" | "wma") { return None; }
+    if matches!(ext.as_str(), "heic" | "heif" | "avif") { return Some("image"); }
+    let mut hdr = [0u8; 16];
+    let n = File::open(path).ok()?.read(&mut hdr).ok()?;
+    let b = &hdr[..n];
+    if is_image_signature(b) { Some("image") } else if is_video_signature(b) { Some("video") } else { detect_by_extension(path) }
 }
 
-pub fn is_recognized_media_path(path: &Path) -> bool {
-    detect_by_extension(path).is_some()
-}
+pub fn is_recognized_media_path(path: &Path) -> bool { detect_by_extension(path).is_some() }
 
 fn detect_by_extension(path: &Path) -> Option<&'static str> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())?;
-    match ext.as_str() {
-        "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "heic" | "heif"
-        | "avif" => Some("image"),
-        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "wmv" | "flv" | "mpeg" | "mpg" => {
-            Some("video")
-        }
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif" => Some("image"),
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "wmv" | "flv" | "mpeg" | "mpg" => Some("video"),
         _ => None,
     }
 }
 
+fn ftyp_brand(b: &[u8]) -> Option<&[u8; 4]> { (b.len() >= 12 && &b[4..8] == b"ftyp").then(|| b[8..12].try_into().ok()).flatten() }
+
 fn is_image_signature(b: &[u8]) -> bool {
-    if b.len() >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF {
+    if b.starts_with(&[0xFF, 0xD8, 0xFF]) || b.starts_with(b"\x89PNG\r\n\x1A\n") || b.starts_with(b"GIF87a")
+        || b.starts_with(b"GIF89a") || (b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP")
+        || ftyp_brand(b).is_some_and(|br| FTYP_IMAGE_BRANDS.contains(&br))
+    {
         return true;
     }
-    if b.len() >= 8 && &b[..8] == b"\x89PNG\r\n\x1A\n" {
-        return true;
-    }
-    if b.len() >= 6 && (&b[..6] == b"GIF87a" || &b[..6] == b"GIF89a") {
-        return true;
-    }
-    if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
-        return true;
-    }
-    if b.len() >= 12 && &b[4..8] == b"ftyp" {
-        let brand = &b[8..12];
-        if matches!(
-            brand,
-            b"avif" | b"avis" | b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis"
-                | b"mif1" | b"msf1"
-        ) {
-            return true;
-        }
-    }
-    b.len() >= 2 && b[0] == b'B' && b[1] == b'M'
+    // Validate BMP header reserved bytes (0) and pixel-array offset so ASCII "BM..." text never matches.
+    b.len() >= 14 && &b[..2] == b"BM"
+        && u32::from_le_bytes([b[6], b[7], b[8], b[9]]) == 0
+        && (14..=4096).contains(&u32::from_le_bytes([b[10], b[11], b[12], b[13]]))
 }
 
 fn is_video_signature(b: &[u8]) -> bool {
-    if b.len() >= 12 && &b[4..8] == b"ftyp" {
-        let brand = &b[8..12];
-        if matches!(
-            brand,
-            b"M4A " | b"M4B " | b"M4P " | b"f4a " | b"avif" | b"avis" | b"heic" | b"heix"
-                | b"hevc" | b"hevx" | b"heim" | b"heis" | b"mif1" | b"msf1"
-        ) {
-            return false;
-        }
-        return true;
-    }
-    if b.len() >= 4 && b[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
-        return true;
-    }
-    b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"AVI "
+    if let Some(br) = ftyp_brand(b) { return !FTYP_IMAGE_BRANDS.contains(&br) && !FTYP_AUDIO_BRANDS.contains(&br); }
+    b.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) || (b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"AVI ")
 }
 
 pub fn read_image_dimensions(path: &Path) -> (i32, i32) {
-    if let Ok((w, h)) = image::image_dimensions(path) {
-        if w > 0 && h > 0 {
-            return (w as i32, h as i32);
-        }
-    }
-    (0, 0)
+    match image::image_dimensions(path) { Ok((w, h)) if w > 0 && h > 0 => (w as i32, h as i32), _ => (0, 0) }
 }
 
-pub fn probe_or_fallback(path: &Path, ffprobe_path: Option<&Path>) -> MediaInfo {
-    probe_or_fallback_cancellable(path, ffprobe_path, None)
+pub fn probe_or_fallback_cancellable(path: &Path, ffprobe_path: Option<&Path>, cancel: Option<&AtomicBool>) -> MediaInfo {
+    probe_media_full_cancellable(path, ffprobe_path, cancel).0
 }
 
-pub fn probe_or_fallback_cancellable(
-    path: &Path,
-    ffprobe_path: Option<&Path>,
-    cancel: Option<&AtomicBool>,
-) -> MediaInfo {
-    let file_size = fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+/// Single-pass media probe returning `(MediaInfo, Option<has_audio>)`.
+/// `has_audio` is `None` when unknown (e.g. non-MP4 video without `ffprobe`), preventing cache poisoning.
+pub fn probe_media_full_cancellable(path: &Path, ffprobe_path: Option<&Path>, cancel: Option<&AtomicBool>) -> (MediaInfo, Option<bool>) {
+    let file_size = fs::metadata(path).map_or(0, |m| m.len() as i64);
     if detect_media_type(path) == Some("image") {
         let (width, height) = read_image_dimensions(path);
-        return MediaInfo {
-            width,
-            height,
-            duration_seconds: None,
-            file_size,
-        };
+        return (MediaInfo { width, height, duration_seconds: None, file_size }, None);
     }
-
-    if let Some((w, h, dur)) = probe_mp4_header(path) {
-        if w > 0 && h > 0 {
-            return MediaInfo {
-                width: w,
-                height: h,
-                duration_seconds: dur,
-                file_size,
-            };
-        }
+    let mp4_fallback = probe_mp4_metadata(path).map(|mp4| {
+        let audio = if mp4.saw_audio { Some(true) } else if mp4.saw_video { Some(false) } else { None };
+        (MediaInfo { width: mp4.width, height: mp4.height, duration_seconds: mp4.duration, file_size }, audio)
+    });
+    if let Some((ref info, audio)) = mp4_fallback && info.width > 0 && info.height > 0 && (info.duration_seconds.is_some() || ffprobe_path.is_none()) {
+        return (info.clone(), audio);
     }
-
-    if let Some(ffprobe) = ffprobe_path {
-        if let Some(info) = probe_with_ffprobe(ffprobe, path, file_size, cancel) {
-            return info;
-        }
+    if let Some(ffprobe) = ffprobe_path && let Some((info, ff_audio)) = probe_with_ffprobe(ffprobe, path, file_size, cancel) {
+        return (info, ff_audio.or_else(|| mp4_fallback.and_then(|(_, a)| a)));
     }
-
-    MediaInfo {
-        width: 0,
-        height: 0,
-        duration_seconds: None,
-        file_size,
+    if let Some((info, audio)) = mp4_fallback && info.width > 0 && info.height > 0 {
+        return (info, audio);
     }
+    (MediaInfo { width: 0, height: 0, duration_seconds: None, file_size }, None)
 }
 
-fn probe_with_ffprobe(
-    ffprobe: &Path,
-    path: &Path,
-    file_size: i64,
-    cancel: Option<&AtomicBool>,
-) -> Option<MediaInfo> {
-    let mut args = os_args([
-        "-v",
-        "quiet",
-        "-print_format",
-        "json",
-        "-show_streams",
-        "-show_format",
-    ]);
+fn probe_with_ffprobe(ffprobe: &Path, path: &Path, file_size: i64, cancel: Option<&AtomicBool>) -> Option<(MediaInfo, Option<bool>)> {
+    let mut args = os_args(["-v", "quiet", "-print_format", "json", "-show_streams", "-show_format"]);
     args.push(path.as_os_str().to_os_string());
     let output = run_output(ffprobe, &args, None, Duration::from_secs(10), cancel).ok()?;
-    if !output.status.success() {
-        return None;
-    }
+    if !output.status.success() { return None; }
     let v: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    let mut width = 0i32;
-    let mut height = 0i32;
-    let mut duration: Option<f64> = None;
-
+    let (mut width, mut height, mut duration, mut has_audio) = (0i32, 0i32, None::<f64>, false);
     if let Some(streams) = v.get("streams").and_then(|s| s.as_array()) {
         for s in streams {
-            if s.get("codec_type").and_then(|t| t.as_str()) == Some("video") {
-                width = s.get("width").and_then(|n| n.as_i64()).unwrap_or(0) as i32;
-                height = s.get("height").and_then(|n| n.as_i64()).unwrap_or(0) as i32;
-                if let Some(d_str) = s.get("duration").and_then(|d| d.as_str()) {
-                    duration = d_str.parse::<f64>().ok();
+            match s.get("codec_type").and_then(|t| t.as_str()) {
+                Some("video") if width == 0 => {
+                    width = s.get("width").and_then(|n| n.as_i64()).unwrap_or(0) as i32;
+                    height = s.get("height").and_then(|n| n.as_i64()).unwrap_or(0) as i32;
+                    duration = s.get("duration").and_then(|d| d.as_str()).and_then(|d| d.parse().ok());
                 }
-                break;
+                Some("audio") => has_audio = true,
+                _ => {}
             }
         }
     }
     if duration.is_none() {
-        if let Some(d_str) = v
-            .get("format")
-            .and_then(|f| f.get("duration"))
-            .and_then(|d| d.as_str())
-        {
-            duration = d_str.parse::<f64>().ok();
-        }
+        duration = v.get("format").and_then(|f| f.get("duration")).and_then(|d| d.as_str()).and_then(|d| d.parse().ok());
     }
-    Some(MediaInfo {
-        width,
-        height,
-        duration_seconds: duration.filter(|&d| d > 0.0),
-        file_size,
-    })
+    Some((MediaInfo { width, height, duration_seconds: duration.filter(|&d| d > 0.0), file_size }, Some(has_audio)))
 }
 
-/// Pure-Rust ISO BMFF / MP4 metadata parser (extracts pixel dimensions and duration without ffprobe).
-fn probe_mp4_header(path: &Path) -> Option<(i32, i32, Option<f64>)> {
+#[inline]
+fn be_u32(b: &[u8], off: usize) -> u32 { u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]) }
+
+fn probe_mp4_metadata(path: &Path) -> Option<Mp4Meta> {
     let mut file = File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
-    parse_mp4_boxes(&mut file, 0, file_len, 0)
+    let mut out = Mp4Meta::default();
+    parse_mp4_boxes_into(&mut file, 0, file_len, 0, &mut out)?;
+    (out.width > 0 || out.duration.is_some() || out.saw_video || out.saw_audio).then_some(out)
 }
 
-fn parse_mp4_boxes(
-    file: &mut File,
-    start: u64,
-    end: u64,
-    depth: u32,
-) -> Option<(i32, i32, Option<f64>)> {
-    use std::io::{Seek, SeekFrom};
-    if depth > 4 || start >= end {
-        return None;
-    }
-    let mut pos = start;
-    let mut width = 0i32;
-    let mut height = 0i32;
-    let mut duration: Option<f64> = None;
-
-    const MAX_BOXES: usize = 8192;
-    let mut box_count = 0usize;
-    while pos + 8 <= end && box_count < MAX_BOXES {
+/// Single-pass ISO BMFF box parser collecting dimensions (with tkhd rotation), duration, and `hdlr` streams.
+fn parse_mp4_boxes_into(file: &mut File, start: u64, end: u64, depth: u32, out: &mut Mp4Meta) -> Option<()> {
+    if depth > 5 || start >= end { return Some(()); }
+    let (mut pos, mut box_count) = (start, 0usize);
+    while pos + 8 <= end && box_count < 8192 {
         box_count += 1;
         file.seek(SeekFrom::Start(pos)).ok()?;
         let mut hdr = [0u8; 8];
-        if file.read_exact(&mut hdr).is_err() {
-            break;
-        }
-        let size32 = u32::from_be_bytes(hdr[0..4].try_into().ok()?);
-        let box_type = &hdr[4..8];
-        let (box_size, header_len) = if size32 == 1 {
-            if pos + 16 > end {
-                break;
+        if file.read_exact(&mut hdr).is_err() { break; }
+        let (box_size, header_len) = match be_u32(&hdr, 0) {
+            1 => {
+                if pos + 16 > end { break; }
+                let mut ext = [0u8; 8];
+                file.read_exact(&mut ext).ok()?;
+                (u64::from_be_bytes(ext), 16u64)
             }
-            let mut ext = [0u8; 8];
-            file.read_exact(&mut ext).ok()?;
-            (u64::from_be_bytes(ext), 16u64)
-        } else if size32 == 0 {
-            (end - pos, 8u64)
-        } else {
-            (size32 as u64, 8u64)
+            0 => (end - pos, 8u64),
+            n => (n as u64, 8u64),
         };
-        let Some(body_end) = pos.checked_add(box_size) else {
-            break;
-        };
-        if box_size < header_len || body_end <= pos || body_end > end {
-            break;
-        }
-        let body_start = pos + header_len;
+        let Some(body_end) = pos.checked_add(box_size) else { break };
+        if box_size < header_len || body_end <= pos || body_end > end { break; }
+        let (body_start, body_len) = (pos + header_len, body_end - (pos + header_len));
 
-        if box_type == b"moov" {
-            let res = parse_mp4_boxes(file, body_start, body_end, depth + 1);
-            if let Some((w, h, d)) = res {
-                if w > 0 && h > 0 {
-                    width = w;
-                    height = h;
-                }
-                if d.is_some() {
-                    duration = d;
-                }
-                if width > 0 && duration.is_some() {
-                    return Some((width, height, duration));
-                }
-            }
-        } else if box_type == b"trak" {
-            if let Some((w, h, d)) = parse_mp4_boxes(file, body_start, body_end, depth + 1) {
-                if w > width || (w > 0 && h > 0 && width == 0) {
-                    width = w;
-                    height = h;
-                }
-                if duration.is_none() {
-                    duration = d;
+        match &hdr[4..8] {
+            b"moov" | b"trak" | b"mdia" => { let _ = parse_mp4_boxes_into(file, body_start, body_end, depth + 1, out); }
+            b"mvhd" if body_len >= 20 && out.duration.is_none() => {
+                let mut buf = [0u8; 32];
+                let n = (body_len as usize).min(buf.len());
+                if file.seek(SeekFrom::Start(body_start)).is_ok() && file.read_exact(&mut buf[..n]).is_ok() {
+                    let dur = match buf[0] {
+                        0 if n >= 20 => { let (ts, d) = (be_u32(&buf, 12), be_u32(&buf, 16)); (ts > 0 && d > 0).then(|| d as f64 / ts as f64) }
+                        1 if n >= 32 => {
+                            let ts = be_u32(&buf, 20);
+                            let d = u64::from_be_bytes(buf[24..32].try_into().unwrap_or([0; 8]));
+                            (ts > 0 && d > 0).then(|| d as f64 / ts as f64)
+                        }
+                        _ => None,
+                    };
+                    if dur.is_some() { out.duration = dur; }
                 }
             }
-        } else if box_type == b"mvhd" && (body_end - body_start) >= 24 {
-            let mut buf = vec![0u8; (body_end - body_start).min(64) as usize];
-            file.seek(SeekFrom::Start(body_start)).ok()?;
-            if file.read_exact(&mut buf).is_ok() {
-                let version = buf[0];
-                if version == 0 && buf.len() >= 20 {
-                    let timescale = u32::from_be_bytes(buf[12..16].try_into().ok()?);
-                    let dur_units = u32::from_be_bytes(buf[16..20].try_into().ok()?);
-                    if timescale > 0 && dur_units > 0 {
-                        duration = Some(dur_units as f64 / timescale as f64);
-                    }
-                } else if version == 1 && buf.len() >= 32 {
-                    let timescale = u32::from_be_bytes(buf[20..24].try_into().ok()?);
-                    let dur_units = u64::from_be_bytes(buf[24..32].try_into().ok()?);
-                    if timescale > 0 && dur_units > 0 {
-                        duration = Some(dur_units as f64 / timescale as f64);
+            b"tkhd" if body_len >= 84 => {
+                let mut buf = [0u8; 104];
+                let n = (body_len as usize).min(buf.len());
+                if file.seek(SeekFrom::Start(body_start)).is_ok() && file.read_exact(&mut buf[..n]).is_ok() {
+                    let (mat_off, dim_off) = if buf[0] == 1 { (52, 88) } else { (40, 76) };
+                    if n >= dim_off + 8 {
+                        let (mut w, mut h) = ((be_u32(&buf, dim_off) >> 16) as i32, (be_u32(&buf, dim_off + 4) >> 16) as i32);
+                        // Respect 90/270 degree display matrix rotation (a == 0, d == 0, b != 0, c != 0).
+                        if n >= mat_off + 20
+                            && be_u32(&buf, mat_off) == 0 && be_u32(&buf, mat_off + 16) == 0
+                            && be_u32(&buf, mat_off + 4) != 0 && be_u32(&buf, mat_off + 12) != 0
+                        {
+                            std::mem::swap(&mut w, &mut h);
+                        }
+                        if w > 0 && h > 0 && (w > out.width || out.width == 0) { (out.width, out.height) = (w, h); }
                     }
                 }
             }
-        } else if box_type == b"tkhd" && (body_end - body_start) >= 84 {
-            let mut buf = vec![0u8; (body_end - body_start).min(104) as usize];
-            file.seek(SeekFrom::Start(body_start)).ok()?;
-            if file.read_exact(&mut buf).is_ok() {
-                let version = buf[0];
-                let off = if version == 1 { 88 } else { 76 };
-                if buf.len() >= off + 8 {
-                    let w_fixed = u32::from_be_bytes(buf[off..off + 4].try_into().ok()?);
-                    let h_fixed = u32::from_be_bytes(buf[off + 4..off + 8].try_into().ok()?);
-                    let w_px = (w_fixed >> 16) as i32;
-                    let h_px = (h_fixed >> 16) as i32;
-                    if w_px > 0 && h_px > 0 {
-                        width = w_px;
-                        height = h_px;
-                    }
+            b"hdlr" if body_len >= 12 => {
+                let mut hdlr = [0u8; 12];
+                if file.seek(SeekFrom::Start(body_start)).is_ok() && file.read_exact(&mut hdlr).is_ok() {
+                    match &hdlr[8..12] { b"soun" => out.saw_audio = true, b"vide" => out.saw_video = true, _ => {} }
                 }
             }
-        }
-
-        pos = body_end;
-    }
-
-    if width > 0 || duration.is_some() {
-        Some((width, height, duration))
-    } else {
-        None
-    }
-}
-
-fn scan_mp4_audio_handlers(
-    file: &mut File,
-    start: u64,
-    end: u64,
-    depth: u32,
-    saw_video: &mut bool,
-    saw_audio: &mut bool,
-) -> Option<()> {
-    use std::io::{Seek, SeekFrom};
-    if depth > 5 || start >= end || *saw_audio {
-        return Some(());
-    }
-    let mut pos = start;
-    const MAX_BOXES: usize = 8192;
-    let mut box_count = 0usize;
-    while pos + 8 <= end && box_count < MAX_BOXES && !*saw_audio {
-        box_count += 1;
-        file.seek(SeekFrom::Start(pos)).ok()?;
-        let mut hdr = [0u8; 8];
-        if file.read_exact(&mut hdr).is_err() {
-            break;
-        }
-        let size32 = u32::from_be_bytes(hdr[0..4].try_into().ok()?);
-        let box_type = &hdr[4..8];
-        let (box_size, header_len) = if size32 == 1 {
-            if pos + 16 > end {
-                break;
-            }
-            let mut ext = [0u8; 8];
-            file.read_exact(&mut ext).ok()?;
-            (u64::from_be_bytes(ext), 16u64)
-        } else if size32 == 0 {
-            (end - pos, 8u64)
-        } else {
-            (size32 as u64, 8u64)
-        };
-        let Some(body_end) = pos.checked_add(box_size) else {
-            break;
-        };
-        if box_size < header_len || body_end <= pos || body_end > end {
-            break;
-        }
-        let body_start = pos + header_len;
-        if matches!(box_type, b"moov" | b"trak" | b"mdia") {
-            let _ = scan_mp4_audio_handlers(
-                file,
-                body_start,
-                body_end,
-                depth + 1,
-                saw_video,
-                saw_audio,
-            );
-        } else if box_type == b"hdlr" && (body_end - body_start) >= 12 {
-            let mut hdlr = [0u8; 12];
-            file.seek(SeekFrom::Start(body_start)).ok()?;
-            if file.read_exact(&mut hdlr).is_ok() {
-                let handler_type = &hdlr[8..12];
-                if handler_type == b"soun" {
-                    *saw_audio = true;
-                    return Some(());
-                } else if handler_type == b"vide" {
-                    *saw_video = true;
-                }
-            }
+            _ => {}
         }
         pos = body_end;
     }
     Some(())
 }
 
-fn probe_mp4_audio_box(path: &Path) -> Option<bool> {
-    let mut file = File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
-    let mut saw_video = false;
-    let mut saw_audio = false;
-    scan_mp4_audio_handlers(&mut file, 0, file_len, 0, &mut saw_video, &mut saw_audio)?;
-    if saw_audio {
-        Some(true)
-    } else if saw_video {
-        Some(false)
-    } else {
-        None
+pub fn video_has_audio_stream_opt_cancellable(path: &Path, ffprobe_path: Option<&Path>, cancel: Option<&AtomicBool>) -> Option<bool> {
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+    if matches!(ext.as_str(), "mp4" | "m4v" | "mov") && let Some(mp4) = probe_mp4_metadata(path) {
+        if mp4.saw_audio { return Some(true); }
+        if mp4.saw_video { return Some(false); }
     }
-}
-
-pub fn video_has_audio_stream_cancellable(
-    path: &Path,
-    ffprobe_path: Option<&Path>,
-    cancel: Option<&AtomicBool>,
-) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
-        if let Some(has_audio) = probe_mp4_audio_box(path) {
-            return has_audio;
-        }
-    }
-    if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
-        return false;
-    }
-    let owned_probe = ffprobe_path
-        .map(PathBuf::from)
-        .or_else(|| find_executable("ffprobe.exe"));
-    let Some(ffprobe) = owned_probe else {
-        return false;
-    };
-    let mut args = os_args([
-        "-v",
-        "quiet",
-        "-select_streams",
-        "a:0",
-        "-show_entries",
-        "stream=codec_type",
-        "-of",
-        "csv=p=0",
-    ]);
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) { return None; }
+    let owned_probe = ffprobe_path.map(PathBuf::from).or_else(|| find_executable("ffprobe.exe"))?;
+    let mut args = os_args(["-v", "quiet", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0"]);
     args.push(path.as_os_str().to_os_string());
-    let Ok(out) = run_output(&ffprobe, &args, None, Duration::from_secs(6), cancel) else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .any(|line| line.trim().eq_ignore_ascii_case("audio"))
+    let out = run_output(&owned_probe, &args, None, Duration::from_secs(6), cancel).ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).lines().any(|l| l.trim().eq_ignore_ascii_case("audio")))
 }
 
 #[cfg(test)]
 pub fn video_has_audio_stream(path: &Path, ffprobe_path: Option<&Path>) -> bool {
-    video_has_audio_stream_cancellable(path, ffprobe_path, None)
+    video_has_audio_stream_opt_cancellable(path, ffprobe_path, None).unwrap_or(false)
 }
 
 pub fn sanitize_cache_key(key: &str) -> String {
-    key.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    key.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).collect()
 }
 
 fn make_unique_temp_path(dir: &Path, ext: &str) -> PathBuf {
     let seq = TMP_MEDIA_SEQ.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(
-        ".tmp-{}-{}-{}.{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-        seq,
-        ext
-    ))
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    dir.join(format!(".tmp-{}-{nanos}-{seq}.{ext}", std::process::id()))
 }
 
 fn is_cache_fresh(src_meta: &fs::Metadata, dest: &Path) -> bool {
-    let Ok(dst_meta) = fs::metadata(dest) else {
-        return false;
-    };
-    if dst_meta.len() == 0 {
-        return false;
-    }
-    match (src_meta.modified(), dst_meta.modified()) {
-        (Ok(sm), Ok(dm)) => dm >= sm,
-        _ => true,
-    }
+    let Ok(dst_meta) = fs::metadata(dest) else { return false };
+    dst_meta.len() > 0 && match (src_meta.modified(), dst_meta.modified()) { (Ok(sm), Ok(dm)) => dm >= sm, _ => true }
 }
 
-fn finalize_temp_cache_file(
-    tmp: &Path,
-    dest: &Path,
-    src_mtime: Option<std::time::SystemTime>,
-) -> Option<String> {
-    if !fs::metadata(tmp).map(|m| m.len() > 0).unwrap_or(false) {
+fn finalize_temp_cache_file(tmp: &Path, dest: &Path, src_mtime: Option<SystemTime>) -> Option<String> {
+    if !fs::metadata(tmp).is_ok_and(|m| m.len() > 0) {
         let _ = fs::remove_file(tmp);
         return None;
     }
-    let renamed = fs::rename(tmp, dest)
-        .or_else(|_| {
-            let _ = fs::remove_file(dest);
-            fs::rename(tmp, dest)
-        })
-        .is_ok();
-    if renamed {
-        if let Some(mt) = src_mtime {
-            if let Ok(sf) = fs::OpenOptions::new().write(true).open(dest) {
-                let _ = sf.set_modified(mt);
-            }
+    let src_w: Vec<u16> = OsStr::new(tmp).encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = OsStr::new(dest).encode_wide().chain(Some(0)).collect();
+    // SAFETY: both pointers are NUL-terminated UTF-16 slices live for the call.
+    let moved = unsafe { MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), MOVEFILE_REPLACE_EXISTING) }.is_ok()
+        || fs::rename(tmp, dest).is_ok();
+    if moved {
+        if let Some(mt) = src_mtime && let Ok(sf) = fs::OpenOptions::new().write(true).open(dest) {
+            let _ = sf.set_modified(mt);
         }
     } else {
         let _ = fs::remove_file(tmp);
     }
-    if dest.is_file() {
-        Some(clean_path_str(dest))
-    } else {
-        None
-    }
+    dest.is_file().then(|| clean_path_str(dest))
 }
 
-fn encode_rust_cover_thumbnail(source_path: &Path, tmp: &Path) -> Option<()> {
-    let reader = ImageReader::open(source_path).ok()?.with_guessed_format().ok()?;
-    let mut decoder = reader.into_decoder().ok()?;
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = DynamicImage::from_decoder(decoder).ok()?;
-    img.apply_orientation(orientation);
-
-    let orig_w = img.width();
-    let orig_h = img.height();
-    if orig_w == 0 || orig_h == 0 {
-        return None;
-    }
-
-    let resized = if orig_w > MAX_THUMB_EDGE * 2 || orig_h > MAX_THUMB_EDGE * 2 {
-        let mid = img.resize(MAX_THUMB_EDGE * 2, MAX_THUMB_EDGE * 2, FilterType::Triangle);
-        mid.resize(MAX_THUMB_EDGE, MAX_THUMB_EDGE, FilterType::CatmullRom)
-    } else if orig_w > MAX_THUMB_EDGE || orig_h > MAX_THUMB_EDGE {
+fn encode_rust_cover_thumbnail(source_path: &Path, tmp: &Path) -> Option<DynamicImage> {
+    let img = load_oriented_image(source_path).ok()?;
+    let (ow, oh) = (img.width(), img.height());
+    if ow == 0 || oh == 0 { return None; }
+    let resized = if ow > MAX_THUMB_EDGE * 2 || oh > MAX_THUMB_EDGE * 2 {
+        img.resize(MAX_THUMB_EDGE * 2, MAX_THUMB_EDGE * 2, FilterType::Triangle).resize(MAX_THUMB_EDGE, MAX_THUMB_EDGE, FilterType::CatmullRom)
+    } else if ow > MAX_THUMB_EDGE || oh > MAX_THUMB_EDGE {
         img.resize(MAX_THUMB_EDGE, MAX_THUMB_EDGE, FilterType::CatmullRom)
     } else {
         img
     };
-    let out_w = resized.width().max(1);
-    let out_h = resized.height().max(1);
-    let rgba = resized.to_rgba8();
-
-    // Composite alpha onto dark charcoal (#18181B) matching WIC NativeMediaInspector
-    let mut rgb = Vec::with_capacity((out_w as usize) * (out_h as usize) * 3);
-    for px in rgba.pixels() {
-        let [r, g, b, a] = px.0;
-        if a == 255 {
-            rgb.extend_from_slice(&[r, g, b]);
-        } else {
-            let a16 = a as u16;
-            let inv = 255 - a16;
-            rgb.push(((r as u16 * a16 + 24 * inv + 127) / 255) as u8);
-            rgb.push(((g as u16 * a16 + 24 * inv + 127) / 255) as u8);
-            rgb.push(((b as u16 * a16 + 27 * inv + 127) / 255) as u8);
+    let (w, h) = (resized.width().max(1), resized.height().max(1));
+    let mut enc = JpegEncoder::new_with_quality(BufWriter::new(File::create(tmp).ok()?), 86);
+    if let DynamicImage::ImageRgb8(ref rgb) = resized {
+        enc.encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8).ok()?;
+    } else {
+        let rgba = resized.to_rgba8();
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        for px in rgba.pixels() {
+            let [r, g, b, a] = px.0;
+            if a == 255 {
+                rgb.extend_from_slice(&[r, g, b]);
+            } else {
+                let (a16, inv) = (a as u16, 255 - a as u16);
+                rgb.extend_from_slice(&[
+                    ((r as u16 * a16 + 24 * inv + 127) / 255) as u8,
+                    ((g as u16 * a16 + 24 * inv + 127) / 255) as u8,
+                    ((b as u16 * a16 + 27 * inv + 127) / 255) as u8,
+                ]);
+            }
         }
+        enc.encode(&rgb, w, h, ExtendedColorType::Rgb8).ok()?;
     }
-
-    let out_file = File::create(tmp).ok()?;
-    let writer = BufWriter::new(out_file);
-    let mut encoder = JpegEncoder::new_with_quality(writer, 86);
-    encoder
-        .encode(&rgb, out_w, out_h, ExtendedColorType::Rgb8)
-        .ok()
+    Some(resized)
 }
 
 fn clip_encode_sema() -> &'static (Mutex<usize>, Condvar) {
@@ -733,179 +404,109 @@ fn clip_encode_sema() -> &'static (Mutex<usize>, Condvar) {
     SEMA.get_or_init(|| (Mutex::new(0), Condvar::new()))
 }
 
+fn existing_cache_file(source_path: &Path, sub: &str, cache_key: &str, suffix: &str) -> Option<String> {
+    let dest = cache_root().join(sub).join(format!("{}{suffix}", sanitize_cache_key(cache_key)));
+    is_cache_fresh(&fs::metadata(source_path).ok()?, &dest).then(|| clean_path_str(&dest))
+}
+
 pub fn existing_image_thumbnail_path(source_path: &Path, cache_key: &str) -> Option<String> {
-    let dest = cache_root()
-        .join("video-previews")
-        .join(format!("{}-img-thumb-v3.jpg", sanitize_cache_key(cache_key)));
-    let src_meta = fs::metadata(source_path).ok()?;
-    if is_cache_fresh(&src_meta, &dest) {
-        Some(clean_path_str(&dest))
-    } else {
-        None
-    }
+    existing_cache_file(source_path, "video-previews", cache_key, "-img-thumb-v3.jpg")
 }
-
 pub fn existing_video_preview_path(source_path: &Path, cache_key: &str) -> Option<String> {
-    let dest = cache_root()
-        .join("video-previews")
-        .join(format!("{}-aspect-v4.jpg", sanitize_cache_key(cache_key)));
-    let src_meta = fs::metadata(source_path).ok()?;
-    if is_cache_fresh(&src_meta, &dest) {
-        Some(clean_path_str(&dest))
-    } else {
-        None
-    }
+    existing_cache_file(source_path, "video-previews", cache_key, "-aspect-v4.jpg")
 }
-
 pub fn existing_video_preview_clip_path(source_path: &Path, cache_key: &str) -> Option<String> {
-    let dest = cache_root()
-        .join("video-clips")
-        .join(format!("{}-aspect-v2.mp4", sanitize_cache_key(cache_key)));
-    let src_meta = fs::metadata(source_path).ok()?;
-    if is_cache_fresh(&src_meta, &dest) {
-        Some(clean_path_str(&dest))
-    } else {
-        None
-    }
+    existing_cache_file(source_path, "video-clips", cache_key, "-aspect-v2.mp4")
 }
 
-pub fn create_image_thumbnail_cancellable(
-    source_path: &Path,
-    cache_key: &str,
-    ffmpeg_path: Option<&Path>,
-    cancel: Option<&AtomicBool>,
-) -> Option<String> {
+struct FfmpegJob<'a> {
+    ffmpeg: &'a Path,
+    source_path: &'a Path,
+    seek: Option<&'a str>,
+    extra_args: &'a [&'a str],
+    tmp: &'a Path,
+    timeout: Duration,
+    cancel: Option<&'a AtomicBool>,
+}
+
+fn run_ffmpeg_media_job(job: &FfmpegJob<'_>, use_hw_decode: bool) -> bool {
+    let mut args = vec![OsString::from("-y")];
+    if use_hw_decode { args.extend(os_args(["-hwaccel", "auto"])); }
+    if let Some(s) = job.seek { args.extend([OsString::from("-ss"), OsString::from(s)]); }
+    args.extend([OsString::from("-i"), job.source_path.as_os_str().to_os_string()]);
+    args.extend(os_args(job.extra_args.iter().copied()));
+    args.push(job.tmp.as_os_str().to_os_string());
+    let ok = run_status(job.ffmpeg, &args, None, job.timeout, job.cancel).unwrap_or(false)
+        && fs::metadata(job.tmp).is_ok_and(|m| m.len() > 0);
+    if !ok { let _ = fs::remove_file(job.tmp); }
+    ok
+}
+
+fn run_ffmpeg_with_fallback(job: &FfmpegJob<'_>, use_hw_decode: bool) -> bool {
+    !job.cancel.is_some_and(|c| c.load(Ordering::SeqCst))
+        && ((use_hw_decode && run_ffmpeg_media_job(job, true))
+            || (!job.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) && run_ffmpeg_media_job(job, false)))
+}
+
+/// Generates or reuses image cover thumbnail, returning the in-memory resized `DynamicImage` when freshly decoded
+/// so callers (`scanner.rs`) can compute color bucket & visual fingerprint without a 2nd disk decode.
+pub fn create_image_thumbnail_with_image_cancellable(
+    source_path: &Path, cache_key: &str, ffmpeg_path: Option<&Path>, cancel: Option<&AtomicBool>,
+) -> Option<(String, Option<DynamicImage>)> {
     let thumb_dir = cache_root().join("video-previews");
     fs::create_dir_all(&thumb_dir).ok()?;
-    let safe_key = sanitize_cache_key(cache_key);
-    let dest = thumb_dir.join(format!("{safe_key}-img-thumb-v3.jpg"));
-
+    let dest = thumb_dir.join(format!("{}-img-thumb-v3.jpg", sanitize_cache_key(cache_key)));
     let src_meta = fs::metadata(source_path).ok()?;
-    if is_cache_fresh(&src_meta, &dest) {
-        return Some(clean_path_str(&dest));
-    }
-
+    if is_cache_fresh(&src_meta, &dest) { return Some((clean_path_str(&dest), None)); }
     let src_mtime = src_meta.modified().ok();
     let tmp = make_unique_temp_path(&thumb_dir, "jpg");
-    if encode_rust_cover_thumbnail(source_path, &tmp).is_some() {
-        if let Some(done) = finalize_temp_cache_file(&tmp, &dest, src_mtime) {
-            return Some(done);
-        }
+    if let Some(resized) = encode_rust_cover_thumbnail(source_path, &tmp) && let Some(done) = finalize_temp_cache_file(&tmp, &dest, src_mtime) {
+        return Some((done, Some(resized)));
     }
     let _ = fs::remove_file(&tmp);
-
     let ffmpeg = ffmpeg_path?;
     let tmp_ff = make_unique_temp_path(&thumb_dir, "jpg");
-    let mut args = vec![OsString::from("-y"), OsString::from("-i"), source_path.as_os_str().to_os_string()];
-    args.extend(os_args([
-        "-frames:v",
-        "1",
-        "-vf",
-        "scale='min(800,iw)':'min(800,ih)':force_original_aspect_ratio=decrease:flags=bicubic",
-        "-q:v",
-        "4",
-    ]));
-    args.push(tmp_ff.as_os_str().to_os_string());
-    let ok = run_status(ffmpeg, &args, None, Duration::from_secs(20), cancel).unwrap_or(false);
-    if ok {
-        if let Some(done) = finalize_temp_cache_file(&tmp_ff, &dest, src_mtime) {
-            return Some(done);
-        }
+    let job = FfmpegJob { ffmpeg, source_path, seek: None, extra_args: THUMB_FFMPEG_ARGS, tmp: &tmp_ff, timeout: Duration::from_secs(20), cancel };
+    if run_ffmpeg_media_job(&job, false) && let Some(done) = finalize_temp_cache_file(&tmp_ff, &dest, src_mtime) {
+        return Some((done, None));
     }
     let _ = fs::remove_file(&tmp_ff);
     None
 }
 
-fn run_ffmpeg_preview_frame(
-    ffmpeg: &Path,
-    source_path: &Path,
-    seek: &str,
-    use_hw_decode: bool,
-    tmp: &Path,
-    cancel: Option<&AtomicBool>,
-) -> bool {
-    let mut args = vec![OsString::from("-y")];
-    if use_hw_decode {
-        args.extend(os_args(["-hwaccel", "auto"]));
-    }
-    args.push(OsString::from("-ss"));
-    args.push(OsString::from(seek));
-    args.push(OsString::from("-i"));
-    args.push(source_path.as_os_str().to_os_string());
-    args.extend(os_args([
-        "-frames:v",
-        "1",
-        "-vf",
-        "scale='min(800,iw)':'min(800,ih)':force_original_aspect_ratio=decrease:flags=bicubic",
-        "-q:v",
-        "4",
-    ]));
-    args.push(tmp.as_os_str().to_os_string());
-    let ok = run_status(ffmpeg, &args, None, Duration::from_secs(25), cancel).unwrap_or(false);
-    if !ok {
-        let _ = fs::remove_file(tmp);
-        return false;
-    }
-    fs::metadata(tmp).map(|m| m.len() > 0).unwrap_or(false)
-}
-
 pub fn try_create_video_preview_cancellable(
-    source_path: &Path,
-    cache_key: &str,
-    ffmpeg_path: Option<&Path>,
-    use_hw_decode: bool,
-    cancel: Option<&AtomicBool>,
+    source_path: &Path, cache_key: &str, ffmpeg_path: Option<&Path>, use_hw_decode: bool, cancel: Option<&AtomicBool>,
 ) -> Option<String> {
     let preview_dir = cache_root().join("video-previews");
-    let safe_key = sanitize_cache_key(cache_key);
-    let dest = preview_dir.join(format!("{safe_key}-aspect-v4.jpg"));
+    let dest = preview_dir.join(format!("{}-aspect-v4.jpg", sanitize_cache_key(cache_key)));
     let src_meta = fs::metadata(source_path).ok()?;
-    if is_cache_fresh(&src_meta, &dest) {
-        return Some(clean_path_str(&dest));
-    }
-
+    if is_cache_fresh(&src_meta, &dest) { return Some(clean_path_str(&dest)); }
     let ffmpeg = ffmpeg_path?;
     fs::create_dir_all(&preview_dir).ok()?;
     let tmp = make_unique_temp_path(&preview_dir, "jpg");
-    let ok = ["0", "1"].iter().any(|seek| {
-        if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
-            return false;
-        }
-        if use_hw_decode && run_ffmpeg_preview_frame(ffmpeg, source_path, seek, true, &tmp, cancel)
-        {
-            return true;
-        }
-        if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
-            return false;
-        }
-        run_ffmpeg_preview_frame(ffmpeg, source_path, seek, false, &tmp, cancel)
+    let ok = ["0", "1"].iter().any(|&seek| {
+        let job = FfmpegJob { ffmpeg, source_path, seek: Some(seek), extra_args: THUMB_FFMPEG_ARGS, tmp: &tmp, timeout: Duration::from_secs(25), cancel };
+        run_ffmpeg_with_fallback(&job, use_hw_decode)
     });
-    if ok {
-        finalize_temp_cache_file(&tmp, &dest, src_meta.modified().ok())
-    } else {
-        let _ = fs::remove_file(&tmp);
-        None
-    }
+    if ok { finalize_temp_cache_file(&tmp, &dest, src_meta.modified().ok()) } else { let _ = fs::remove_file(&tmp); None }
 }
 
-fn run_ffmpeg_preview_clip(
-    ffmpeg: &Path,
-    source_path: &Path,
-    use_hw_decode: bool,
-    tmp: &Path,
-    cancel: Option<&AtomicBool>,
-) -> bool {
+pub fn try_create_video_preview_clip_cancellable(
+    source_path: &Path, cache_key: &str, ffmpeg_path: Option<&Path>, use_hw_decode: bool, cancel: Option<&AtomicBool>,
+) -> Option<String> {
+    let clip_dir = cache_root().join("video-clips");
+    let dest = clip_dir.join(format!("{}-aspect-v2.mp4", sanitize_cache_key(cache_key)));
+    let src_meta = fs::metadata(source_path).ok()?;
+    if is_cache_fresh(&src_meta, &dest) { return Some(clean_path_str(&dest)); }
+    let ffmpeg = ffmpeg_path?;
+    fs::create_dir_all(&clip_dir).ok()?;
+
     let (mtx, cv) = clip_encode_sema();
     {
         let mut active = mtx.lock().unwrap_or_else(|e| e.into_inner());
         while *active >= 2 {
-            if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
-                return false;
-            }
-            active = cv
-                .wait_timeout(active, Duration::from_millis(200))
-                .map(|(g, _)| g)
-                .unwrap_or_else(|e| e.into_inner().0);
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) { return None; }
+            active = cv.wait_timeout(active, Duration::from_millis(200)).map(|(g, _)| g).unwrap_or_else(|e| e.into_inner().0);
         }
         *active += 1;
     }
@@ -920,63 +521,9 @@ fn run_ffmpeg_preview_clip(
     }
     let _slot = ClipSlotGuard;
 
-    let mut args = vec![OsString::from("-y")];
-    if use_hw_decode {
-        args.extend(os_args(["-hwaccel", "auto"]));
-    }
-    args.push(OsString::from("-i"));
-    args.push(source_path.as_os_str().to_os_string());
-    args.extend(os_args([
-        "-t",
-        "8",
-        "-an",
-        "-vf",
-        "scale='max(2,trunc(iw*min(1,min(640/iw,640/ih))/2)*2)':'max(2,trunc(ih*min(1,min(640/iw,640/ih))/2)*2)':flags=fast_bilinear,fps=24",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "superfast",
-        "-crf",
-        "25",
-        "-threads",
-        "2",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-    ]));
-    args.push(tmp.as_os_str().to_os_string());
-    let ok = run_status(ffmpeg, &args, None, Duration::from_secs(45), cancel).unwrap_or(false);
-    if !ok {
-        let _ = fs::remove_file(tmp);
-        return false;
-    }
-    fs::metadata(tmp).map(|m| m.len() > 0).unwrap_or(false)
-}
-
-pub fn try_create_video_preview_clip_cancellable(
-    source_path: &Path,
-    cache_key: &str,
-    ffmpeg_path: Option<&Path>,
-    use_hw_decode: bool,
-    cancel: Option<&AtomicBool>,
-) -> Option<String> {
-    let clip_dir = cache_root().join("video-clips");
-    let safe_key = sanitize_cache_key(cache_key);
-    let dest = clip_dir.join(format!("{safe_key}-aspect-v2.mp4"));
-    let src_meta = fs::metadata(source_path).ok()?;
-    if is_cache_fresh(&src_meta, &dest) {
-        return Some(clean_path_str(&dest));
-    }
-
-    let ffmpeg = ffmpeg_path?;
-    fs::create_dir_all(&clip_dir).ok()?;
     let tmp = make_unique_temp_path(&clip_dir, "mp4");
-    let ok = (use_hw_decode
-        && run_ffmpeg_preview_clip(ffmpeg, source_path, true, &tmp, cancel))
-        || (!cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false)
-            && run_ffmpeg_preview_clip(ffmpeg, source_path, false, &tmp, cancel));
-    if ok {
+    let job = FfmpegJob { ffmpeg, source_path, seek: None, extra_args: CLIP_FFMPEG_ARGS, tmp: &tmp, timeout: Duration::from_secs(45), cancel };
+    if run_ffmpeg_with_fallback(&job, use_hw_decode) {
         finalize_temp_cache_file(&tmp, &dest, src_meta.modified().ok())
     } else {
         let _ = fs::remove_file(&tmp);
@@ -985,33 +532,20 @@ pub fn try_create_video_preview_clip_cancellable(
 }
 
 pub fn pack_multi_size_ico_pure_rust(source_path: &Path, dest_ico: &Path) -> Result<(), String> {
-    let img = image::open(source_path).map_err(|e| format!("无法打开图标源图片：{e}"))?;
-    let sizes = [256u32, 128, 64, 48, 32, 16];
-    let mut frames = Vec::with_capacity(sizes.len());
-
-    for size in sizes {
-        let thumb = img
-            .resize(size, size, FilterType::Lanczos3)
-            .to_rgba8();
+    let img = load_oriented_image(source_path).map_err(|e| format!("无法打开图标源图片：{e}"))?;
+    let mut frames = Vec::with_capacity(6);
+    for size in [256u32, 128, 64, 48, 32, 16] {
+        let thumb = img.resize(size, size, FilterType::Lanczos3).to_rgba8();
         let mut canvas = image::RgbaImage::new(size, size);
-        let ox = (size - thumb.width()) / 2;
-        let oy = (size - thumb.height()) / 2;
-        image::imageops::overlay(&mut canvas, &thumb, ox as i64, oy as i64);
-
+        image::imageops::overlay(&mut canvas, &thumb, ((size - thumb.width()) / 2) as i64, ((size - thumb.height()) / 2) as i64);
         let mut png_bytes = Vec::new();
         PngEncoder::new(&mut png_bytes)
             .write_image(canvas.as_raw(), size, size, ColorType::Rgba8.into())
             .map_err(|e| format!("编码 ICO 帧失败：{e}"))?;
-        let ico_frame = IcoFrame::with_encoded(png_bytes, size, size, ExtendedColorType::Rgba8)
-            .map_err(|e| format!("打包 ICO 帧失败：{e}"))?;
-        frames.push(ico_frame);
+        frames.push(IcoFrame::with_encoded(png_bytes, size, size, ExtendedColorType::Rgba8).map_err(|e| format!("打包 ICO 帧失败：{e}"))?);
     }
-
-    if let Some(parent) = dest_ico.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("无法创建导出目录：{e}"))?;
-    }
-    let out_file = File::create(dest_ico).map_err(|e| format!("无法写入 .ico 文件：{e}"))?;
-    IcoEncoder::new(BufWriter::new(out_file))
+    if let Some(parent) = dest_ico.parent() { fs::create_dir_all(parent).map_err(|e| format!("无法创建导出目录：{e}"))?; }
+    IcoEncoder::new(BufWriter::new(File::create(dest_ico).map_err(|e| format!("无法写入 .ico 文件：{e}"))?))
         .encode_images(&frames)
         .map_err(|e| format!("写出 .ico 失败：{e}"))
 }
@@ -1020,187 +554,109 @@ pub fn pack_multi_size_ico_pure_rust(source_path: &Path, dest_ico: &Path) -> Res
 mod tests {
     use super::*;
 
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("wallpull_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     #[test]
     fn pure_rust_multi_size_ico_writes_valid_header() {
-        let dir = std::env::temp_dir().join(format!("wallpull_ico_{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("in.png");
-        let dst = dir.join("out.ico");
-        let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([124, 58, 237, 255]));
-        img.save(&src).unwrap();
-
+        let dir = temp_dir("ico");
+        let (src, dst) = (dir.join("in.png"), dir.join("out.ico"));
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([124, 58, 237, 255])).save(&src).unwrap();
         pack_multi_size_ico_pure_rust(&src, &dst).unwrap();
-        let ico_bytes = fs::read(&dst).unwrap();
-        assert_eq!(&ico_bytes[0..6], &[0, 0, 1, 0, 6, 0]);
+        assert_eq!(&fs::read(&dst).unwrap()[0..6], &[0, 0, 1, 0, 6, 0]);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn create_image_thumbnail_preserves_original_aspect_and_top_edge() {
-        let dir = std::env::temp_dir().join(format!("wallpull_thumb_aspect_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        // 1600x900 landscape with pure-red top band (head area) -> 800x450 with intact red top band
+        let dir = temp_dir("thumb_aspect");
         let mut wide = image::RgbImage::from_pixel(1600, 900, image::Rgb([0, 80, 200]));
-        for y in 0..40 {
-            for x in 0..1600 {
-                wide.put_pixel(x, y, image::Rgb([255, 0, 0]));
-            }
+        for y in 0..40 { for x in 0..1600 { wide.put_pixel(x, y, image::Rgb([255, 0, 0])); } }
+        let (ws, wo) = (dir.join("wide.png"), dir.join("wide_thumb.jpg"));
+        wide.save(&ws).unwrap();
+        assert!(encode_rust_cover_thumbnail(&ws, &wo).is_some());
+        let dec = image::open(&wo).unwrap().to_rgb8();
+        assert_eq!(dec.dimensions(), (800, 450));
+        assert!(dec.get_pixel(400, 10)[0] > 200 && dec.get_pixel(400, 10)[2] < 50);
+
+        for (name, w, h, ew, eh) in [("tall", 900, 1600, 450, 800), ("small", 640, 360, 640, 360)] {
+            let (s, o) = (dir.join(format!("{name}.png")), dir.join(format!("{name}_thumb.jpg")));
+            image::RgbImage::from_pixel(w, h, image::Rgb([40, 160, 80])).save(&s).unwrap();
+            assert!(encode_rust_cover_thumbnail(&s, &o).is_some());
+            assert_eq!(image::image_dimensions(&o).unwrap(), (ew, eh));
         }
-        let wide_src = dir.join("wide.png");
-        let wide_out = dir.join("wide_thumb.jpg");
-        wide.save(&wide_src).unwrap();
-        assert!(encode_rust_cover_thumbnail(&wide_src, &wide_out).is_some());
-        let wide_dec = image::open(&wide_out).unwrap().to_rgb8();
-        assert_eq!(wide_dec.dimensions(), (800, 450));
-        let top_px = wide_dec.get_pixel(400, 10);
-        assert!(top_px[0] > 200 && top_px[2] < 50, "top edge must remain red, got {:?}", top_px);
-
-        // 900x1600 portrait -> 450x800
-        let tall = image::RgbImage::from_pixel(900, 1600, image::Rgb([40, 160, 80]));
-        let tall_src = dir.join("tall.png");
-        let tall_out = dir.join("tall_thumb.jpg");
-        tall.save(&tall_src).unwrap();
-        assert!(encode_rust_cover_thumbnail(&tall_src, &tall_out).is_some());
-        assert_eq!(image::image_dimensions(&tall_out).unwrap(), (450, 800));
-
-        // 640x360 smaller than max edge -> preserved at 640x360
-        let small = image::RgbImage::from_pixel(640, 360, image::Rgb([100, 100, 220]));
-        let small_src = dir.join("small.png");
-        let small_out = dir.join("small_thumb.jpg");
-        small.save(&small_src).unwrap();
-        assert!(encode_rust_cover_thumbnail(&small_src, &small_out).is_some());
-        assert_eq!(image::image_dimensions(&small_out).unwrap(), (640, 360));
-
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn parse_mp4_boxes_handles_wrapping_64bit_largesize_without_looping() {
-        let dir = std::env::temp_dir().join(format!("wallpull_mp4_wrap_{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("mp4_wrap");
         let bad_mp4 = dir.join("bad.mp4");
-        let mut buf = Vec::new();
-        // padding 100 bytes
-        buf.resize(100, 0u8);
-        // Box at offset 100: size32=1, type='free', largesize = u64::MAX - 99 -> wraps pos + box_size to 1
+        let mut buf = vec![0u8; 100];
         buf.extend_from_slice(&1u32.to_be_bytes());
         buf.extend_from_slice(b"free");
         buf.extend_from_slice(&(u64::MAX - 99).to_be_bytes());
         fs::write(&bad_mp4, &buf).unwrap();
-
         let mut f = File::open(&bad_mp4).unwrap();
         let len = f.metadata().unwrap().len();
-        assert!(parse_mp4_boxes(&mut f, 100, len, 0).is_none());
+        let mut out = Mp4Meta::default();
+        parse_mp4_boxes_into(&mut f, 100, len, 0, &mut out);
+        assert_eq!((out.width, out.height), (0, 0));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn mp4_hdlr_soun_box_detects_embedded_audio_stream() {
         fn wrap_box(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
-            let mut out = Vec::with_capacity(8 + body.len());
-            out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
-            out.extend_from_slice(tag);
-            out.extend_from_slice(body);
-            out
+            [((8 + body.len()) as u32).to_be_bytes().as_slice(), tag, body].concat()
         }
-        let dir = std::env::temp_dir().join(format!("wallpull_mp4_soun_{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-
-        let mut hdlr_vid = vec![0u8; 12];
-        hdlr_vid[8..12].copy_from_slice(b"vide");
-        let mdia_vid = wrap_box(b"mdia", &wrap_box(b"hdlr", &hdlr_vid));
-        let trak_vid = wrap_box(b"trak", &mdia_vid);
-
-        let mut hdlr_aud = vec![0u8; 12];
-        hdlr_aud[8..12].copy_from_slice(b"soun");
-        let mdia_aud = wrap_box(b"mdia", &wrap_box(b"hdlr", &hdlr_aud));
-        let trak_aud = wrap_box(b"trak", &mdia_aud);
-
-        let moov_silent = wrap_box(b"moov", &trak_vid);
-        let silent_mp4 = dir.join("silent.mp4");
-        fs::write(&silent_mp4, &moov_silent).unwrap();
-        assert!(!video_has_audio_stream(&silent_mp4, None));
-
-        let mut moov_body = Vec::new();
-        moov_body.extend_from_slice(&trak_vid);
-        moov_body.extend_from_slice(&trak_aud);
-        let moov_bgm = wrap_box(b"moov", &moov_body);
-        let bgm_mp4 = dir.join("with_bgm.mp4");
-        fs::write(&bgm_mp4, &moov_bgm).unwrap();
-        assert!(video_has_audio_stream(&bgm_mp4, None));
-
+        let dir = temp_dir("mp4_soun");
+        let mut hv = [0u8; 12]; hv[8..12].copy_from_slice(b"vide");
+        let mut ha = [0u8; 12]; ha[8..12].copy_from_slice(b"soun");
+        let tv = wrap_box(b"trak", &wrap_box(b"mdia", &wrap_box(b"hdlr", &hv)));
+        let ta = wrap_box(b"trak", &wrap_box(b"mdia", &wrap_box(b"hdlr", &ha)));
+        let silent = dir.join("silent.mp4");
+        fs::write(&silent, wrap_box(b"moov", &tv)).unwrap();
+        assert!(!video_has_audio_stream(&silent, None));
+        let bgm = dir.join("with_bgm.mp4");
+        fs::write(&bgm, wrap_box(b"moov", &[tv, ta].concat())).unwrap();
+        assert!(video_has_audio_stream(&bgm, None));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn ftyp_audio_and_heic_brands_are_not_classified_as_video() {
-        let dir = std::env::temp_dir().join(format!("wallpull_ftyp_sniff_{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-
-        let m4a_path = dir.join("bgm.m4a");
-        let mut m4a_hdr = vec![0u8; 20];
-        m4a_hdr[4..8].copy_from_slice(b"ftyp");
-        m4a_hdr[8..12].copy_from_slice(b"M4A ");
-        fs::write(&m4a_path, &m4a_hdr).unwrap();
-        assert_eq!(detect_media_type(&m4a_path), None);
-
-        let heic_path = dir.join("photo.heic");
-        let mut heic_hdr = vec![0u8; 20];
-        heic_hdr[4..8].copy_from_slice(b"ftyp");
-        heic_hdr[8..12].copy_from_slice(b"heic");
-        fs::write(&heic_path, &heic_hdr).unwrap();
-        assert_eq!(detect_media_type(&heic_path), Some("image"));
-
-        let heic_part = dir.join("upload.part");
-        fs::write(&heic_part, &heic_hdr).unwrap();
-        assert_eq!(detect_media_type(&heic_part), Some("image"));
-
+        let dir = temp_dir("ftyp_sniff");
+        let mut m4a = [0u8; 20]; m4a[4..12].copy_from_slice(b"ftypM4A ");
+        let mut heic = [0u8; 20]; heic[4..12].copy_from_slice(b"ftypheic");
+        for (name, bytes, expect) in [
+            ("bgm.m4a", &m4a[..], None),
+            ("photo.heic", &heic[..], Some("image")),
+            ("upload.part", &heic[..], Some("image")),
+            ("script.txt", b"BM_CONSTANT = 42;\n".as_slice(), None),
+        ] {
+            let p = dir.join(name);
+            fs::write(&p, bytes).unwrap();
+            assert_eq!(detect_media_type(&p), expect);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn custom_ffmpeg_override_finds_ffmpeg_and_sibling_ffprobe() {
-        let dir = std::env::temp_dir().join(format!("wallpull_ffmpeg_override_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let fake_ffmpeg = dir.join("ffmpeg.exe");
-        let fake_ffprobe = dir.join("ffprobe.exe");
-        fs::write(&fake_ffmpeg, b"MZ").unwrap();
-        fs::write(&fake_ffprobe, b"MZ").unwrap();
-
-        let status = detect_ffmpeg_status(fake_ffmpeg.to_str());
-        assert!(status.available);
-        assert!(status.ffprobe_available);
-        assert_eq!(status.source, "custom");
-        assert_eq!(
-            resolve_custom_executable("ffmpeg.exe", &fake_ffmpeg).as_deref(),
-            Some(fake_ffmpeg.as_path())
-        );
-        assert_eq!(
-            resolve_custom_executable("ffprobe.exe", &fake_ffmpeg).as_deref(),
-            Some(fake_ffprobe.as_path())
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn custom_ffmpeg_override_rejects_non_ffmpeg_executable() {
-        let dir = std::env::temp_dir().join(format!(
-            "wallpull_ffmpeg_reject_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let fake_other = dir.join("not_ffmpeg.exe");
-        fs::write(&fake_other, b"dummy").expect("write dummy exe");
-
-        assert!(resolve_custom_executable("ffmpeg.exe", &fake_other).is_none());
-        let status = detect_ffmpeg_status(fake_other.to_str());
-        assert_ne!(status.source, "custom");
-
+    fn custom_ffmpeg_override_finds_ffmpeg_and_rejects_other_exe() {
+        let dir = temp_dir("ffmpeg_override");
+        let (ff, fp, other) = (dir.join("ffmpeg.exe"), dir.join("ffprobe.exe"), dir.join("not_ffmpeg.exe"));
+        for p in [&ff, &fp, &other] { fs::write(p, b"MZ").unwrap(); }
+        let st = detect_ffmpeg_status(ff.to_str());
+        assert!(st.available && st.ffprobe_available && st.source == "custom");
+        assert_eq!(resolve_custom_executable("ffmpeg.exe", &ff).as_deref(), Some(ff.as_path()));
+        assert_eq!(resolve_custom_executable("ffprobe.exe", &ff).as_deref(), Some(fp.as_path()));
+        assert!(resolve_custom_executable("ffmpeg.exe", &other).is_none());
+        assert_ne!(detect_ffmpeg_status(other.to_str()).source, "custom");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -4,467 +4,495 @@ import Darwin
 import Foundation
 import UIKit
 
+private func handleLanServerTrust(
+    challenge: URLAuthenticationChallenge,
+    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+) {
+    if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+       let trust = challenge.protectionSpace.serverTrust { completionHandler(.useCredential, URLCredential(trust: trust)) }
+    else { completionHandler(.performDefaultHandling, nil) }
+}
+
+private func makeLanURLSession(reqTimeout: TimeInterval, resTimeout: TimeInterval, maxPerHost: Int? = nil, delegate: URLSessionDelegate) -> URLSession {
+    let cfg = URLSessionConfiguration.default
+    cfg.connectionProxyDictionary = [:]; cfg.timeoutIntervalForRequest = reqTimeout; cfg.timeoutIntervalForResource = resTimeout
+    if let maxPerHost { cfg.httpMaximumConnectionsPerHost = maxPerHost; cfg.waitsForConnectivity = false }
+    return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+}
+
 final class LocalSendInsecureLanDelegate: NSObject, URLSessionDelegate {
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
-        }
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        handleLanServerTrust(challenge: challenge, completionHandler: completionHandler)
     }
 }
 
-final class StreamingDownloadCoordinator: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private final class CancelBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var started = false
-        private var cancelled = false
-        private var finished = false
+private extension LocalSendPeer {
+    var endpointKey: String { "\(scheme)://\(ip):\(port)" }
 
-        func markStarted() -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            if cancelled { return false }
-            started = true
-            return true
-        }
+    init(info: LocalSendDeviceInfo, ip: String, fallbackPort: Int = LocalSendService.wallpullDefaultPort, schemeOverride: String? = nil, defaultScheme: String = "https") {
+        let proto = (info.protocolName ?? defaultScheme).lowercased()
+        self.init(
+            fingerprint: info.fingerprint, alias: info.alias, deviceModel: info.deviceModel, deviceType: info.deviceType,
+            ip: ip, port: info.port ?? fallbackPort, scheme: schemeOverride ?? (proto == "http" ? "http" : "https"),
+            supportsWallPullCatalog: info.download ?? false, lastSeen: Date()
+        )
+    }
+}
 
-        func cancelAndShouldCancelTask() -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            if finished || cancelled { return false }
-            cancelled = true
-            return started
-        }
-
-        func markFinished() {
-            lock.lock()
-            finished = true
-            lock.unlock()
-        }
+/// Weak-proxy delegate eliminates URLSession->delegate retain cycles so `deinit` cleanly invalidates the session.
+final class StreamingDownloadCoordinator: @unchecked Sendable {
+    private final class DelegateProxy: NSObject, URLSessionDownloadDelegate {
+        weak var owner: StreamingDownloadCoordinator?
+        func urlSession(_ s: URLSession, didReceive c: URLAuthenticationChallenge, completionHandler h: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) { handleLanServerTrust(challenge: c, completionHandler: h) }
+        func urlSession(_ s: URLSession, downloadTask t: URLSessionDownloadTask, didWriteData _: Int64, totalBytesWritten w: Int64, totalBytesExpectedToWrite e: Int64) { owner?.handleProgress(task: t, totalWritten: w, totalExpected: e) }
+        func urlSession(_ s: URLSession, downloadTask t: URLSessionDownloadTask, didFinishDownloadingTo loc: URL) { owner?.handleDownloaded(task: t, location: loc) }
+        func urlSession(_ s: URLSession, task t: URLSessionTask, didCompleteWithError err: Error?) { owner?.handleCompleted(task: t, error: err) }
     }
 
+    private final class CancelFlag: @unchecked Sendable { var started = false, cancelled = false, finished = false }
+
     private struct TaskRecord {
-        var onBytes: (Int64, Int64) -> Void
+        var onBytes: @Sendable (Int64, Int64) -> Void
         var continuation: CheckedContinuation<(URL, HTTPURLResponse), Error>
-        var cancelBox: CancelBox
-        var movedTempURL: URL? = nil
-        var moveError: Error? = nil
-        var lastProgressUptime: TimeInterval = 0
+        var flag: CancelFlag
+        var movedTempURL: URL?; var moveError: Error?; var lastProgressUptime: TimeInterval = 0
     }
 
     private let lock = NSLock()
+    private var isInvalidated = false
     private var records: [ObjectIdentifier: TaskRecord] = [:]
     private var tasksByID: [ObjectIdentifier: URLSessionDownloadTask] = [:]
-    private var session: URLSession!
+    private var session: URLSession?
 
-    override init() {
-        super.init()
-        let cfg = URLSessionConfiguration.default
-        cfg.connectionProxyDictionary = [:]
-        cfg.timeoutIntervalForRequest = 210
-        cfg.timeoutIntervalForResource = 0
-        cfg.httpMaximumConnectionsPerHost = 6
-        cfg.waitsForConnectivity = false
-        self.session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+    init() {
+        let proxy = DelegateProxy(); proxy.owner = self
+        session = makeLanURLSession(reqTimeout: 210, resTimeout: 0, maxPerHost: 6, delegate: proxy)
     }
+    deinit { invalidate() }
 
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
+    func invalidate() {
+        let (drainedSession, drainedTasks, drainedRecords) = lock.locked { () -> (URLSession?, [URLSessionDownloadTask], [TaskRecord]) in
+            isInvalidated = true
+            let s = session; session = nil
+            let tasks = Array(tasksByID.values); tasksByID.removeAll()
+            let recs = Array(records.values); records.removeAll()
+            for r in recs { r.flag.finished = true }
+            return (s, tasks, recs)
+        }
+        drainedTasks.forEach { $0.cancel() }
+        drainedSession?.invalidateAndCancel()
+        for rec in drainedRecords {
+            if let tmp = rec.movedTempURL { try? FileManager.default.removeItem(at: tmp) }
+            rec.continuation.resume(throwing: CancellationError())
         }
     }
 
-    func download(
-        request: URLRequest,
-        onBytes: @escaping (Int64, Int64) -> Void
-    ) async throws -> (URL, HTTPURLResponse) {
+    func download(request: URLRequest, onBytes: @escaping @Sendable (Int64, Int64) -> Void) async throws -> (URL, HTTPURLResponse) {
         try Task.checkCancellation()
-        let task = session.downloadTask(with: request)
-        let key = ObjectIdentifier(task)
-        let box = CancelBox()
+        guard let activeSession = lock.locked({ isInvalidated ? nil : session }) else { throw CancellationError() }
+        let task = activeSession.downloadTask(with: request), key = ObjectIdentifier(task), flag = CancelFlag()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
-                lock.lock()
-                if !box.markStarted() {
-                    lock.unlock()
-                    task.cancel()
-                    cont.resume(throwing: CancellationError())
-                    return
+                let started = lock.locked { () -> Bool in
+                    if isInvalidated || flag.cancelled { return false }
+                    flag.started = true; records[key] = TaskRecord(onBytes: onBytes, continuation: cont, flag: flag); tasksByID[key] = task; return true
                 }
-                records[key] = TaskRecord(onBytes: onBytes, continuation: cont, cancelBox: box)
-                tasksByID[key] = task
-                lock.unlock()
-                task.resume()
+                if started { task.resume() } else { task.cancel(); cont.resume(throwing: CancellationError()) }
             }
         } onCancel: {
-            if box.cancelAndShouldCancelTask() {
-                lock.lock()
-                let existing = tasksByID[key]
-                lock.unlock()
-                existing?.cancel()
-            } else {
-                task.cancel()
+            let liveTask: URLSessionDownloadTask? = lock.locked {
+                if flag.finished || flag.cancelled { return nil }
+                flag.cancelled = true; return flag.started ? tasksByID[key] : task
             }
+            liveTask?.cancel()
         }
     }
 
-    func cancelAll() {
-        lock.lock()
-        let active = Array(tasksByID.values)
-        lock.unlock()
-        for t in active {
-            t.cancel()
+    func cancelAll() { lock.locked { Array(tasksByID.values) }.forEach { $0.cancel() } }
+
+    private func handleProgress(task: URLSessionDownloadTask, totalWritten: Int64, totalExpected: Int64) {
+        let key = ObjectIdentifier(task), now = ProcessInfo.processInfo.systemUptime
+        let cb: (@Sendable (Int64, Int64) -> Void)? = lock.locked {
+            guard var rec = records[key], (totalExpected > 0 && totalWritten >= totalExpected) || (now - rec.lastProgressUptime >= 0.12) else { return nil }
+            rec.lastProgressUptime = now; records[key] = rec; return rec.onBytes
         }
+        cb?(totalWritten, totalExpected)
     }
 
-    func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite: Int64
-    ) {
-        let key = ObjectIdentifier(downloadTask)
-        let now = ProcessInfo.processInfo.systemUptime
-        lock.lock()
-        var cb: ((Int64, Int64) -> Void)? = nil
-        if var rec = records[key] {
-            let isDone = totalBytesExpectedToWrite > 0 && totalBytesWritten >= totalBytesExpectedToWrite
-            if isDone || (now - rec.lastProgressUptime >= 0.12) {
-                rec.lastProgressUptime = now
-                records[key] = rec
-                cb = rec.onBytes
-            }
+    private func handleDownloaded(task: URLSessionDownloadTask, location: URL) {
+        let key = ObjectIdentifier(task), dst = FileManager.default.temporaryDirectory.appendingPathComponent("ls_dl_\(UUID().uuidString).part")
+        var moved: URL?, moveErr: Error?
+        do { try? FileManager.default.removeItem(at: dst); try FileManager.default.moveItem(at: location, to: dst); moved = dst } catch { moveErr = error }
+        let stored = lock.locked { () -> Bool in
+            guard records[key] != nil else { return false }
+            records[key]?.movedTempURL = moved; records[key]?.moveError = moveErr; return true
         }
-        lock.unlock()
-        cb?(totalBytesWritten, totalBytesExpectedToWrite)
+        if !stored, let moved { try? FileManager.default.removeItem(at: moved) }
     }
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        let key = ObjectIdentifier(downloadTask)
-        let dst = FileManager.default.temporaryDirectory.appendingPathComponent("ls_dl_\(UUID().uuidString).part")
-        var moved: URL? = nil
-        var moveErr: Error? = nil
-        do {
-            try? FileManager.default.removeItem(at: dst)
-            try FileManager.default.moveItem(at: location, to: dst)
-            moved = dst
-        } catch {
-            moveErr = error
-        }
-        lock.lock()
-        if records[key] != nil {
-            records[key]?.movedTempURL = moved
-            records[key]?.moveError = moveErr
-            lock.unlock()
-        } else {
-            lock.unlock()
-            if let moved { try? FileManager.default.removeItem(at: moved) }
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    private func handleCompleted(task: URLSessionTask, error: Error?) {
         let key = ObjectIdentifier(task)
-        lock.lock()
-        let rec = records.removeValue(forKey: key)
-        tasksByID.removeValue(forKey: key)
-        lock.unlock()
-        guard let rec else { return }
-        rec.cancelBox.markFinished()
-
-        if let error {
+        guard let rec = lock.locked({ () -> TaskRecord? in
+            tasksByID.removeValue(forKey: key)
+            guard let r = records.removeValue(forKey: key) else { return nil }
+            r.flag.finished = true; return r
+        }) else { return }
+        if let err = error ?? rec.moveError {
             if let m = rec.movedTempURL { try? FileManager.default.removeItem(at: m) }
-            rec.continuation.resume(throwing: error)
-            return
-        }
-        if let moveErr = rec.moveError {
-            if let m = rec.movedTempURL { try? FileManager.default.removeItem(at: m) }
-            rec.continuation.resume(throwing: moveErr)
-            return
+            rec.continuation.resume(throwing: err); return
         }
         guard let http = task.response as? HTTPURLResponse, let fileURL = rec.movedTempURL else {
             if let m = rec.movedTempURL { try? FileManager.default.removeItem(at: m) }
-            rec.continuation.resume(throwing: URLError(.badServerResponse))
-            return
+            rec.continuation.resume(throwing: URLError(.badServerResponse)); return
         }
         rec.continuation.resume(returning: (fileURL, http))
     }
 }
 
 final class LocalSendRuntimeState: @unchecked Sendable {
-    enum PairPinCheckResult {
-        case ok
-        case invalidPin
-        case rateLimited
-    }
+    enum PairPinCheckResult { case ok, invalidPin, rateLimited }
 
     struct SessionItem {
-        let fileName: String
-        let fileType: String
-        let expectedSha256: String?
-        let token: String
-        let target: String
-        let kind: String
-        let title: String?
-        let remoteID: String?
+        let fileName, fileType, token, target, kind: String
+        let expectedSize: Int64?
+        let expectedSha256, title, remoteID, contentRating: String?
         let hasSceneLayers: Bool
-        let contentRating: String?
     }
-
-    struct UploadSession {
-        let senderAlias: String
-        var files: [String: SessionItem]
-        let createdAt: Date
-    }
+    struct UploadSession { let senderAlias: String; var files: [String: SessionItem]; let createdAt: Date }
 
     private let lock = NSLock()
     let fingerprint: String
     private var stopFlag = false
-    private var httpFD: Int32 = -1
-    private var udpFD: Int32 = -1
-    private var alias: String
-    private var port: Int = LocalSendService.wallpullDefaultPort
+    private var httpFD: Int32 = -1, udpFD: Int32 = -1
+    private var alias: String, port: Int = LocalSendService.wallpullDefaultPort, pairPin: String
     private var sessions: [String: UploadSession] = [:]
-    private var pairPin: String
     private var trustedPeers: [String: TrustedLanPeerRecord] = [:]
     private var fingerprintAliases: [String: String] = [:]
     private var pairFailuresByIP: [String: [Date]] = [:]
 
     init(fingerprint: String, alias: String, pairPin: String, trustedPeers: [TrustedLanPeerRecord]) {
-        self.fingerprint = fingerprint
-        self.alias = alias
-        self.pairPin = pairPin
-        for rec in trustedPeers {
-            self.trustedPeers[rec.fingerprint] = rec
-        }
+        self.fingerprint = fingerprint; self.alias = alias; self.pairPin = pairPin
+        for rec in trustedPeers { self.trustedPeers[rec.fingerprint] = rec }
     }
 
-    nonisolated private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
-        let aBytes = Array(a.utf8)
-        let bBytes = Array(b.utf8)
-        guard aBytes.count == bBytes.count else { return false }
-        var diff: UInt8 = 0
-        for i in 0..<aBytes.count {
-            diff |= aBytes[i] ^ bBytes[i]
-        }
-        return diff == 0
+    private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let aB = Array(a.utf8), bB = Array(b.utf8)
+        return aB.count == bB.count && zip(aB, bB).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
     }
 
-    func updatePairPin(_ nextPin: String) {
-        lock.lock()
-        pairPin = nextPin
-        lock.unlock()
-    }
+    func updatePairPin(_ nextPin: String) { lock.locked { pairPin = nextPin } }
+    func updateAlias(_ raw: String) { lock.locked { alias = raw.nilIfBlank ?? "WallPull iPad" } }
+    func clearTrustedPeers() { lock.locked { trustedPeers.removeAll(); fingerprintAliases.removeAll() } }
+    func isTrustedFingerprint(_ fp: String) -> Bool { outgoingToken(for: fp) != nil }
 
     func verifyPairPin(remoteIP: String, pin: String) -> PairPinCheckResult {
-        let now = Date()
-        let cutoff = now.addingTimeInterval(-60)
-        let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
-        lock.lock()
-        defer { lock.unlock() }
-        var history = (pairFailuresByIP[remoteIP] ?? []).filter { $0 >= cutoff }
-        if history.count >= 8 {
-            pairFailuresByIP[remoteIP] = history
-            return .rateLimited
+        let now = Date(), cutoff = now.addingTimeInterval(-60), trimmed = pin.trimmed
+        return lock.locked {
+            var history = (pairFailuresByIP[remoteIP] ?? []).filter { $0 >= cutoff }
+            if history.count >= 8 { pairFailuresByIP[remoteIP] = history; return .rateLimited }
+            if !pairPin.isEmpty && Self.constantTimeEqual(trimmed, pairPin) { pairFailuresByIP.removeValue(forKey: remoteIP); return .ok }
+            history.append(now); pairFailuresByIP[remoteIP] = history; return .invalidPin
         }
-        if !pairPin.isEmpty && Self.constantTimeEqual(trimmed, pairPin) {
-            pairFailuresByIP.removeValue(forKey: remoteIP)
-            return .ok
-        }
-        history.append(now)
-        pairFailuresByIP[remoteIP] = history
-        return .invalidPin
     }
 
     func upsertTrustedPeer(_ record: TrustedLanPeerRecord, alternateFingerprint: String? = nil) -> [TrustedLanPeerRecord] {
-        lock.lock()
-        trustedPeers[record.fingerprint] = record
-        if let alt = alternateFingerprint, !alt.isEmpty, alt != record.fingerprint {
-            fingerprintAliases[alt] = record.fingerprint
+        lock.locked {
+            trustedPeers[record.fingerprint] = record
+            if let alt = alternateFingerprint?.nilIfBlank, alt != record.fingerprint { fingerprintAliases[alt] = record.fingerprint }
+            return Array(trustedPeers.values).sorted { $0.alias < $1.alias }
         }
-        let all = Array(trustedPeers.values).sorted { $0.alias < $1.alias }
-        lock.unlock()
-        return all
-    }
-
-    func clearTrustedPeers() {
-        lock.lock()
-        trustedPeers.removeAll()
-        fingerprintAliases.removeAll()
-        lock.unlock()
     }
 
     func isAuthorizedRequest(headers: [String: String], query: [String: String]) -> Bool {
-        let raw = (headers["x-wallpull-token"] ?? query["authToken"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return false }
-        lock.lock()
-        let records = Array(trustedPeers.values)
-        lock.unlock()
-        return records.contains { Self.constantTimeEqual($0.incomingToken, raw) }
+        guard let raw = (headers["x-wallpull-token"] ?? query["authToken"])?.nilIfBlank else { return false }
+        return lock.locked { Array(trustedPeers.values) }.contains { Self.constantTimeEqual($0.incomingToken, raw) }
     }
 
-    func isTrustedFingerprint(_ fingerprint: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        let target = fingerprintAliases[fingerprint] ?? fingerprint
-        return trustedPeers[target]?.outgoingToken != nil
+    func outgoingToken(for fp: String) -> String? {
+        lock.locked { trustedPeers[fp]?.outgoingToken ?? fingerprintAliases[fp].flatMap { trustedPeers[$0]?.outgoingToken } }
     }
 
-    func clearOutgoingToken(for fingerprint: String) -> [TrustedLanPeerRecord] {
-        lock.lock()
-        let target = fingerprintAliases[fingerprint] ?? fingerprint
-        trustedPeers.removeValue(forKey: target)
-        fingerprintAliases = fingerprintAliases.filter { $0.key != fingerprint && $0.value != target }
-        let all = Array(trustedPeers.values).sorted { $0.alias < $1.alias }
-        lock.unlock()
-        return all
-    }
-
-    func outgoingToken(for fingerprint: String) -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        if let direct = trustedPeers[fingerprint]?.outgoingToken {
-            return direct
+    func clearOutgoingToken(for fp: String) -> [TrustedLanPeerRecord] {
+        lock.locked {
+            let target = fingerprintAliases[fp] ?? fp
+            trustedPeers.removeValue(forKey: target)
+            fingerprintAliases = fingerprintAliases.filter { $0.key != fp && $0.value != target }
+            return Array(trustedPeers.values).sorted { $0.alias < $1.alias }
         }
-        if let mapped = fingerprintAliases[fingerprint] {
-            return trustedPeers[mapped]?.outgoingToken
+    }
+
+    private func isOpenFD(_ fd: Int32) -> Bool { fd >= 0 && Darwin.fcntl(fd, F_GETFD) != -1 }
+    private func replaceFD(_ kp: ReferenceWritableKeyPath<LocalSendRuntimeState, Int32>, with fd: Int32, port nextPort: Int? = nil) {
+        let old = lock.locked { () -> Int32 in
+            let prev = self[keyPath: kp]; self[keyPath: kp] = fd
+            if let nextPort { self.port = nextPort }
+            return prev != fd ? prev : -1
         }
-        return nil
+        if old >= 0 { Darwin.close(old) }
     }
 
-    var isStopped: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return stopFlag
-    }
+    var isStopped: Bool { lock.locked { stopFlag } }
+    var isHTTPBound: Bool { isOpenFD(lock.locked { httpFD }) }
+    var isUDPBound: Bool { isOpenFD(lock.locked { udpFD }) }
+    func isCurrentUDPFD(_ fd: Int32) -> Bool { lock.locked { udpFD == fd } }
+    func setUDPFD(_ fd: Int32) { replaceFD(\.udpFD, with: fd) }
+    func closeUDP() { replaceFD(\.udpFD, with: -1) }
+    func takeUDPFDIfMatches(_ fd: Int32) -> Bool { lock.locked { if udpFD == fd { udpFD = -1; return true }; return false } }
+    func setHTTP(_ fd: Int32, port: Int) { replaceFD(\.httpFD, with: fd, port: port) }
+    func takeHTTPFDIfMatches(_ fd: Int32) -> Bool { lock.locked { if httpFD == fd { httpFD = -1; return true }; return false } }
 
-    var isHTTPBound: Bool {
-        lock.lock()
-        let fd = httpFD
-        lock.unlock()
-        return fd >= 0 && Darwin.fcntl(fd, F_GETFD) != -1
-    }
-
-    var isUDPBound: Bool {
-        lock.lock()
-        let fd = udpFD
-        lock.unlock()
-        return fd >= 0 && Darwin.fcntl(fd, F_GETFD) != -1
-    }
-
-    func setUDPFD(_ fd: Int32) {
-        lock.lock()
-        if udpFD >= 0 && udpFD != fd {
-            Darwin.close(udpFD)
-        }
-        udpFD = fd
-        lock.unlock()
-    }
-
-    func clearUDPFDIfMatches(_ fd: Int32) {
-        lock.lock()
-        if udpFD == fd { udpFD = -1 }
-        lock.unlock()
-    }
-
-    func setHTTP(_ fd: Int32, port: Int) {
-        lock.lock()
-        if httpFD >= 0 && httpFD != fd {
-            Darwin.close(httpFD)
-        }
-        httpFD = fd
-        self.port = port
-        lock.unlock()
-    }
-
-    func clearHTTPFDIfMatches(_ fd: Int32) {
-        lock.lock()
-        if httpFD == fd { httpFD = -1 }
-        lock.unlock()
-    }
-
-    func updateAlias(_ raw: String) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        lock.lock()
-        alias = trimmed.isEmpty ? "WallPull iPad" : trimmed
-        lock.unlock()
+    func stopSockets() {
+        let (h, u) = lock.locked { stopFlag = true; let pair = (httpFD, udpFD); httpFD = -1; udpFD = -1; return pair }
+        if h >= 0 { Darwin.shutdown(h, SHUT_RDWR); Darwin.close(h) }
+        if u >= 0 { Darwin.close(u) }
     }
 
     func deviceInfo(announce: Bool? = nil) -> LocalSendDeviceInfo {
-        lock.lock()
-        let a = alias
-        let p = port
-        lock.unlock()
+        let (a, p) = lock.locked { (alias, port) }
         return LocalSendDeviceInfo(
-            alias: a,
-            version: "2.1",
-            deviceModel: "WallPull iPad",
-            deviceType: "mobile",
-            fingerprint: fingerprint,
-            port: p,
-            protocolName: "http",
-            download: false,
-            announce: announce,
-            wallpullChannel: LocalSendService.wallpullChannelID
+            alias: a, version: "2.1", deviceModel: "WallPull iPad", deviceType: "mobile",
+            fingerprint: fingerprint, port: p, protocolName: "http",
+            download: false, announce: announce, wallpullChannel: LocalSendService.wallpullChannelID
         )
     }
+    func deviceInfoData(announce: Bool? = nil) -> Data? { try? JSONEncoder().encode(deviceInfo(announce: announce)) }
+    func deviceInfoJSON() -> Any? { deviceInfoData().flatMap { try? JSONSerialization.jsonObject(with: $0) } }
 
-    func createSession(id: String, session: UploadSession) {
-        lock.lock()
-        sessions[id] = session
-        lock.unlock()
-    }
-
-    func session(for id: String) -> UploadSession? {
-        lock.lock()
-        defer { lock.unlock() }
-        return sessions[id]
-    }
-
+    func createSession(id: String, session: UploadSession) { lock.locked { sessions[id] = session } }
+    func session(for id: String) -> UploadSession? { lock.locked { sessions[id] } }
+    func removeSession(id: String) { lock.locked { _ = sessions.removeValue(forKey: id) } }
     func completeSessionFile(id: String, fileId: String) {
-        lock.lock()
-        if var sess = sessions[id] {
-            sess.files.removeValue(forKey: fileId)
-            if sess.files.isEmpty {
-                sessions.removeValue(forKey: id)
-            } else {
-                sessions[id] = sess
+        lock.locked {
+            if var sess = sessions[id] {
+                sess.files.removeValue(forKey: fileId)
+                if sess.files.isEmpty { sessions.removeValue(forKey: id) } else { sessions[id] = sess }
             }
         }
-        lock.unlock()
     }
-
     func pruneExpiredSessions(maxAge: TimeInterval = 1800) {
         let cutoff = Date().addingTimeInterval(-maxAge)
-        lock.lock()
-        sessions = sessions.filter { $0.value.createdAt >= cutoff }
-        lock.unlock()
-    }
-
-    func removeSession(id: String) {
-        lock.lock()
-        sessions.removeValue(forKey: id)
-        lock.unlock()
+        lock.locked { sessions = sessions.filter { $0.value.createdAt >= cutoff } }
     }
 }
 
 @MainActor
 final class LocalSendTransferState: ObservableObject {
     @Published var transferProgress: TransferProgressState? = nil
-    @Published var canCancelTransfer: Bool = false
+    @Published var canCancelTransfer = false
+}
+
+// MARK: - POSIX Socket & HTTP Wire Helpers
+private enum LanSocketIO {
+    private static let addrSize = socklen_t(MemoryLayout<sockaddr_in>.size)
+    private static let reasons: [Int: String] = [
+        200: "OK", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
+        404: "Not Found", 411: "Length Required", 413: "Payload Too Large",
+        422: "Unprocessable Entity", 429: "Too Many Requests", 500: "Internal Error",
+        503: "Service Unavailable", 504: "Gateway Timeout",
+    ]
+
+    static func makeAddr(port: Int, ip: String? = nil) -> sockaddr_in {
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET); addr.sin_port = UInt16(port).bigEndian
+        if let ip { inet_pton(AF_INET, ip, &addr.sin_addr) } else { addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian) }
+        return addr
+    }
+
+    static func withSockAddr<T>(_ addr: inout sockaddr_in, _ body: (UnsafePointer<sockaddr>, socklen_t) -> T) -> T {
+        withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { body($0, addrSize) } }
+    }
+
+    static func withMutSockAddr<T>(_ addr: inout sockaddr_in, _ body: (UnsafeMutablePointer<sockaddr>, inout socklen_t) -> T) -> T {
+        var len = addrSize
+        return withUnsafeMutablePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { body($0, &len) } }
+    }
+
+    static func setIntOpt(_ fd: Int32, level: Int32, name: Int32, value: Int32 = 1) {
+        var v = value; setsockopt(fd, level, name, &v, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    static func bind(_ fd: Int32, port: Int) -> Bool {
+        var addr = makeAddr(port: port)
+        return withSockAddr(&addr) { Darwin.bind(fd, $0, $1) == 0 }
+    }
+
+    static func ipString(from addr: in_addr) -> String {
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN)), copy = addr
+        inet_ntop(AF_INET, &copy, &buf, socklen_t(INET_ADDRSTRLEN))
+        return String(cString: buf)
+    }
+
+    static func writeAll(fd: Int32, ptr: UnsafeRawPointer, count: Int) -> Bool {
+        var sent = 0
+        while sent < count {
+            let n = Darwin.write(fd, ptr.advanced(by: sent), count - sent)
+            if n < 0 { if Darwin.errno == EINTR { continue }; return false }
+            if n == 0 { return false }
+            sent += n
+        }
+        return true
+    }
+
+    static func sendHTTP(fd: Int32, status: Int = 200, contentType: String = "text/plain", body: Data = Data()) {
+        var payload = Data("HTTP/1.1 \(status) \(reasons[status] ?? "OK")\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+        payload.append(body)
+        payload.withUnsafeBytes { ptr in
+            guard let base = ptr.baseAddress else { return }
+            var sent = 0
+            while sent < payload.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), payload.count - sent, 0)
+                if n <= 0 { break }; sent += n
+            }
+        }
+    }
+
+    static func sendJSON(fd: Int32, status: Int = 200, object: [String: Any]) {
+        sendHTTP(fd: fd, status: status, contentType: "application/json", body: (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8))
+    }
+    static func sendErr(fd: Int32, _ status: Int, _ message: String, code: String? = nil) {
+        var obj: [String: Any] = ["message": message]; if let code { obj["code"] = code }
+        sendJSON(fd: fd, status: status, object: obj)
+    }
+    static func sendUnauthorized(fd: Int32) { sendErr(fd: fd, 401, "设备尚未配对，请先输入配对码", code: "PAIRING_REQUIRED") }
+    static func sendDeviceInfo(fd: Int32, _ data: Data?) { if let data { sendHTTP(fd: fd, contentType: "application/json", body: data) } }
+    static func readJSON(fd: Int32, head: HTTPHead, maxBytes: Int) -> [String: Any]? {
+        readBody(fd: fd, head: head, maxBytes: maxBytes).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    }
+
+    static func parseQuery(_ raw: String) -> [String: String] {
+        var out: [String: String] = [:]
+        for pair in raw.split(separator: "&", omittingEmptySubsequences: true) {
+            let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let rawK = kv.first, !rawK.isEmpty else { continue }
+            out[String(rawK).removingPercentEncoding ?? String(rawK)] = kv.count > 1 ? (String(kv[1]).removingPercentEncoding ?? String(kv[1])) : ""
+        }
+        return out
+    }
+
+    struct HTTPHead {
+        let method, path: String
+        let query, headers: [String: String]
+        let contentLength: Int64?
+        let isChunked, invalidContentLength: Bool
+        let leftover: Data
+    }
+
+    static func readHTTPHead(fd: Int32) -> HTTPHead? {
+        var headerData = Data(), chunk = [UInt8](repeating: 0, count: 4096), sepRange: Range<Data.Index>?
+        let sep = Data([13, 10, 13, 10])
+        while headerData.count < 65536 {
+            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+            if n <= 0 { return nil }
+            headerData.append(contentsOf: chunk[0..<n])
+            if let r = headerData.range(of: sep) { sepRange = r; break }
+        }
+        guard let r = sepRange, let headerText = String(data: headerData[..<r.lowerBound], encoding: .utf8) else { return nil }
+        let lines = headerText.components(separatedBy: "\r\n"), reqParts = (lines.first ?? "").split(separator: " ")
+        guard reqParts.count >= 2 else { return nil }
+        let splitTarget = String(reqParts[1]).split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let pathPart = splitTarget.first, !pathPart.isEmpty else { return nil }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let idx = line.firstIndex(of: ":") {
+                headers[line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()] = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+            }
+        }
+        var contentLen: Int64?, invalidCL = false
+        if let rawCL = headers["content-length"] {
+            if let parsed = Int64(rawCL.trimmed), parsed >= 0 { contentLen = parsed } else { invalidCL = true }
+        }
+        return HTTPHead(
+            method: String(reqParts[0]).uppercased(), path: String(pathPart),
+            query: parseQuery(splitTarget.count > 1 ? String(splitTarget[1]) : ""), headers: headers,
+            contentLength: contentLen, isChunked: (headers["transfer-encoding"] ?? "").lowercased().contains("chunked"),
+            invalidContentLength: invalidCL, leftover: Data(headerData[r.upperBound...])
+        )
+    }
+
+    static func consumeChunked(fd: Int32, leftover: Data, maxBytes: Int64?, onChunk: (UnsafeRawBufferPointer) -> Bool) -> Bool {
+        var buf = leftover, total: Int64 = 0, recvBuf = [UInt8](repeating: 0, count: 65536)
+        let crlf = Data([0x0D, 0x0A])
+        func readMore() -> Bool {
+            let n = Darwin.recv(fd, &recvBuf, recvBuf.count, 0)
+            if n <= 0 { return false }
+            buf.append(contentsOf: recvBuf[0..<n]); return true
+        }
+        while true {
+            var crlfRange: Range<Data.Index>?
+            while true {
+                if let found = buf.range(of: crlf) { crlfRange = found; break }
+                if buf.count > 1024 || !readMore() { return false }
+            }
+            guard let r = crlfRange else { return false }
+            let lineData = buf[buf.startIndex..<r.lowerBound]
+            buf.removeSubrange(buf.startIndex..<r.upperBound)
+            guard let lineStr = String(data: lineData, encoding: .utf8) else { return false }
+            let sizeTok = (lineStr.split(separator: ";", maxSplits: 1).first.map(String.init) ?? lineStr).trimmed
+            guard let chunkSize = Int(sizeTok, radix: 16), chunkSize >= 0 else { return false }
+            if chunkSize == 0 { return true }
+            if let maxBytes, total + Int64(chunkSize) > maxBytes { return false }
+
+            var rem = chunkSize
+            while rem > 0 {
+                if buf.isEmpty && !readMore() { return false }
+                let take = min(rem, buf.count)
+                let ok = buf.withUnsafeBytes { $0.baseAddress.map { onChunk(UnsafeRawBufferPointer(start: $0, count: take)) } ?? false }
+                if !ok { return false }
+                buf.removeSubrange(buf.startIndex..<buf.index(buf.startIndex, offsetBy: take))
+                rem -= take; total += Int64(take)
+            }
+            while buf.count < 2 { if !readMore() { return false } }
+            guard buf[buf.startIndex] == 0x0D && buf[buf.index(after: buf.startIndex)] == 0x0A else { return false }
+            buf.removeSubrange(buf.startIndex..<buf.index(buf.startIndex, offsetBy: 2))
+        }
+    }
+
+    static func streamBody(fd: Int32, head: HTTPHead, maxBytes: Int64, onBytes: (UnsafeRawBufferPointer) -> Bool) -> Int64? {
+        var total: Int64 = 0
+        func emit(_ raw: UnsafeRawBufferPointer) -> Bool {
+            guard raw.count > 0 else { return true }
+            guard total + Int64(raw.count) <= maxBytes, onBytes(raw) else { return false }
+            total += Int64(raw.count); return true
+        }
+        if head.isChunked { return consumeChunked(fd: fd, leftover: head.leftover, maxBytes: maxBytes, onChunk: emit) ? total : nil }
+        if let cl = head.contentLength, cl < 0 || cl > maxBytes { return nil }
+        if !head.leftover.isEmpty {
+            let take = head.contentLength.map { min(Int64(head.leftover.count), $0) } ?? Int64(head.leftover.count)
+            guard take >= 0, head.leftover.withUnsafeBytes({ $0.baseAddress.map { emit(UnsafeRawBufferPointer(start: $0, count: Int(take))) } ?? true }) else { return nil }
+        }
+        var buf = [UInt8](repeating: 0, count: 65536)
+        while head.contentLength == nil || total < (head.contentLength ?? 0) {
+            let need = head.contentLength.map { Int(min(Int64(buf.count), $0 - total)) } ?? buf.count
+            let n = Darwin.recv(fd, &buf, need, 0)
+            if n < 0 { return nil }
+            if n == 0 { if head.contentLength != nil { return nil }; break }
+            guard buf.withUnsafeBytes({ $0.baseAddress.map { emit(UnsafeRawBufferPointer(start: $0, count: n)) } ?? false }) else { return nil }
+        }
+        return total
+    }
+
+    static func readBody(fd: Int32, head: HTTPHead, maxBytes: Int) -> Data? {
+        if !head.isChunked && (head.contentLength ?? 0) == 0 { return head.leftover }
+        var out = Data()
+        if let cl = head.contentLength, cl > 0, cl <= Int64(maxBytes) { out.reserveCapacity(Int(cl)) }
+        let ok = streamBody(fd: fd, head: head, maxBytes: Int64(maxBytes)) { raw in
+            if let base = raw.baseAddress { out.append(base.assumingMemoryBound(to: UInt8.self), count: raw.count) }
+            return true
+        } != nil
+        return ok ? out : nil
+    }
+
+    static func streamToFile(fd: Int32, head: HTTPHead, destURL: URL, maxBytes: Int64) -> (sha256: String, written: Int64)? {
+        let outFD = Darwin.open(destURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        guard outFD >= 0 else { return nil }
+        defer { Darwin.close(outFD) }
+        var hasher = SHA256()
+        guard let written = streamBody(fd: fd, head: head, maxBytes: maxBytes, onBytes: { raw in
+            guard let base = raw.baseAddress, writeAll(fd: outFD, ptr: base, count: raw.count) else { return false }
+            hasher.update(bufferPointer: raw); return true
+        }) else { return nil }
+        return (hasher.finalize().hexString, written)
+    }
 }
 
 @MainActor
@@ -474,372 +502,266 @@ final class LocalSendService: ObservableObject {
     nonisolated static let wallpullChannelID = "wallpull-lan-v2"
     nonisolated static let wallpullPorts = [53417, 53418, 53419, 53420, 53421, 53422]
     nonisolated static let maxLanUploadBytes: Int64 = 4 * 1024 * 1024 * 1024
+    nonisolated static let maxClipboardPushBytes: Int64 = 100 * 1024 * 1024
 
     @Published var peers: [LocalSendPeer] = []
-    @Published var localIP: String = "未连接 Wi-Fi"
-    @Published var listeningPort: Int = LocalSendService.wallpullDefaultPort
-    let transferState = LocalSendTransferState()
-    var transferProgress: TransferProgressState? {
-        get { transferState.transferProgress }
-        set { transferState.transferProgress = newValue }
-    }
-    var canCancelTransfer: Bool {
-        get { transferState.canCancelTransfer }
-        set { transferState.canCancelTransfer = newValue }
-    }
+    @Published var localIP = "未连接 Wi-Fi"
+    @Published var listeningPort = LocalSendService.wallpullDefaultPort
     @Published var pcCatalog: [PCCatalogItem] = []
-    @Published var isScanning: Bool = false
-    @Published var isLoadingCatalog: Bool = false
+    @Published var isScanning = false
+    @Published var isLoadingCatalog = false
     @Published var pairPin: String
     @Published var trustedPeers: [TrustedLanPeerRecord] = []
-    @Published var pairingRequiredPeer: LocalSendPeer? = nil
-    @Published var catalogErrorMessage: String? = nil
+    @Published var pairingRequiredPeer: LocalSendPeer?
+    @Published var catalogErrorMessage: String?
     @Published var activePullIDs: Set<String> = []
+
+    let transferState = LocalSendTransferState()
+    var transferProgress: TransferProgressState? { get { transferState.transferProgress } set { transferState.transferProgress = newValue } }
+    var canCancelTransfer: Bool { get { transferState.canCancelTransfer } set { transferState.canCancelTransfer = newValue } }
 
     let fingerprint: String
     nonisolated let runtime: LocalSendRuntimeState
     private weak var vault: LocalVaultStore?
-    private var beaconTask: Task<Void, Never>? = nil
-    private var reconcileTask: Task<Void, Never>? = nil
-    private var enrichmentTask: Task<Void, Never>? = nil
-    private var activePullTask: Task<Void, Never>? = nil
+    private var beaconTask, reconcileTask, enrichmentTask, activePullTask: Task<Void, Never>?
     private var enrichmentQueue: [EnrichmentJob] = []
-    private var selectedPeerFingerprint: String? = nil
-    private var transferCancelled: Bool = false
-    private var isStartingHTTP: Bool = false
-    private var isStartingUDP: Bool = false
-    private let lastEndpointsKey = "wp_last_peer_endpoints"
-    private let deviceFingerprintKey = "wp_device_fingerprint"
-    private let pairPinKey = "wp_lan_pair_pin"
-    private let trustedPeersKey = "wp_lan_trusted_peers"
+    private var selectedPeerFingerprint, lastBoundWiFiIP: String?
+    private var transferCancelled = false, isStartingHTTP = false, isStartingUDP = false, isSendingItems = false
+    private var probingEndpoints: Set<String> = []
     private var lastKnownEndpoints: [String] = []
     private var peerHeartbeatMeta: [String: (lastSeen: Date, missed: Int)] = [:]
     private let transferCoordinator = StreamingDownloadCoordinator()
+    private nonisolated let httpWorkerLimit = DispatchSemaphore(value: 8)
 
     private struct EnrichmentJob {
-        let pcItem: PCCatalogItem
-        let localItemID: String
-        let peer: LocalSendPeer
-        let prefetchStudio: Bool
+        let pcItem: PCCatalogItem; let localItemID: String; let peer: LocalSendPeer; let prefetchStudio: Bool
     }
 
-    func cancelActiveTransfer() {
-        transferCancelled = true
-        transferCoordinator.cancelAll()
-        activePullTask?.cancel()
-        vault?.showToast("正在安全停止当前传输…")
-    }
-
-    lazy var lanURLSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        cfg.connectionProxyDictionary = [:]
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 180
-        return URLSession(configuration: cfg, delegate: LocalSendInsecureLanDelegate(), delegateQueue: nil)
-    }()
-
-    lazy var uploadURLSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        cfg.connectionProxyDictionary = [:]
-        cfg.timeoutIntervalForRequest = 60
-        cfg.timeoutIntervalForResource = 600
-        return URLSession(configuration: cfg, delegate: LocalSendInsecureLanDelegate(), delegateQueue: nil)
-    }()
+    nonisolated let lanURLSession: URLSession
+    nonisolated let uploadURLSession: URLSession
 
     var primaryPCPeer: LocalSendPeer? {
-        if let sel = selectedPeerFingerprint, let found = peers.first(where: { $0.fingerprint == sel }) {
-            return found
-        }
-        return peers.first(where: { $0.isWallPullPC }) ?? peers.first
+        if let sel = selectedPeerFingerprint, let found = peers.first(where: { $0.fingerprint == sel }) { return found }
+        return peers.first(where: \.isWallPullPC) ?? peers.first
     }
 
     init(vault: LocalVaultStore) {
         self.vault = vault
         let ud = UserDefaults.standard
-        let savedFP = ud.string(forKey: "wp_device_fingerprint")?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fp: String
-        if let savedFP, !savedFP.isEmpty {
-            fp = savedFP
-        } else {
-            fp = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-            ud.set(fp, forKey: "wp_device_fingerprint")
+        func persisted(_ key: String, valid: (String) -> Bool, make: () -> String) -> String {
+            if let v = ud.string(forKey: key)?.nilIfBlank, valid(v) { return v }
+            let gen = make(); ud.set(gen, forKey: key); return gen
         }
-        self.fingerprint = fp
-
-        let savedPin = ud.string(forKey: "wp_lan_pair_pin")?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let pin: String
-        if let savedPin, savedPin.count == 4, savedPin.allSatisfy(\.isNumber) {
-            pin = savedPin
-        } else {
-            pin = String(format: "%04d", Int.random(in: 0...9999))
-            ud.set(pin, forKey: "wp_lan_pair_pin")
-        }
-        self.pairPin = pin
-
-        var loadedTrusted: [TrustedLanPeerRecord] = []
-        if let rawData = ud.data(forKey: "wp_lan_trusted_peers"),
-           let decoded = try? JSONDecoder().decode([TrustedLanPeerRecord].self, from: rawData) {
-            loadedTrusted = decoded
-        }
-        self.trustedPeers = loadedTrusted
-
-        let initialAlias = vault.deviceAlias.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.runtime = LocalSendRuntimeState(
-            fingerprint: fp,
-            alias: initialAlias.isEmpty ? UIDevice.current.name : initialAlias,
-            pairPin: pin,
-            trustedPeers: loadedTrusted
-        )
+        let fp = persisted("wp_device_fingerprint", valid: { !$0.isEmpty }) { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
+        let pin = persisted("wp_lan_pair_pin", valid: { $0.count == 4 && $0.allSatisfy(\.isNumber) }) { String(format: "%04d", Int.random(in: 0...9999)) }
+        let loadedTrusted = ud.data(forKey: "wp_lan_trusted_peers").flatMap { try? JSONDecoder().decode([TrustedLanPeerRecord].self, from: $0) } ?? []
+        self.fingerprint = fp; self.pairPin = pin; self.trustedPeers = loadedTrusted
+        self.lanURLSession = makeLanURLSession(reqTimeout: 15, resTimeout: 180, delegate: LocalSendInsecureLanDelegate())
+        self.uploadURLSession = makeLanURLSession(reqTimeout: 60, resTimeout: 600, delegate: LocalSendInsecureLanDelegate())
+        self.runtime = LocalSendRuntimeState(fingerprint: fp, alias: vault.deviceAlias.nilIfBlank ?? UIDevice.current.name, pairPin: pin, trustedPeers: loadedTrusted)
         self.lastKnownEndpoints = ud.stringArray(forKey: "wp_last_peer_endpoints") ?? []
         let rt = self.runtime
-        vault.onAliasChanged = { newAlias in
-            rt.updateAlias(newAlias)
-        }
+        vault.onAliasChanged = { rt.updateAlias($0) }
     }
 
+    deinit {
+        beaconTask?.cancel(); reconcileTask?.cancel(); enrichmentTask?.cancel(); activePullTask?.cancel()
+        transferCoordinator.invalidate(); lanURLSession.invalidateAndCancel(); uploadURLSession.invalidateAndCancel()
+        runtime.stopSockets()
+    }
+
+    // MARK: - Unified LANClient Helpers
+    nonisolated private static func queryEnc(_ raw: String) -> String { raw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? raw }
+
+    nonisolated static func peerURL(peer: LocalSendPeer, path: String, query: [(String, String)] = [], authToken: String? = nil) -> URL? {
+        var qs = query.map { "\($0.0)=\(queryEnc($0.1))" }
+        if let tok = authToken, !tok.isEmpty { qs.append("authToken=\(queryEnc(tok))") }
+        return URL(string: "\(peer.scheme)://\(peer.ip):\(peer.port)\(path)\(qs.isEmpty ? "" : "?\(qs.joined(separator: "&"))")")
+    }
+
+    nonisolated static func makeRequest(
+        peer: LocalSendPeer, path: String, query: [(String, String)] = [], method: String = "GET",
+        timeout: TimeInterval = 15, cachePolicy: URLRequest.CachePolicy = .reloadIgnoringLocalCacheData,
+        body: Data? = nil, contentType: String? = nil, token: String? = nil
+    ) -> URLRequest? {
+        guard let url = peerURL(peer: peer, path: path, query: query) else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = method; req.cachePolicy = cachePolicy; req.httpBody = body
+        if let contentType { req.setValue(contentType, forHTTPHeaderField: "Content-Type") }
+        if let token, !token.isEmpty { req.setValue(token, forHTTPHeaderField: "X-WallPull-Token") }
+        return req
+    }
+
+    private func authedData(
+        peer: LocalSendPeer, path: String, query: [(String, String)] = [], method: String = "GET",
+        timeout: TimeInterval = 15, body: Data? = nil, contentType: String? = nil
+    ) async -> (data: Data, status: Int)? {
+        guard let req = Self.makeRequest(peer: peer, path: path, query: query, method: method, timeout: timeout, body: body, contentType: contentType, token: authToken(for: peer)),
+              let (data, resp) = try? await lanURLSession.data(for: req),
+              let http = resp as? HTTPURLResponse else { return nil }
+        if http.statusCode == 401 { handleUnauthorizedPeer(peer); return (data, 401) }
+        if (200...299).contains(http.statusCode) { touchPeerAlive(fingerprint: peer.fingerprint) }
+        return (data, http.statusCode)
+    }
+
+    nonisolated private static func decodeDeviceInfo(_ obj: Any?) -> LocalSendDeviceInfo? {
+        guard let obj, let bytes = try? JSONSerialization.data(withJSONObject: obj) else { return nil }
+        return try? JSONDecoder().decode(LocalSendDeviceInfo.self, from: bytes)
+    }
+
+    func cancelActiveTransfer() {
+        transferCancelled = true; transferCoordinator.cancelAll(); activePullTask?.cancel()
+        vault?.showToast("正在安全停止当前传输…")
+    }
+
+    // MARK: - Trust & Pairing
     private func persistTrustedPeers(_ list: [TrustedLanPeerRecord]) {
         trustedPeers = list
-        if let encoded = try? JSONEncoder().encode(list) {
-            UserDefaults.standard.set(encoded, forKey: trustedPeersKey)
-        }
+        if let encoded = try? JSONEncoder().encode(list) { UserDefaults.standard.set(encoded, forKey: "wp_lan_trusted_peers") }
     }
-
     func rotatePairPin() {
         let nextPin = String(format: "%04d", Int.random(in: 0...9999))
-        pairPin = nextPin
-        UserDefaults.standard.set(nextPin, forKey: pairPinKey)
-        runtime.updatePairPin(nextPin)
-        vault?.showToast("已刷新配对码：\(nextPin)")
+        pairPin = nextPin; UserDefaults.standard.set(nextPin, forKey: "wp_lan_pair_pin")
+        runtime.updatePairPin(nextPin); vault?.showToast("已刷新配对码：\(nextPin)")
     }
-
-    func clearTrustedPeers() {
-        runtime.clearTrustedPeers()
-        persistTrustedPeers([])
-        pcCatalog = []
-        vault?.showToast("已解除所有设备配对")
-    }
-
-    private func handleUnauthorizedPeer(_ peer: LocalSendPeer) {
-        let updated = runtime.clearOutgoingToken(for: peer.fingerprint)
-        persistTrustedPeers(updated)
-        pairingRequiredPeer = peer
-    }
-
-    func isPeerTrusted(_ peer: LocalSendPeer) -> Bool {
-        runtime.outgoingToken(for: peer.fingerprint) != nil
-    }
-
-    nonisolated func authToken(for peer: LocalSendPeer) -> String? {
-        runtime.outgoingToken(for: peer.fingerprint)
-    }
-
+    func clearTrustedPeers() { runtime.clearTrustedPeers(); persistTrustedPeers([]); pcCatalog = []; vault?.showToast("已解除所有设备配对") }
+    private func handleUnauthorizedPeer(_ peer: LocalSendPeer) { persistTrustedPeers(runtime.clearOutgoingToken(for: peer.fingerprint)); pairingRequiredPeer = peer }
+    func isPeerTrusted(_ peer: LocalSendPeer) -> Bool { runtime.outgoingToken(for: peer.fingerprint) != nil }
+    nonisolated func authToken(for peer: LocalSendPeer) -> String? { runtime.outgoingToken(for: peer.fingerprint) }
     nonisolated func applyAuthHeader(_ req: inout URLRequest, for peer: LocalSendPeer) {
-        if let tok = runtime.outgoingToken(for: peer.fingerprint) {
-            req.setValue(tok, forHTTPHeaderField: "X-WallPull-Token")
-        }
+        if let tok = runtime.outgoingToken(for: peer.fingerprint) { req.setValue(tok, forHTTPHeaderField: "X-WallPull-Token") }
     }
 
     func pair(with peer: LocalSendPeer, pin: String) async -> (ok: Bool, message: String) {
-        let cleanPin = pin.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard cleanPin.count == 4, cleanPin.allSatisfy(\.isNumber) else {
-            return (false, "请输入 4 位数字配对码")
-        }
+        let cleanPin = pin.trimmed
+        guard cleanPin.count == 4, cleanPin.allSatisfy(\.isNumber) else { return (false, "请输入 4 位数字配对码") }
         let clientToken = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let info = deviceInfo(announce: nil)
-        guard let infoData = try? JSONEncoder().encode(info),
-              let infoObj = try? JSONSerialization.jsonObject(with: infoData),
-              let url = URL(string: "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/wallpull/pair"),
-              let body = try? JSONSerialization.data(withJSONObject: [
-                  "info": infoObj,
-                  "pin": cleanPin,
-                  "clientToken": clientToken,
-              ]) else {
-            return (false, "构造配对请求失败")
-        }
-
-        var req = URLRequest(url: url, timeoutInterval: 8.0)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = body
+        guard let infoObj = runtime.deviceInfoJSON(),
+              let body = try? JSONSerialization.data(withJSONObject: ["info": infoObj, "pin": cleanPin, "clientToken": clientToken]),
+              let req = Self.makeRequest(peer: peer, path: "/api/localsend/v2/wallpull/pair", method: "POST", timeout: 8, body: body, contentType: "application/json")
+        else { return (false, "构造配对请求失败") }
 
         do {
             let (data, resp) = try await lanURLSession.data(for: req)
-            guard let http = resp as? HTTPURLResponse else {
-                return (false, "对方设备响应无效")
-            }
+            guard let http = resp as? HTTPURLResponse else { return (false, "对方设备响应无效") }
             let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-            if http.statusCode == 200, let serverToken = obj["token"] as? String, !serverToken.isEmpty {
-                let remoteFP = (obj["fingerprint"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? peer.fingerprint
-                let remoteAlias = (obj["alias"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? peer.alias
-                let rec = TrustedLanPeerRecord(
-                    fingerprint: remoteFP,
-                    alias: remoteAlias,
-                    incomingToken: clientToken,
-                    outgoingToken: serverToken
-                )
-                let updated = runtime.upsertTrustedPeer(rec, alternateFingerprint: peer.fingerprint)
-                persistTrustedPeers(updated)
+            if http.statusCode == 200, let serverToken = (obj["token"] as? String)?.nilIfBlank {
+                let remoteFP = (obj["fingerprint"] as? String)?.nilIfBlank ?? peer.fingerprint
+                let remoteAlias = (obj["alias"] as? String)?.nilIfBlank ?? peer.alias
+                persistTrustedPeers(runtime.upsertTrustedPeer(TrustedLanPeerRecord(fingerprint: remoteFP, alias: remoteAlias, incomingToken: clientToken, outgoingToken: serverToken), alternateFingerprint: peer.fingerprint))
                 pairingRequiredPeer = nil
-                upsertPeer(peer, authVerified: true)
-                touchPeerAlive(fingerprint: peer.fingerprint)
+                upsertPeer(peer, authVerified: true); touchPeerAlive(fingerprint: peer.fingerprint)
                 vault?.showToast("已与「\(remoteAlias)」完成配对")
                 return (true, "已与「\(remoteAlias)」完成配对")
             }
-            let msg = (obj["message"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? (http.statusCode == 429 ? "配对尝试过于频繁，请稍后再试" : "配对码错误")
-            return (false, msg)
-        } catch {
-            return (false, "无法连接到「\(peer.alias)」：\(error.localizedDescription)")
-        }
+            return (false, (obj["message"] as? String)?.nilIfBlank ?? (http.statusCode == 429 ? "配对尝试过于频繁，请稍后再试" : "配对码错误"))
+        } catch { return (false, "无法连接到「\(peer.alias)」：\(error.localizedDescription)") }
     }
 
-    nonisolated private func snapshotDeviceInfo(announce: Bool? = nil) -> LocalSendDeviceInfo {
-        runtime.deviceInfo(announce: announce)
-    }
+    func selectPeer(_ peer: LocalSendPeer) { selectedPeerFingerprint = peer.fingerprint; objectWillChange.send() }
 
-    func selectPeer(_ peer: LocalSendPeer) {
-        selectedPeerFingerprint = peer.fingerprint
-        objectWillChange.send()
-    }
-
+    // MARK: - Lifecycle & Discovery
     func start() {
         refreshLocalIP()
-        if !runtime.isHTTPBound && !isStartingHTTP {
-            startHTTPServer()
-        }
-        if !runtime.isUDPBound && !isStartingUDP {
-            startUDPMulticast()
-        }
+        if !runtime.isHTTPBound && !isStartingHTTP { startHTTPServer() }
+        if !runtime.isUDPBound && !isStartingUDP { startUDPMulticast() }
         beaconTask?.cancel()
-        beaconTask = Task {
+        beaconTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 250_000_000)
-            await heartbeatPeersAndEndpoints()
-            await scanNetwork()
+            guard !Task.isCancelled else { return }
+            await self?.heartbeatPeersAndEndpoints()
+            await self?.scanNetwork()
             while !Task.isCancelled {
-                sendMulticastAnnouncement(announce: true)
-                await heartbeatPeersAndEndpoints()
+                if let svc = self {
+                    svc.sendMulticastAnnouncement(announce: true)
+                    await svc.heartbeatPeersAndEndpoints()
+                } else {
+                    return
+                }
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
             }
         }
     }
 
     func handleAppDidBecomeActive() {
-        refreshLocalIP()
-        if !runtime.isHTTPBound && !isStartingHTTP {
-            startHTTPServer()
-        }
-        if !runtime.isUDPBound && !isStartingUDP {
-            startUDPMulticast()
+        let currentIP = Self.detectPhysicalWiFiIPv4()
+        localIP = currentIP ?? "未连接 Wi-Fi"
+        if !runtime.isHTTPBound && !isStartingHTTP { startHTTPServer() }
+        if currentIP != lastBoundWiFiIP || !runtime.isUDPBound {
+            runtime.closeUDP()
+            if !isStartingUDP { startUDPMulticast() }
         }
         sendMulticastAnnouncement(announce: true)
         Task { [weak self] in
             guard let self else { return }
             await self.heartbeatPeersAndEndpoints()
-            if self.peers.isEmpty {
-                await self.scanNetwork()
-            }
+            if self.peers.isEmpty { await self.scanNetwork() }
         }
     }
 
-    func refreshLocalIP() {
-        localIP = Self.detectPhysicalWiFiIPv4() ?? "未连接 Wi-Fi"
+    func refreshLocalIP() { localIP = Self.detectPhysicalWiFiIPv4() ?? "未连接 Wi-Fi" }
+
+    nonisolated private static func probeRegister(
+        scheme: String, ip: String, port: Int, timeout: TimeInterval, infoData: Data, myFP: String, session: URLSession
+    ) async -> LocalSendPeer? {
+        guard let url = URL(string: "\(scheme)://\(ip):\(port)/api/localsend/v2/register") else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "POST"; req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = infoData
+        guard let (data, resp) = try? await session.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let info = try? JSONDecoder().decode(LocalSendDeviceInfo.self, from: data),
+              info.fingerprint != myFP, info.isWallPullDevice else { return nil }
+        return LocalSendPeer(info: info, ip: ip, fallbackPort: port, schemeOverride: scheme)
     }
 
-    func deviceInfo(announce: Bool? = nil) -> LocalSendDeviceInfo {
-        snapshotDeviceInfo(announce: announce)
-    }
-
+    /// 32-way concurrency-capped `/24` scan probing primary port `53417` first.
     func scanNetwork() async {
-        refreshLocalIP()
-        sendMulticastAnnouncement(announce: true)
+        guard !isScanning else { return }
+        refreshLocalIP(); sendMulticastAnnouncement(announce: true)
         guard let myIP = Self.detectPhysicalWiFiIPv4() else { return }
         let parts = myIP.split(separator: ".")
         guard parts.count == 4 else { return }
         let prefix = "\(parts[0]).\(parts[1]).\(parts[2])"
-        isScanning = true
-        defer { isScanning = false }
+        isScanning = true; defer { isScanning = false }
 
-        let infoPayload = deviceInfo(announce: nil)
-        let infoData = (try? JSONEncoder().encode(infoPayload)) ?? Data()
-        let myFP = fingerprint
+        let infoData = runtime.deviceInfoData() ?? Data(), myFP = fingerprint, session = lanURLSession
+        let hosts = (1...254).map { "\(prefix).\($0)" }.filter { $0 != myIP }
 
-        await withTaskGroup(of: LocalSendPeer?.self) { group in
-            for host in 1...254 {
-                let targetIP = "\(prefix).\(host)"
-                if targetIP == myIP { continue }
-                group.addTask { [lanURLSession] in
-                    for port in Self.wallpullPorts {
-                        let scheme = "http"
-                        guard let url = URL(string: "\(scheme)://\(targetIP):\(port)/api/localsend/v2/register") else { continue }
-                        var req = URLRequest(url: url, timeoutInterval: 0.45)
-                        req.httpMethod = "POST"
-                        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                        req.httpBody = infoData
-                        if let (data, resp) = try? await lanURLSession.data(for: req),
-                           let httpResp = resp as? HTTPURLResponse,
-                           httpResp.statusCode == 200,
-                           let peerInfo = try? JSONDecoder().decode(LocalSendDeviceInfo.self, from: data),
-                           peerInfo.fingerprint != myFP,
-                           peerInfo.isWallPullDevice {
-                            return LocalSendPeer(
-                                fingerprint: peerInfo.fingerprint,
-                                alias: peerInfo.alias,
-                                deviceModel: peerInfo.deviceModel,
-                                deviceType: peerInfo.deviceType,
-                                ip: targetIP,
-                                port: port,
-                                scheme: scheme,
-                                supportsWallPullCatalog: peerInfo.download ?? false,
-                                lastSeen: Date()
-                            )
+        func probePorts(_ ports: [Int]) async -> Bool {
+            var foundAny = false
+            await withTaskGroup(of: LocalSendPeer?.self) { group in
+                var idx = 0
+                func enqueueNext() {
+                    guard idx < hosts.count else { return }
+                    let ip = hosts[idx]; idx += 1
+                    group.addTask {
+                        for port in ports {
+                            if let p = await Self.probeRegister(scheme: "http", ip: ip, port: port, timeout: 0.45, infoData: infoData, myFP: myFP, session: session) { return p }
                         }
+                        return nil
                     }
-                    return nil
                 }
+                while idx < hosts.count && idx < 32 { enqueueNext() }
+                while let result = await group.next() { if let p = result { foundAny = true; upsertPeer(p) }; enqueueNext() }
             }
-            for await found in group {
-                if let p = found {
-                    upsertPeer(p)
-                }
-            }
+            return foundAny
         }
+
+        if !(await probePorts([Self.wallpullDefaultPort])) && peers.isEmpty { _ = await probePorts(Array(Self.wallpullPorts.dropFirst())) }
     }
 
     func connectManualIP(_ rawInput: String) async -> Bool {
-        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = rawInput.trimmed
         guard !trimmed.isEmpty else { return false }
-        let hostPort = trimmed.split(separator: ":")
-        let ip = String(hostPort[0])
-        let customPort = hostPort.count > 1 ? Int(hostPort[1]) : nil
-        let ports = customPort.map { [$0] } ?? Self.wallpullPorts
-        let infoData = (try? JSONEncoder().encode(deviceInfo(announce: nil))) ?? Data()
+        let hostPort = trimmed.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let ipPart = hostPort.first, !ipPart.isEmpty else { return false }
+        let ip = String(ipPart), ports = (hostPort.count > 1 ? Int(hostPort[1]) : nil).map { [$0] } ?? Self.wallpullPorts
+        let infoData = runtime.deviceInfoData() ?? Data()
 
         for port in ports {
             for scheme in ["http", "https"] {
-                guard let url = URL(string: "\(scheme)://\(ip):\(port)/api/localsend/v2/register") else { continue }
-                var req = URLRequest(url: url, timeoutInterval: 2.0)
-                req.httpMethod = "POST"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = infoData
-                if let (data, resp) = try? await lanURLSession.data(for: req),
-                   let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                   let info = try? JSONDecoder().decode(LocalSendDeviceInfo.self, from: data),
-                   info.isWallPullDevice {
-                    let peer = LocalSendPeer(
-                        fingerprint: info.fingerprint,
-                        alias: info.alias,
-                        deviceModel: info.deviceModel,
-                        deviceType: info.deviceType,
-                        ip: ip,
-                        port: port,
-                        scheme: scheme,
-                        supportsWallPullCatalog: info.download ?? false,
-                        lastSeen: Date()
-                    )
-                    upsertPeer(peer)
-                    selectPeer(peer)
-                    vault?.showToast("已连接：\(peer.alias)")
-                    return true
+                if let peer = await Self.probeRegister(scheme: scheme, ip: ip, port: port, timeout: 2, infoData: infoData, myFP: fingerprint, session: lanURLSession) {
+                    upsertPeer(peer, authVerified: false); selectPeer(peer); vault?.showToast("已连接：\(peer.alias)"); return true
                 }
             }
         }
@@ -847,519 +769,211 @@ final class LocalSendService: ObservableObject {
         return false
     }
 
+    private func authedDecode<T: Decodable>(_ type: T.Type, peer: LocalSendPeer, path: String, query: [(String, String)] = [], timeout: TimeInterval = 15) async -> (value: T?, status: Int)? {
+        guard let res = await authedData(peer: peer, path: path, query: query, timeout: timeout) else { return nil }
+        return (res.status == 200 ? (try? JSONDecoder().decode(type, from: res.data)) : nil, res.status)
+    }
+
+    // MARK: - PC Catalog, Media URLs & Studio APIs
     func fetchPCCatalog(from peer: LocalSendPeer) async {
-        guard let url = URL(string: "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/wallpull/catalog") else { return }
-        isLoadingCatalog = true
-        catalogErrorMessage = nil
-        defer { isLoadingCatalog = false }
-        var req = URLRequest(url: url, timeoutInterval: 8.0)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        applyAuthHeader(&req, for: peer)
-        do {
-            let (data, resp) = try await lanURLSession.data(for: req)
-            guard let http = resp as? HTTPURLResponse else {
-                catalogErrorMessage = "无法连接到「\(peer.alias)」，请检查网络后重试"
-                return
-            }
-            if http.statusCode == 401 {
-                handleUnauthorizedPeer(peer)
-                catalogErrorMessage = nil
-                return
-            }
-            guard http.statusCode == 200,
-                  let items = try? JSONDecoder().decode([PCCatalogItem].self, from: data) else {
-                catalogErrorMessage = "获取「\(peer.alias)」壁纸目录失败，请重试"
-                return
-            }
-            touchPeerAlive(fingerprint: peer.fingerprint)
-            pairingRequiredPeer = nil
-            catalogErrorMessage = nil
-            pcCatalog = items
-            reconcileTask?.cancel()
-            reconcileTask = Task { [weak self] in
-                await self?.reconcileVaultWithCatalog(items, peer: peer)
-            }
-        } catch {
-            if (error as? CancellationError) == nil {
-                catalogErrorMessage = "无法连接到「\(peer.alias)」，请检查网络后重试"
-            }
+        guard !isLoadingCatalog else { return }
+        isLoadingCatalog = true; catalogErrorMessage = nil; defer { isLoadingCatalog = false }
+        guard let res = await authedDecode([PCCatalogItem].self, peer: peer, path: "/api/localsend/v2/wallpull/catalog", timeout: 8) else {
+            catalogErrorMessage = "无法连接到「\(peer.alias)」，请检查网络后重试"; return
         }
+        if res.status == 401 { catalogErrorMessage = nil; return }
+        guard let items = res.value else { catalogErrorMessage = "获取「\(peer.alias)」壁纸目录失败，请重试"; return }
+        pairingRequiredPeer = nil; catalogErrorMessage = nil; pcCatalog = items
+        reconcileTask?.cancel()
+        reconcileTask = Task { [weak self] in await self?.reconcileVaultWithCatalog(items, peer: peer) }
     }
 
-    func pcThumbURL(for item: PCCatalogItem, peer: LocalSendPeer) -> URL? {
-        let encoded = item.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? item.id
-        var raw = "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/wallpull/thumb?id=\(encoded)"
-        if let tok = authToken(for: peer)?.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-            raw += "&authToken=\(tok)"
-        }
-        return URL(string: raw)
-    }
-
-    func pcAssetURL(for item: PCCatalogItem, peer: LocalSendPeer, variantIndex: Int = 0) -> URL? {
-        let encoded = item.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? item.id
-        var raw = "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/wallpull/asset?id=\(encoded)&index=\(variantIndex)"
-        if let tok = authToken(for: peer)?.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-            raw += "&authToken=\(tok)"
-        }
-        return URL(string: raw)
-    }
-
-    func pcPreviewVideoURL(for item: PCCatalogItem, peer: LocalSendPeer) -> URL? {
-        let encoded = item.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? item.id
-        var raw = "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/wallpull/preview-video?id=\(encoded)"
-        if let tok = authToken(for: peer)?.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-            raw += "&authToken=\(tok)"
-        }
-        return URL(string: raw)
-    }
-
-    func cachedThumbImage(for item: PCCatalogItem, peer: LocalSendPeer) -> UIImage? {
-        PCThumbnailCache.shared.image(forKey: "\(peer.ip):\(item.id)")
-    }
-
+    func pcThumbURL(for item: PCCatalogItem, peer: LocalSendPeer) -> URL? { Self.peerURL(peer: peer, path: "/api/localsend/v2/wallpull/thumb", query: [("id", item.id)], authToken: authToken(for: peer)) }
+    func pcAssetURL(for item: PCCatalogItem, peer: LocalSendPeer, variantIndex: Int = 0) -> URL? { Self.peerURL(peer: peer, path: "/api/localsend/v2/wallpull/asset", query: [("id", item.id), ("index", "\(variantIndex)")], authToken: authToken(for: peer)) }
+    func pcPreviewVideoURL(for item: PCCatalogItem, peer: LocalSendPeer) -> URL? { Self.peerURL(peer: peer, path: "/api/localsend/v2/wallpull/preview-video", query: [("id", item.id)], authToken: authToken(for: peer)) }
+    func cachedThumbImage(for item: PCCatalogItem, peer: LocalSendPeer) -> UIImage? { PCThumbnailCache.shared.image(forKey: "\(peer.ip):\(item.id)") }
     func makePCThumbRequest(for item: PCCatalogItem, peer: LocalSendPeer) -> URLRequest? {
         guard let url = pcThumbURL(for: item, peer: peer) else { return nil }
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        req.cachePolicy = .returnCacheDataElseLoad
-        applyAuthHeader(&req, for: peer)
-        return req
-    }
-
-    func loadCachedPCThumb(for item: PCCatalogItem, peer: LocalSendPeer) async -> UIImage? {
-        let key = "\(peer.ip):\(item.id)"
-        if let cached = PCThumbnailCache.shared.image(forKey: key) {
-            return cached
-        }
-        guard let req = makePCThumbRequest(for: item, peer: peer) else { return nil }
-        let res = await PCThumbnailCache.shared.loadOrFetch(cacheKey: key, request: req, session: lanURLSession)
-        if res.unauthorized {
-            handleUnauthorizedPeer(peer)
-        }
-        return res.image
-    }
-
-    private func reconcileVaultWithCatalog(_ catalog: [PCCatalogItem], peer: LocalSendPeer) async {
-        guard let vault else { return }
-        let byRemote = Dictionary(uniqueKeysWithValues: catalog.map { ($0.id, $0) })
-        let byTitle = Dictionary(catalog.map { ($0.title, $0) }, uniquingKeysWith: { a, _ in a })
-        let session = lanURLSession
-
-        let snapshot = vault.items
-        for existing in snapshot {
-            if Task.isCancelled { return }
-            while !activePullIDs.isEmpty && !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 250_000_000)
-            }
-            if Task.isCancelled { return }
-            if enrichmentQueue.contains(where: { $0.localItemID == existing.id }) {
-                continue
-            }
-            guard vault.items.contains(where: { $0.id == existing.id }) else {
-                continue
-            }
-            let matchedPC: PCCatalogItem?
-            if let rid = existing.remoteID, !rid.isEmpty {
-                matchedPC = byRemote[rid]
-            } else {
-                matchedPC = byTitle[existing.title].flatMap {
-                    ($0.mediaType == existing.mediaType.rawValue && $0.fileSize == existing.fileSize) ? $0 : nil
-                }
-            }
-            guard let pcItem = matchedPC else {
-                continue
-            }
-            let needRemoteID = existing.remoteID == nil
-            let needRating = existing.contentRating == nil && !(pcItem.contentRating?.isEmpty ?? true)
-            let needLayers = pcItem.supportsStudio && existing.hasSceneLayers != true
-            if needRemoteID || needRating || needLayers {
-                vault.updateItemMetadata(id: existing.id) {
-                    if needRemoteID { $0.remoteID = pcItem.id }
-                    if needRating { $0.contentRating = pcItem.contentRating }
-                    if needLayers { $0.hasSceneLayers = true }
-                }
-            }
-            if pcItem.isVideo && existing.previewVideoFileName == nil {
-                if let prevName = await Self.downloadPreviewVideo(for: pcItem, localItemID: existing.id, peer: peer, previewsDir: vault.previewsDir, session: session, token: authToken(for: peer)) {
-                    vault.updateItemMetadata(id: existing.id) { $0.previewVideoFileName = prevName }
-                }
-            }
-            if !pcItem.isVideo, (pcItem.assetCount ?? 1) > 1, (existing.additionalFiles ?? []).isEmpty {
-                let extras = await Self.downloadAdditionalVariants(for: pcItem, localItemID: existing.id, peer: peer, mediaDir: vault.mediaDir, session: session, token: authToken(for: peer))
-                if !extras.isEmpty {
-                    vault.updateItemMetadata(id: existing.id) { $0.additionalFiles = extras }
-                }
-            }
-            if pcItem.hasMusic && (existing.audioTracks ?? []).isEmpty {
-                let tracks = await downloadAudioTracks(for: pcItem, localItemID: existing.id, peer: peer, audioDir: vault.audioDir)
-                if !tracks.isEmpty {
-                    vault.updateItemMetadata(id: existing.id) { $0.audioTracks = tracks }
-                }
-            }
-        }
-        vault.flushCatalogSaveNow()
-    }
-
-    nonisolated private static func parseResolutionDimensions(_ raw: String?) -> (CGFloat, CGFloat)? {
-        guard let raw else { return nil }
-        let nums = raw.components(separatedBy: CharacterSet.decimalDigits.inverted)
-            .filter { !$0.isEmpty }
-            .compactMap { Double($0) }
-        guard nums.count >= 2, nums[0] > 0, nums[1] > 0 else { return nil }
-        return (CGFloat(nums[0]), CGFloat(nums[1]))
-    }
-
-    nonisolated private static func downloadPreviewVideo(
-        for pcItem: PCCatalogItem,
-        localItemID: String,
-        peer: LocalSendPeer,
-        previewsDir: URL,
-        session: URLSession,
-        token: String?
-    ) async -> String? {
-        guard pcItem.isVideo else { return nil }
-        let encodedId = pcItem.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? pcItem.id
-        guard let url = URL(string: "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/wallpull/preview-video?id=\(encodedId)") else {
-            return nil
-        }
-        var req = URLRequest(url: url, timeoutInterval: 45)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        if let token, !token.isEmpty {
-            req.setValue(token, forHTTPHeaderField: "X-WallPull-Token")
-        }
-        if let (tmpURL, resp) = try? await session.download(for: req) {
-            defer { try? FileManager.default.removeItem(at: tmpURL) }
-            if let http = resp as? HTTPURLResponse,
-               http.statusCode == 200 || http.statusCode == 206 {
-                let localName = "\(localItemID)_prev_hd.mp4"
-                let dst = previewsDir.appendingPathComponent(localName)
-                try? FileManager.default.removeItem(at: dst)
-                if (try? FileManager.default.moveItem(at: tmpURL, to: dst)) != nil {
-                    let asset = AVURLAsset(url: dst)
-                    if let track = asset.tracks(withMediaType: .video).first {
-                        let transformed = track.naturalSize.applying(track.preferredTransform)
-                        let pw = abs(transformed.width)
-                        let ph = abs(transformed.height)
-                        let minResOk = max(pw, ph) >= 900
-                        var aspectOk = pw > 1 && ph > 1
-                        if aspectOk, let (sw, sh) = parseResolutionDimensions(pcItem.resolution) {
-                            let srcRatio = sw / max(1, sh)
-                            let prevRatio = pw / max(1, ph)
-                            aspectOk = abs(prevRatio - srcRatio) <= 0.16
-                        }
-                        if minResOk && aspectOk {
-                            return localName
-                        }
-                    }
-                    try? FileManager.default.removeItem(at: dst)
-                    return nil
-                }
-            }
-        }
-        return nil
-    }
-
-    nonisolated private static func downloadAdditionalVariants(
-        for pcItem: PCCatalogItem,
-        localItemID: String,
-        peer: LocalSendPeer,
-        mediaDir: URL,
-        session: URLSession,
-        token: String?
-    ) async -> [String] {
-        let count = pcItem.assetCount ?? 1
-        guard count > 1 else { return [] }
-        let encodedId = pcItem.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? pcItem.id
-        let fallbackExt = URL(fileURLWithPath: pcItem.fileName).pathExtension.lowercased()
-        let safeExt = fallbackExt.isEmpty ? "png" : fallbackExt
-        var out: [String] = []
-        for idx in 1..<count {
-            guard let url = URL(string: "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/wallpull/asset?id=\(encodedId)&index=\(idx)") else {
-                continue
-            }
-            var req = URLRequest(url: url, timeoutInterval: 90)
-            req.cachePolicy = .reloadIgnoringLocalCacheData
-            if let token, !token.isEmpty {
-                req.setValue(token, forHTTPHeaderField: "X-WallPull-Token")
-            }
-            if let (tmpURL, resp) = try? await session.download(for: req) {
-                defer { try? FileManager.default.removeItem(at: tmpURL) }
-                if let http = resp as? HTTPURLResponse,
-                   http.statusCode == 200 || http.statusCode == 206 {
-                    let suggestedExt = (resp.suggestedFilename.map { URL(fileURLWithPath: $0).pathExtension.lowercased() }) ?? ""
-                    let ext = suggestedExt.isEmpty ? safeExt : suggestedExt
-                    let localName = "\(localItemID)_v\(idx).\(ext)"
-                    let dst = mediaDir.appendingPathComponent(localName)
-                    try? FileManager.default.removeItem(at: dst)
-                    if (try? FileManager.default.moveItem(at: tmpURL, to: dst)) != nil {
-                        out.append(localName)
-                    }
-                }
-            }
-        }
-        return out
-    }
-
-    private func downloadAudioTracks(
-        for pcItem: PCCatalogItem,
-        localItemID: String,
-        peer: LocalSendPeer,
-        audioDir: URL
-    ) async -> [VaultAudioTrack] {
-        guard let dtos = pcItem.audioTracks, !dtos.isEmpty else { return [] }
-        var out: [VaultAudioTrack] = []
-        let encodedId = pcItem.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? pcItem.id
-        for dto in dtos {
-            if dto.isEmbedded == true && pcItem.isVideo {
-                continue
-            }
-            guard let url = URL(string: "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/wallpull/audio?id=\(encodedId)&track=\(dto.index)") else {
-                continue
-            }
-            var req = URLRequest(url: url, timeoutInterval: 45)
-            req.cachePolicy = .reloadIgnoringLocalCacheData
-            applyAuthHeader(&req, for: peer)
-            if let (tmpURL, resp) = try? await lanURLSession.download(for: req) {
-                defer { try? FileManager.default.removeItem(at: tmpURL) }
-                if let http = resp as? HTTPURLResponse, http.statusCode == 200 || http.statusCode == 206 {
-                    let ext = URL(fileURLWithPath: dto.fileName).pathExtension.lowercased()
-                    let safeExt = ext.isEmpty ? "mp3" : ext
-                    let localName = "\(localItemID)_\(dto.index).\(safeExt)"
-                    let dst = audioDir.appendingPathComponent(localName)
-                    try? FileManager.default.removeItem(at: dst)
-                    if (try? FileManager.default.moveItem(at: tmpURL, to: dst)) != nil {
-                        out.append(VaultAudioTrack(
-                            id: "\(localItemID)_\(dto.index)",
-                            title: dto.name,
-                            fileName: localName,
-                            durationSeconds: nil
-                        ))
-                    }
-                }
-            }
-        }
-        return out
+        var req = URLRequest(url: url, timeoutInterval: 10); req.cachePolicy = .returnCacheDataElseLoad
+        applyAuthHeader(&req, for: peer); return req
     }
 
     func fetchStudioManifest(remoteID: String, peer: LocalSendPeer) async -> StudioManifestDTO? {
-        let enc = remoteID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? remoteID
-        guard let url = URL(string: "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/wallpull/studio/manifest?id=\(enc)") else {
-            return nil
-        }
-        var req = URLRequest(url: url, timeoutInterval: 15)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        applyAuthHeader(&req, for: peer)
-        guard let (data, resp) = try? await lanURLSession.data(for: req),
-              let http = resp as? HTTPURLResponse else {
-            return nil
-        }
-        if http.statusCode == 401 {
-            handleUnauthorizedPeer(peer)
-            return nil
-        }
-        guard http.statusCode == 200 else {
-            return nil
-        }
-        touchPeerAlive(fingerprint: peer.fingerprint)
-        return try? JSONDecoder().decode(StudioManifestDTO.self, from: data)
+        await authedDecode(StudioManifestDTO.self, peer: peer, path: "/api/localsend/v2/wallpull/studio/manifest", query: [("id", remoteID)], timeout: 15)?.value
     }
 
-    func renderStudioFrame(
-        remoteID: String,
-        visibleLayers: [Int],
-        maxDimension: Int = 2048,
-        preserveTransparency: Bool = true,
-        trimBounds: Bool = false,
-        peer: LocalSendPeer
-    ) async -> UIImage? {
-        guard let url = URL(string: "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/wallpull/studio/render") else {
-            return nil
-        }
-        let bodyObj: [String: Any] = [
-            "id": remoteID,
-            "visibleLayers": visibleLayers,
-            "maxDimension": maxDimension,
-            "preserveTransparency": preserveTransparency,
-            "trimBounds": trimBounds,
-        ]
-        guard let body = try? JSONSerialization.data(withJSONObject: bodyObj) else { return nil }
-        var req = URLRequest(url: url, timeoutInterval: 30)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        applyAuthHeader(&req, for: peer)
-        req.httpBody = body
-        guard let (data, resp) = try? await lanURLSession.data(for: req),
-              let http = resp as? HTTPURLResponse else {
-            return nil
-        }
-        if http.statusCode == 401 {
-            handleUnauthorizedPeer(peer)
-            return nil
-        }
-        guard http.statusCode == 200 else {
-            return nil
-        }
-        touchPeerAlive(fingerprint: peer.fingerprint)
-        return UIImage(data: data)
+    func renderStudioFrame(remoteID: String, visibleLayers: [Int], maxDimension: Int = 2048, preserveTransparency: Bool = true, trimBounds: Bool = false, peer: LocalSendPeer) async -> UIImage? {
+        let bodyObj: [String: Any] = ["id": remoteID, "visibleLayers": visibleLayers, "maxDimension": maxDimension, "preserveTransparency": preserveTransparency, "trimBounds": trimBounds]
+        guard let body = try? JSONSerialization.data(withJSONObject: bodyObj),
+              let res = await authedData(peer: peer, path: "/api/localsend/v2/wallpull/studio/render", method: "POST", timeout: 30, body: body, contentType: "application/json"),
+              res.status == 200 else { return nil }
+        let rawData = res.data
+        return await Task.detached(priority: .userInitiated) { UIImage(data: rawData).map { $0.preparingForDisplay() ?? $0 } }.value
     }
 
     func fetchAndCacheOfflineBundle(remoteID: String, localItemID: String, peer: LocalSendPeer) async -> OfflineStudioBundle? {
-        guard let vault else { return nil }
-        let enc = remoteID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? remoteID
-        guard let url = URL(string: "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/wallpull/studio/offline-bundle?id=\(enc)") else {
-            return nil
-        }
-        var req = URLRequest(url: url, timeoutInterval: 45)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        applyAuthHeader(&req, for: peer)
-        guard let (data, resp) = try? await lanURLSession.data(for: req),
-              let http = resp as? HTTPURLResponse else {
-            return nil
-        }
-        if http.statusCode == 401 {
-            handleUnauthorizedPeer(peer)
-            return nil
-        }
-        guard http.statusCode == 200 else {
-            return nil
-        }
-        touchPeerAlive(fingerprint: peer.fingerprint)
-        let decodedBundle = await Task.detached(priority: .userInitiated) { () -> (OfflineStudioBundle, [String: Data])? in
-            guard let dto = try? JSONDecoder().decode(OfflineBundleResponseDTO.self, from: data) else {
-                return nil
-            }
-            var layers: [OfflineStudioGroupLayer] = []
-            var pngMap: [String: Data] = [:]
+        guard let vault, let res = await authedData(peer: peer, path: "/api/localsend/v2/wallpull/studio/offline-bundle", query: [("id", remoteID)], timeout: 45),
+              res.status == 200 else { return nil }
+        let rawData = res.data
+        let decoded = await Task.detached(priority: .userInitiated) { () -> (OfflineStudioBundle, [String: Data])? in
+            guard let dto = try? JSONDecoder().decode(OfflineBundleResponseDTO.self, from: rawData) else { return nil }
+            var layers: [OfflineStudioGroupLayer] = [], pngMap: [String: Data] = [:]
             for (idx, g) in dto.groups.enumerated() {
                 guard let png = Data(base64Encoded: g.pngBase64) else { continue }
-                let fileName = "grp_\(idx).png"
-                pngMap[fileName] = png
-                layers.append(OfflineStudioGroupLayer(
-                    key: g.key,
-                    title: g.title,
-                    role: g.role,
-                    defaultVisible: g.defaultVisible,
-                    pngFileName: fileName
-                ))
+                let fn = "grp_\(idx).png"; pngMap[fn] = png
+                layers.append(OfflineStudioGroupLayer(key: g.key, title: g.title, role: g.role, defaultVisible: g.defaultVisible, pngFileName: fn))
             }
-            guard !layers.isEmpty else { return nil }
-            let bundle = OfflineStudioBundle(
-                canvasWidth: dto.manifest.canvasWidth,
-                canvasHeight: dto.manifest.canvasHeight,
-                groups: layers
-            )
-            return (bundle, pngMap)
+            return layers.isEmpty ? nil : (OfflineStudioBundle(canvasWidth: dto.manifest.canvasWidth, canvasHeight: dto.manifest.canvasHeight, groups: layers), pngMap)
         }.value
-        guard let (bundle, pngMap) = decodedBundle else { return nil }
+        guard let (bundle, pngMap) = decoded else { return nil }
         await vault.saveOfflineStudioBundleAsync(bundle, groupImages: pngMap, for: localItemID)
         return bundle
     }
 
-    private enum MainAssetDownloadOutcome {
-        case success(VaultItem)
-        case pairingRequired
-        case failed
-        case cancelled
+    // MARK: - Unified Catalog Reconciliation & Secondary Asset Enrichment
+    private func enrichSecondaryAssets(pcItem: PCCatalogItem, localItemID: String, peer: LocalSendPeer, generateLocalPreviewFallback: Bool, prefetchStudio: Bool) async {
+        guard let vault, let existing = vault.items.first(where: { $0.id == localItemID }) else { return }
+        let session = lanURLSession, token = authToken(for: peer)
+
+        if pcItem.isVideo && existing.previewVideoFileName == nil {
+            var prev = await Self.downloadPreviewVideo(for: pcItem, localItemID: localItemID, peer: peer, previewsDir: vault.previewsDir, session: session, token: token)
+            if prev == nil && generateLocalPreviewFallback, let live = vault.items.first(where: { $0.id == localItemID }) {
+                prev = await LocalVaultStore.generateLightweightVideoPreview(srcURL: vault.mediaURL(for: live), id: localItemID, previewsDir: vault.previewsDir)
+            }
+            if let prev { vault.updateItemMetadata(id: localItemID) { $0.previewVideoFileName = prev } }
+        }
+        if !pcItem.isVideo, (pcItem.assetCount ?? 1) > 1, (existing.additionalFiles ?? []).isEmpty {
+            let extras = await Self.downloadAdditionalVariants(for: pcItem, localItemID: localItemID, peer: peer, mediaDir: vault.mediaDir, session: session, token: token)
+            if !extras.isEmpty { vault.updateItemMetadata(id: localItemID) { $0.additionalFiles = extras } }
+        }
+        if pcItem.hasMusic, (existing.audioTracks ?? []).isEmpty {
+            let tracks = await Self.downloadAudioTracks(for: pcItem, localItemID: localItemID, peer: peer, audioDir: vault.audioDir, session: session, token: token)
+            if !tracks.isEmpty { vault.updateItemMetadata(id: localItemID) { $0.audioTracks = tracks } }
+        }
+        if prefetchStudio && pcItem.supportsStudio {
+            _ = await fetchAndCacheOfflineBundle(remoteID: pcItem.id, localItemID: localItemID, peer: peer)
+        }
     }
 
-    nonisolated private static func downloadMainAssetAndBuildVaultItem(
-        item: PCCatalogItem,
-        peer: LocalSendPeer,
-        token: String?,
-        coordinator: StreamingDownloadCoordinator,
-        mediaDir: URL,
-        thumbsDir: URL,
-        onBytes: @escaping @Sendable (Int64, Int64) -> Void
-    ) async -> MainAssetDownloadOutcome {
-        let encoded = item.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? item.id
-        guard let url = URL(string: "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/wallpull/asset?id=\(encoded)") else {
-            return .failed
-        }
-        var req = URLRequest(url: url, timeoutInterval: 210)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        if let token, !token.isEmpty {
-            req.setValue(token, forHTTPHeaderField: "X-WallPull-Token")
-        }
+    private func reconcileVaultWithCatalog(_ catalog: [PCCatalogItem], peer: LocalSendPeer) async {
+        guard let vault else { return }
+        let byRemote = Dictionary(catalog.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let byTitle = Dictionary(catalog.map { ($0.title, $0) }, uniquingKeysWith: { a, _ in a })
 
-        let localTempURL: URL
-        let httpResp: HTTPURLResponse
-        do {
-            (localTempURL, httpResp) = try await coordinator.download(request: req, onBytes: onBytes)
-        } catch {
-            let nsErr = error as NSError
-            if error is CancellationError || (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
-                return .cancelled
+        var matchedPairs: [(localID: String, pc: PCCatalogItem)] = []
+        var metaPatches: [String: (rid: String?, rating: String?, layers: Bool)] = [:]
+        for ex in vault.items {
+            let matchedPC: PCCatalogItem? = (ex.remoteID?.isEmpty == false)
+                ? byRemote[ex.remoteID ?? ""]
+                : byTitle[ex.title].flatMap { ($0.mediaType == ex.mediaType.rawValue && $0.fileSize == ex.fileSize) ? $0 : nil }
+            guard let pc = matchedPC else { continue }
+            matchedPairs.append((ex.id, pc))
+            let needRID = ex.remoteID == nil, needRating = ex.contentRating == nil && !(pc.contentRating?.isEmpty ?? true), needLayers = pc.supportsStudio && ex.hasSceneLayers != true
+            if needRID || needRating || needLayers { metaPatches[ex.id] = (needRID ? pc.id : nil, needRating ? pc.contentRating : nil, needLayers) }
+        }
+        if !metaPatches.isEmpty {
+            let patches = metaPatches
+            vault.patchItems { item in
+                guard let p = patches[item.id] else { return false }
+                if let rid = p.rid { item.remoteID = rid }
+                if let r = p.rating { item.contentRating = r }
+                if p.layers { item.hasSceneLayers = true }
+                return true
             }
-            return .failed
+        }
+        for pair in matchedPairs {
+            if Task.isCancelled { return }
+            while !activePullIDs.isEmpty && !Task.isCancelled { try? await Task.sleep(nanoseconds: 250_000_000) }
+            if Task.isCancelled || enrichmentQueue.contains(where: { $0.localItemID == pair.localID }) { continue }
+            await enrichSecondaryAssets(pcItem: pair.pc, localItemID: pair.localID, peer: peer, generateLocalPreviewFallback: false, prefetchStudio: false)
+        }
+        vault.saveCatalog()
+    }
+
+    nonisolated private static func authedDownloadToFile(peer: LocalSendPeer, path: String, query: [(String, String)], timeout: TimeInterval, destURL: URL, session: URLSession, token: String?) async -> (ok: Bool, suggestedFilename: String?) {
+        guard let req = makeRequest(peer: peer, path: path, query: query, timeout: timeout, token: token),
+              let (tmpURL, resp) = try? await session.download(for: req) else { return (false, nil) }
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 || http.statusCode == 206 else { return (false, nil) }
+        return (FileManager.default.replaceItem(at: destURL, movingFrom: tmpURL), resp.suggestedFilename)
+    }
+
+    nonisolated private static func downloadPreviewVideo(for pcItem: PCCatalogItem, localItemID: String, peer: LocalSendPeer, previewsDir: URL, session: URLSession, token: String?) async -> String? {
+        guard pcItem.isVideo else { return nil }
+        let localName = "\(localItemID)_prev_hd.mp4", dst = previewsDir.appendingPathComponent(localName)
+        guard (await authedDownloadToFile(peer: peer, path: "/api/localsend/v2/wallpull/preview-video", query: [("id", pcItem.id)], timeout: 45, destURL: dst, session: session, token: token)).ok else { return nil }
+        if let track = AVURLAsset(url: dst).tracks(withMediaType: .video).first {
+            let sz = track.naturalSize.applying(track.preferredTransform), pw = abs(sz.width), ph = abs(sz.height)
+            var aspectOk = pw > 1 && ph > 1
+            if aspectOk, let raw = pcItem.resolution {
+                let nums = raw.components(separatedBy: CharacterSet.decimalDigits.inverted).compactMap(Double.init)
+                if nums.count >= 2 && nums[0] > 0 && nums[1] > 0 { aspectOk = abs((pw / max(1, ph)) - (CGFloat(nums[0]) / max(1, CGFloat(nums[1])))) <= 0.16 }
+            }
+            if max(pw, ph) >= 900 && aspectOk { return localName }
+        }
+        try? FileManager.default.removeItem(at: dst); return nil
+    }
+
+    nonisolated private static func downloadAdditionalVariants(for pcItem: PCCatalogItem, localItemID: String, peer: LocalSendPeer, mediaDir: URL, session: URLSession, token: String?) async -> [String] {
+        let count = pcItem.assetCount ?? 1
+        guard count > 1 else { return [] }
+        let safeExt = pcItem.fileName.lowerPathExt.nilIfBlank ?? "png"
+        var out: [String] = []
+        for idx in 1..<count {
+            let tmpDst = mediaDir.appendingPathComponent("\(localItemID)_v\(idx).tmp")
+            let res = await authedDownloadToFile(peer: peer, path: "/api/localsend/v2/wallpull/asset", query: [("id", pcItem.id), ("index", "\(idx)")], timeout: 90, destURL: tmpDst, session: session, token: token)
+            guard res.ok else { continue }
+            let localName = "\(localItemID)_v\(idx).\(res.suggestedFilename?.lowerPathExt.nilIfBlank ?? safeExt)"
+            if FileManager.default.replaceItem(at: mediaDir.appendingPathComponent(localName), movingFrom: tmpDst) { out.append(localName) }
+            else { try? FileManager.default.removeItem(at: tmpDst) }
+        }
+        return out
+    }
+
+    nonisolated private static func downloadAudioTracks(for pcItem: PCCatalogItem, localItemID: String, peer: LocalSendPeer, audioDir: URL, session: URLSession, token: String?) async -> [VaultAudioTrack] {
+        guard let dtos = pcItem.audioTracks, !dtos.isEmpty else { return [] }
+        var out: [VaultAudioTrack] = []
+        for dto in dtos where !(dto.isEmbedded == true && pcItem.isVideo) {
+            let localName = "\(localItemID)_\(dto.index).\(dto.fileName.lowerPathExt.nilIfBlank ?? "mp3")"
+            let res = await authedDownloadToFile(peer: peer, path: "/api/localsend/v2/wallpull/audio", query: [("id", pcItem.id), ("track", "\(dto.index)")], timeout: 45, destURL: audioDir.appendingPathComponent(localName), session: session, token: token)
+            if res.ok { out.append(VaultAudioTrack(id: "\(localItemID)_\(dto.index)", title: dto.name, fileName: localName, durationSeconds: nil)) }
+        }
+        return out
+    }
+
+    // MARK: - Pull Catalog Items to iPad Vault
+    private enum MainAssetDownloadOutcome { case success(VaultItem), pairingRequired, failed, cancelled }
+
+    nonisolated private static func downloadMainAssetAndBuildVaultItem(
+        item: PCCatalogItem, peer: LocalSendPeer, token: String?, coordinator: StreamingDownloadCoordinator,
+        mediaDir: URL, thumbsDir: URL, onBytes: @escaping @Sendable (Int64, Int64) -> Void
+    ) async -> MainAssetDownloadOutcome {
+        guard let req = makeRequest(peer: peer, path: "/api/localsend/v2/wallpull/asset", query: [("id", item.id)], timeout: 210, token: token) else { return .failed }
+        let localTempURL: URL, httpResp: HTTPURLResponse
+        do { (localTempURL, httpResp) = try await coordinator.download(request: req, onBytes: onBytes) }
+        catch {
+            let ns = error as NSError
+            return (error is CancellationError || (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled)) ? .cancelled : .failed
         }
         defer { try? FileManager.default.removeItem(at: localTempURL) }
+        if httpResp.statusCode == 401 { return .pairingRequired }
+        guard httpResp.statusCode == 200 || httpResp.statusCode == 206 else { return .failed }
+        if Task.isCancelled { return .cancelled }
 
-        if httpResp.statusCode == 401 {
-            return .pairingRequired
-        }
-        guard httpResp.statusCode == 200 || httpResp.statusCode == 206 else {
-            return .failed
-        }
-        if Task.isCancelled {
-            return .cancelled
-        }
-
-        let newID = UUID().uuidString
-        let ext = URL(fileURLWithPath: item.fileName).pathExtension.lowercased()
-        let contentType = (httpResp.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-        let safeExt: String
-        if item.isVideo && contentType.contains("video/mp4") {
-            safeExt = "mp4"
-        } else {
-            safeExt = ext.isEmpty ? (item.isVideo ? "mp4" : "png") : ext
-        }
+        let newID = UUID().uuidString, ext = item.fileName.lowerPathExt
+        let ct = (httpResp.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        let safeExt = (item.isVideo && ct.contains("video/mp4")) ? "mp4" : (ext.isEmpty ? (item.isVideo ? "mp4" : "png") : ext)
         let storedFileName = "\(newID).\(safeExt)"
-
-        guard let analyzed = LocalVaultStore.analyzeAndWriteMedia(
-            from: localTempURL,
-            id: newID,
-            storedFileName: storedFileName,
-            safeExt: safeExt,
-            mediaDir: mediaDir,
-            thumbsDir: thumbsDir,
-            isCutoutHint: false
-        ) else {
-            return .failed
-        }
-
-        let built = VaultItem(
-            id: newID,
-            title: item.title,
-            mediaType: analyzed.mediaType,
-            fileName: storedFileName,
-            thumbFileName: analyzed.thumbFileName,
-            previewVideoFileName: nil,
-            width: analyzed.width,
-            height: analyzed.height,
-            durationSeconds: analyzed.durationSeconds,
-            fileSize: analyzed.fileSize,
-            isTransparentCutout: analyzed.isTransparentCutout,
-            colorBucket: analyzed.colorBucket,
-            contentRating: item.contentRating,
-            isFavorite: item.isPCFavorite,
-            addedAt: Date(),
-            sourceDevice: peer.alias,
-            sha256: nil,
-            remoteID: item.id,
-            audioTracks: nil,
-            additionalFiles: nil,
-            hasSceneLayers: item.supportsStudio,
-            hasOfflineStudioBundle: false,
-            hasEmbeddedAudio: analyzed.mediaType == .video ? analyzed.hasEmbeddedAudio : nil,
-            visualFingerprint: nil
-        )
-        return .success(built)
+        guard let analyzed = LocalVaultStore.analyzeAndWriteMedia(from: localTempURL, id: newID, storedFileName: storedFileName, safeExt: safeExt, mediaDir: mediaDir, thumbsDir: thumbsDir, isCutoutHint: false) else { return .failed }
+        return .success(.fromAnalyzed(
+            id: newID, title: item.title, fileName: storedFileName, analyzed: analyzed, sourceDevice: peer.alias,
+            contentRating: item.contentRating, isFavorite: item.isPCFavorite, remoteID: item.id, hasSceneLayers: item.supportsStudio
+        ))
     }
 
     private func enqueueBackgroundEnrichment(_ job: EnrichmentJob) {
         enrichmentQueue.append(job)
-        if activePullIDs.isEmpty {
-            startEnrichmentWorkerIfNeeded()
-        }
+        if activePullIDs.isEmpty { startEnrichmentWorkerIfNeeded() }
     }
 
     private func startEnrichmentWorkerIfNeeded() {
@@ -1367,797 +981,473 @@ final class LocalSendService: ObservableObject {
         enrichmentTask = Task { [weak self] in
             guard let self else { return }
             defer { self.enrichmentTask = nil }
-            while !self.enrichmentQueue.isEmpty {
-                while !self.activePullIDs.isEmpty {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                }
-                guard let job = self.enrichmentQueue.first else { break }
-                self.enrichmentQueue.removeFirst()
-                guard let vault = self.vault,
-                      vault.items.contains(where: { $0.id == job.localItemID }) else { continue }
-
-                let pcItem = job.pcItem
-                let itemID = job.localItemID
-                let peer = job.peer
-                let session = self.lanURLSession
-                let token = self.authToken(for: peer)
-
-                if pcItem.isVideo {
-                    var prevName = await Self.downloadPreviewVideo(
-                        for: pcItem,
-                        localItemID: itemID,
-                        peer: peer,
-                        previewsDir: vault.previewsDir,
-                        session: session,
-                        token: token
-                    )
-                    if prevName == nil,
-                       let liveItem = vault.items.first(where: { $0.id == itemID }) {
-                        let storedURL = vault.mediaURL(for: liveItem)
-                        prevName = await LocalVaultStore.generateLightweightVideoPreview(
-                            srcURL: storedURL,
-                            id: itemID,
-                            previewsDir: vault.previewsDir
-                        )
-                    }
-                    if let prevName, vault.items.contains(where: { $0.id == itemID }) {
-                        vault.updateItemMetadata(id: itemID) { $0.previewVideoFileName = prevName }
-                    }
-                }
-
-                if !pcItem.isVideo && (pcItem.assetCount ?? 1) > 1 {
-                    let extras = await Self.downloadAdditionalVariants(
-                        for: pcItem,
-                        localItemID: itemID,
-                        peer: peer,
-                        mediaDir: vault.mediaDir,
-                        session: session,
-                        token: token
-                    )
-                    if !extras.isEmpty && vault.items.contains(where: { $0.id == itemID }) {
-                        vault.updateItemMetadata(id: itemID) { $0.additionalFiles = extras }
-                    }
-                }
-
-                if pcItem.hasMusic {
-                    let tracks = await self.downloadAudioTracks(
-                        for: pcItem,
-                        localItemID: itemID,
-                        peer: peer,
-                        audioDir: vault.audioDir
-                    )
-                    if !tracks.isEmpty && vault.items.contains(where: { $0.id == itemID }) {
-                        vault.updateItemMetadata(id: itemID) { $0.audioTracks = tracks }
-                    }
-                }
-
-                if job.prefetchStudio && pcItem.supportsStudio,
-                   vault.items.contains(where: { $0.id == itemID }) {
-                    _ = await self.fetchAndCacheOfflineBundle(remoteID: pcItem.id, localItemID: itemID, peer: peer)
-                }
+            while !self.enrichmentQueue.isEmpty && !Task.isCancelled {
+                while !self.activePullIDs.isEmpty && !Task.isCancelled { try? await Task.sleep(nanoseconds: 250_000_000) }
+                guard !Task.isCancelled, !self.enrichmentQueue.isEmpty else { break }
+                let job = self.enrichmentQueue.removeFirst()
+                await self.enrichSecondaryAssets(pcItem: job.pcItem, localItemID: job.localItemID, peer: job.peer, generateLocalPreviewFallback: true, prefetchStudio: job.prefetchStudio)
             }
-            self.vault?.flushCatalogSaveNow()
+            self.vault?.saveCatalog()
         }
     }
 
     func pullCatalogItemsToVault(_ selected: [PCCatalogItem], from peer: LocalSendPeer) async {
         guard !selected.isEmpty, let vault else { return }
-        if !activePullIDs.isEmpty {
-            vault.showToast("已有传输任务进行中，请等待或先停止")
-            return
-        }
-        guard isPeerTrusted(peer) else {
-            pairingRequiredPeer = peer
-            return
-        }
-
+        if !activePullIDs.isEmpty { vault.showToast("已有传输任务进行中，请等待或先停止"); return }
+        guard isPeerTrusted(peer) else { pairingRequiredPeer = peer; return }
         let pendingRaw = selected.filter { !vault.hasImportedCatalogItem($0) }
-        if pendingRaw.isEmpty {
-            vault.showToast("所选壁纸已全部在离线库中，无需重复下载")
-            return
-        }
+        if pendingRaw.isEmpty { vault.showToast("所选壁纸已全部在离线库中，无需重复下载"); return }
 
-        // Small-to-large scheduling: light images first (ascending), then small videos (<40MB), then large videos (>=40MB)
-        let imageItems = pendingRaw.filter { !$0.isVideo }.sorted { $0.fileSize < $1.fileSize }
-        let smallVideos = pendingRaw.filter { $0.isVideo && $0.fileSize < 40_000_000 }.sorted { $0.fileSize < $1.fileSize }
-        let largeVideos = pendingRaw.filter { $0.isVideo && $0.fileSize >= 40_000_000 }.sorted { $0.fileSize < $1.fileSize }
-
-        let total = pendingRaw.count
-        let totalEstimatedBytes = max(Int64(1), pendingRaw.reduce(0) { $0 + max(Int64(1), $1.fileSize) })
-
-        activePullIDs = Set(pendingRaw.map(\.id))
-        transferCancelled = false
-        canCancelTransfer = true
-        transferProgress = TransferProgressState(
-            title: "准备接收 \(total) 项壁纸…",
-            currentFileIndex: 0,
-            totalFiles: total,
-            fraction: 0.02,
-            bytesTransferred: 0,
-            totalBytes: totalEstimatedBytes
-        )
+        let stages: [([PCCatalogItem], Int)] = [
+            (pendingRaw.filter { !$0.isVideo }.sorted { $0.fileSize < $1.fileSize }, 3),
+            (pendingRaw.filter { $0.isVideo && $0.fileSize < 40_000_000 }.sorted { $0.fileSize < $1.fileSize }, 2),
+            (pendingRaw.filter { $0.isVideo && $0.fileSize >= 40_000_000 }.sorted { $0.fileSize < $1.fileSize }, 1),
+        ]
+        let total = pendingRaw.count, totalEstBytes = max(Int64(1), pendingRaw.reduce(0) { $0 + max(Int64(1), $1.fileSize) })
+        activePullIDs = Set(pendingRaw.map(\.id)); transferCancelled = false; canCancelTransfer = true
+        transferProgress = TransferProgressState(title: "准备接收 \(total) 项壁纸…", currentFileIndex: 0, totalFiles: total, fraction: 0.02, bytesTransferred: 0, totalBytes: totalEstBytes)
 
         let runner = Task<Void, Never> { @MainActor [weak self] in
             guard let self, let vault = self.vault else { return }
+            @MainActor final class PullRunState {
+                var completedBytes: Int64 = 0, importedCount = 0, processedCount = 0, failedCount = 0, hitPairing = false
+                var inFlight: [String: (item: PCCatalogItem, written: Int64, startedAt: Date)] = [:]
+                var pendingBatch: [(pc: PCCatalogItem, item: VaultItem)] = []
+                var lastBatchFlush = Date(), lastBytesSample: Int64 = 0, lastSampleTime = Date(), lastPublish = Date.distantPast, smoothedBps = 0.0
+            }
+            let st = PullRunState()
+            let coordinator = self.transferCoordinator, mDir = vault.mediaDir, tDir = vault.thumbsDir
+            let authTok = self.authToken(for: peer), shouldPrefetchStudio = total <= 12
 
-            let coordinator = self.transferCoordinator
-            let mDir = vault.mediaDir
-            let tDir = vault.thumbsDir
-            let authTok = self.authToken(for: peer)
-            let shouldPrefetchStudio = total <= 12
+            let flushBatch: @MainActor () -> Void = {
+                guard !st.pendingBatch.isEmpty else { return }
+                let pairs = st.pendingBatch; st.pendingBatch.removeAll(keepingCapacity: true); st.lastBatchFlush = Date()
+                let added = vault.insertStreamedItems(pairs.map(\.item))
+                if added > 0 {
+                    st.importedCount += added; self.touchPeerAlive(fingerprint: peer.fingerprint)
+                    for pair in pairs { self.enqueueBackgroundEnrichment(EnrichmentJob(pcItem: pair.pc, localItemID: pair.item.id, peer: peer, prefetchStudio: shouldPrefetchStudio)) }
+                }
+            }
 
-            var completedBytes: Int64 = 0
-            var importedCount = 0
-            var processedCount = 0
-            var failedCount = 0
-            var hitPairingRequired = false
-
-            var inFlight: [String: (item: PCCatalogItem, written: Int64, expected: Int64, startedAt: Date)] = [:]
-            var lastBytesSample: Int64 = 0
-            var lastSampleTime = Date()
-            var lastPublishTime = Date.distantPast
-            var smoothedBps: Double = 0
-
-            let publishLiveProgress: @MainActor (Bool) -> Void = { [weak self] force in
+            let publishProgress: @MainActor (Bool) -> Void = { [weak self] force in
                 guard let self else { return }
                 let now = Date()
-                if !force && now.timeIntervalSince(lastPublishTime) < 0.14 {
-                    return
-                }
-                let inflightSum = inFlight.values.reduce(Int64(0)) { $0 + $1.written }
-                let liveBytes = min(max(totalEstimatedBytes, completedBytes + inflightSum), completedBytes + inflightSum)
-                let dt = now.timeIntervalSince(lastSampleTime)
+                if !force && now.timeIntervalSince(st.lastPublish) < 0.14 { return }
+                let liveBytes = st.completedBytes + st.inFlight.values.reduce(Int64(0)) { $0 + $1.written }
+                let dt = now.timeIntervalSince(st.lastSampleTime)
                 if dt >= 0.25 {
-                    let delta = max(Int64(0), liveBytes - lastBytesSample)
-                    if delta == 0 && dt >= 0.45 {
-                        smoothedBps = smoothedBps < 51_200 ? 0 : smoothedBps * 0.45
-                    } else {
-                        let instant = Double(delta) / dt
-                        smoothedBps = smoothedBps > 0 ? (smoothedBps * 0.65 + instant * 0.35) : instant
-                    }
-                    lastBytesSample = liveBytes
-                    lastSampleTime = now
+                    let delta = max(Int64(0), liveBytes - st.lastBytesSample)
+                    st.smoothedBps = (delta == 0 && dt >= 0.45) ? (st.smoothedBps < 51_200 ? 0 : st.smoothedBps * 0.45)
+                        : (st.smoothedBps > 0 ? st.smoothedBps * 0.65 + (Double(delta) / dt) * 0.35 : Double(delta) / dt)
+                    st.lastBytesSample = liveBytes; st.lastSampleTime = now
                 }
-                lastPublishTime = now
-
-                let activeEntry = inFlight.values.max(by: { $0.item.fileSize < $1.item.fileSize })
-                let titleText: String
-                let stageHint: String?
-                if let activeEntry {
-                    if activeEntry.item.isVideo && activeEntry.written == 0 && now.timeIntervalSince(activeEntry.startedAt) > 1.2 {
-                        titleText = "转码准备 · \(activeEntry.item.title)"
-                        stageHint = "电脑端视频适配中…"
-                    } else {
-                        titleText = "下载 · \(activeEntry.item.title)"
-                        stageHint = nil
-                    }
-                } else {
-                    titleText = "正在收入壁纸 (\(processedCount)/\(total))"
-                    stageHint = nil
-                }
-                let denom = max(totalEstimatedBytes, liveBytes)
-                let frac = min(0.99, max(0.02, Double(liveBytes) / Double(denom)))
+                st.lastPublish = now
+                let active = st.inFlight.values.max(by: { $0.item.fileSize < $1.item.fileSize })
+                let (titleText, stageHint): (String, String?) = active.map {
+                    ($0.item.isVideo && $0.written == 0 && now.timeIntervalSince($0.startedAt) > 1.2)
+                        ? ("转码准备 · \($0.item.title)", "电脑端视频适配中…") : ("下载 · \($0.item.title)", nil)
+                } ?? ("正在收入壁纸 (\(st.processedCount)/\(total))", nil)
                 self.transferProgress = TransferProgressState(
-                    title: titleText,
-                    currentFileIndex: min(total, max(1, processedCount + (inFlight.isEmpty ? 0 : 1))),
-                    totalFiles: total,
-                    fraction: frac,
-                    bytesTransferred: liveBytes,
-                    totalBytes: totalEstimatedBytes,
-                    bytesPerSecond: smoothedBps,
-                    stageHint: stageHint
+                    title: titleText, currentFileIndex: min(total, max(1, st.processedCount + (st.inFlight.isEmpty ? 0 : 1))),
+                    totalFiles: total, fraction: min(0.99, max(0.02, Double(liveBytes) / Double(max(totalEstBytes, liveBytes)))),
+                    bytesTransferred: liveBytes, totalBytes: totalEstBytes, bytesPerSecond: st.smoothedBps, stageHint: stageHint
                 )
             }
 
-            let heartbeatTask = Task<Void, Never> { @MainActor in
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                    if !Task.isCancelled {
-                        publishLiveProgress(false)
-                    }
-                }
+            let heartbeat = Task<Void, Never> { @MainActor in
+                while !Task.isCancelled { try? await Task.sleep(nanoseconds: 500_000_000); if !Task.isCancelled { publishProgress(false) } }
             }
             defer {
-                heartbeatTask.cancel()
-                self.activePullIDs.removeAll()
-                self.canCancelTransfer = false
-                self.transferProgress = nil
-                vault.flushCatalogSaveNow()
-                self.startEnrichmentWorkerIfNeeded()
+                heartbeat.cancel(); flushBatch(); self.activePullIDs.removeAll(); self.canCancelTransfer = false
+                self.transferProgress = nil; vault.saveCatalog(); self.startEnrichmentWorkerIfNeeded()
             }
 
-            for (stageItems, maxConcurrent) in [(imageItems, 3), (smallVideos, 2), (largeVideos, 1)] {
-                guard !stageItems.isEmpty, !self.transferCancelled, !hitPairingRequired, !Task.isCancelled else { continue }
+            for (stageItems, maxConc) in stages {
+                guard !stageItems.isEmpty, !self.transferCancelled, !st.hitPairing, !Task.isCancelled else { continue }
                 var nextIdx = 0
                 await withTaskGroup(of: (PCCatalogItem, MainAssetDownloadOutcome).self) { group in
-                    while nextIdx < stageItems.count && nextIdx < maxConcurrent {
-                        let target = stageItems[nextIdx]
-                        nextIdx += 1
-                        inFlight[target.id] = (target, 0, max(Int64(1), target.fileSize), Date())
-                        publishLiveProgress(true)
-                        let targetID = target.id
+                    @MainActor func spawnNext() {
+                        let target = stageItems[nextIdx]; nextIdx += 1; let tid = target.id
+                        st.inFlight[tid] = (target, 0, Date()); publishProgress(true)
                         group.addTask {
                             let outcome = await Self.downloadMainAssetAndBuildVaultItem(
-                                item: target,
-                                peer: peer,
-                                token: authTok,
-                                coordinator: coordinator,
-                                mediaDir: mDir,
-                                thumbsDir: tDir,
-                                onBytes: { written, expected in
-                                    Task { @MainActor in
-                                        guard inFlight[targetID] != nil else { return }
-                                        inFlight[targetID]?.written = written
-                                        if expected > 0 {
-                                            inFlight[targetID]?.expected = expected
-                                        }
-                                        publishLiveProgress(false)
-                                    }
-                                }
+                                item: target, peer: peer, token: authTok, coordinator: coordinator, mediaDir: mDir, thumbsDir: tDir,
+                                onBytes: { written, _ in Task { @MainActor in guard st.inFlight[tid] != nil else { return }; st.inFlight[tid]?.written = written; publishProgress(false) } }
                             )
                             return (target, outcome)
                         }
                     }
-
+                    while nextIdx < stageItems.count && nextIdx < maxConc { spawnNext() }
                     while let (finishedItem, outcome) = await group.next() {
-                        let prevWritten = inFlight.removeValue(forKey: finishedItem.id)?.written ?? 0
-                        processedCount += 1
-
+                        let prevWritten = st.inFlight.removeValue(forKey: finishedItem.id)?.written ?? 0
+                        st.processedCount += 1
                         switch outcome {
                         case .success(let built):
-                            completedBytes += max(prevWritten, built.fileSize)
-                            let inserted = vault.insertStreamedItem(built)
-                            if inserted {
-                                importedCount += 1
-                                self.touchPeerAlive(fingerprint: peer.fingerprint)
-                                self.enqueueBackgroundEnrichment(EnrichmentJob(
-                                    pcItem: finishedItem,
-                                    localItemID: built.id,
-                                    peer: peer,
-                                    prefetchStudio: shouldPrefetchStudio
-                                ))
-                            }
-                        case .pairingRequired:
-                            hitPairingRequired = true
-                            self.transferCancelled = true
-                            coordinator.cancelAll()
-                            group.cancelAll()
-                        case .cancelled:
-                            completedBytes += prevWritten
-                        case .failed:
-                            failedCount += 1
+                            st.completedBytes += max(prevWritten, built.fileSize); st.pendingBatch.append((finishedItem, built))
+                            if st.pendingBatch.count >= 4 || Date().timeIntervalSince(st.lastBatchFlush) >= 0.14 { flushBatch() }
+                        case .pairingRequired: st.hitPairing = true; self.transferCancelled = true; coordinator.cancelAll(); group.cancelAll()
+                        case .cancelled: st.completedBytes += prevWritten
+                        case .failed: st.failedCount += 1
                         }
-
-                        publishLiveProgress(true)
-
-                        if !self.transferCancelled && !hitPairingRequired && !Task.isCancelled && nextIdx < stageItems.count {
-                            let target = stageItems[nextIdx]
-                            nextIdx += 1
-                            inFlight[target.id] = (target, 0, max(Int64(1), target.fileSize), Date())
-                            publishLiveProgress(true)
-                            let targetID = target.id
-                            group.addTask {
-                                let outcome = await Self.downloadMainAssetAndBuildVaultItem(
-                                    item: target,
-                                    peer: peer,
-                                    token: authTok,
-                                    coordinator: coordinator,
-                                    mediaDir: mDir,
-                                    thumbsDir: tDir,
-                                    onBytes: { written, expected in
-                                        Task { @MainActor in
-                                            guard inFlight[targetID] != nil else { return }
-                                            inFlight[targetID]?.written = written
-                                            if expected > 0 {
-                                                inFlight[targetID]?.expected = expected
-                                            }
-                                            publishLiveProgress(false)
-                                        }
-                                    }
-                                )
-                                return (target, outcome)
-                            }
-                        } else if self.transferCancelled || hitPairingRequired || Task.isCancelled {
-                            group.cancelAll()
-                        }
+                        publishProgress(true)
+                        if !self.transferCancelled && !st.hitPairing && !Task.isCancelled && nextIdx < stageItems.count { spawnNext() }
+                        else if self.transferCancelled || st.hitPairing || Task.isCancelled { group.cancelAll() }
                     }
                 }
+                flushBatch()
             }
 
-            if hitPairingRequired {
-                self.handleUnauthorizedPeer(peer)
-                vault.showToast("连接需验证配对码", isError: true)
-            } else if self.transferCancelled || Task.isCancelled {
-                vault.showToast("已停止传输（已完成 \(importedCount) 项）")
-            } else if failedCount > 0 && importedCount > 0 {
-                UINotificationFeedbackGenerator().notificationOccurred(.warning)
-                vault.showToast("已收入 \(importedCount) 项，\(failedCount) 项失败")
-            } else if importedCount > 0 {
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
-                vault.showToast("已无损收入 \(importedCount) 项到离线库")
-            } else {
-                vault.showToast("收入失败，请检查网络连接", isError: true)
-            }
+            if st.hitPairing { self.handleUnauthorizedPeer(peer); vault.showToast("连接需验证配对码", isError: true) }
+            else if self.transferCancelled || Task.isCancelled { vault.showToast("已停止传输（已完成 \(st.importedCount) 项）") }
+            else if st.failedCount > 0 && st.importedCount > 0 { Haptics.notify(.warning); vault.showToast("已收入 \(st.importedCount) 项，\(st.failedCount) 项失败") }
+            else if st.importedCount > 0 { Haptics.notify(.success); vault.showToast("已无损收入 \(st.importedCount) 项到离线库") }
+            else { vault.showToast("收入失败，请检查网络连接", isError: true) }
         }
-
-        self.activePullTask = runner
-        await runner.value
-        self.activePullTask = nil
+        activePullTask = runner; await runner.value; activePullTask = nil
     }
 
-    func sendVaultItems(
-        _ items: [VaultItem],
-        to peer: LocalSendPeer,
-        targetMode: String = "vault",
-        overrideMediaURLs: [String: URL] = [:]
-    ) async {
+    // MARK: - Outbound Upload to PC / Peer
+    func sendVaultItems(_ items: [VaultItem], to peer: LocalSendPeer, targetMode: String = "vault", overrideMediaURLs: [String: URL] = [:]) async {
         guard !items.isEmpty, let vault else { return }
-        transferCancelled = false
-        canCancelTransfer = false
-        transferProgress = TransferProgressState(
-            title: "正在准备发送到「\(peer.alias)」…",
-            currentFileIndex: 0,
-            totalFiles: items.count,
-            fraction: 0.05
-        )
-        defer {
-            transferProgress = nil
-        }
+        if isSendingItems || !activePullIDs.isEmpty { vault.showToast("已有传输任务进行中，请等待或先停止"); return }
+        isSendingItems = true; transferCancelled = false; canCancelTransfer = false
+        transferProgress = TransferProgressState(title: "正在准备发送到「\(peer.alias)」…", currentFileIndex: 0, totalFiles: items.count, fraction: 0.05)
+        defer { isSendingItems = false; transferProgress = nil }
 
-        let itemURLs: [(VaultItem, URL)] = items.compactMap { item in
-            let fileURL = overrideMediaURLs[item.id] ?? vault.mediaURL(for: item)
-            return FileManager.default.fileExists(atPath: fileURL.path) ? (item, fileURL) : nil
+        let itemURLs = items.compactMap { item -> (VaultItem, URL)? in
+            let u = overrideMediaURLs[item.id] ?? vault.mediaURL(for: item)
+            return FileManager.default.fileExists(atPath: u.path) ? (item, u) : nil
         }
-        guard !itemURLs.isEmpty else {
-            vault.showToast("没有找到可发送的本地文件", isError: true)
-            return
-        }
+        guard !itemURLs.isEmpty else { vault.showToast("没有找到可发送的本地文件", isError: true); return }
 
-        let preparedData = await Task.detached(priority: .userInitiated) { () -> ([String: [String: Any]], [(id: String, url: URL, size: Int64)], [URL]) in
-            var fileDTOs: [String: [String: Any]] = [:]
-            var prepared: [(id: String, url: URL, size: Int64)] = []
-            var tempFiles: [URL] = []
+        let (fileDTOs, prepared, tempFiles) = await Task.detached(priority: .userInitiated) { () -> ([String: [String: Any]], [(id: String, url: URL)], [URL]) in
+            var dtos: [String: [String: Any]] = [:], list: [(String, URL)] = [], temps: [URL] = []
             for (item, origURL) in itemURLs {
-                var effectiveURL = origURL
-                var ext = origURL.pathExtension.lowercased()
-                if item.mediaType == .image && (ext == "heic" || ext == "heif") {
-                    if let uiImg = UIImage(contentsOfFile: origURL.path),
-                       let jpgData = uiImg.jpegData(compressionQuality: 0.94) {
-                        let tmpJpg = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("ls_tx_\(UUID().uuidString).jpg")
-                        if (try? jpgData.write(to: tmpJpg, options: [.atomic])) != nil {
-                            effectiveURL = tmpJpg
-                            ext = "jpg"
-                            tempFiles.append(tmpJpg)
-                        }
+                autoreleasepool {
+                    var effURL = origURL, ext = origURL.pathExtension.lowercased()
+                    if item.mediaType == .image && (ext == "heic" || ext == "heif"),
+                       let jpg = UIImage(contentsOfFile: origURL.path)?.jpegData(compressionQuality: 0.94) {
+                        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ls_tx_\(UUID().uuidString).jpg")
+                        if (try? jpg.write(to: tmp, options: [.atomic])) != nil { effURL = tmp; ext = "jpg"; temps.append(tmp) }
                     }
+                    let sz = FileManager.default.fileSize(at: effURL)
+                    guard sz > 0, let digest = LocalVaultStore.streamedFullSHA256(effURL) else { return }
+                    let mime = item.mediaType == .video ? "video/\(ext == "mov" ? "quicktime" : "mp4")" : "image/\(ext == "jpg" ? "jpeg" : ext)"
+                    var meta: [String: Any] = ["wallpullTarget": targetMode, "wallpullTitle": item.title]
+                    if let rid = item.remoteID { meta["wallpullItemId"] = rid }
+                    if item.supportsLayerStudio { meta["wallpullHasSceneLayers"] = true }
+                    if let cr = item.contentRating { meta["wallpullContentRating"] = cr }
+                    dtos[item.id] = ["id": item.id, "fileName": "\(item.title).\(ext.isEmpty ? "png" : ext)", "size": sz, "fileType": mime, "sha256": digest, "metadata": meta]
+                    list.append((item.id, effURL))
                 }
-                guard let attrs = try? FileManager.default.attributesOfItem(atPath: effectiveURL.path),
-                      let actualSize = (attrs[.size] as? NSNumber)?.int64Value,
-                      actualSize > 0,
-                      let digest = LocalVaultStore.streamedFullSHA256(effectiveURL) else {
-                    continue
-                }
-                let mime = item.mediaType == .video ? "video/\(ext == "mov" ? "quicktime" : "mp4")" : "image/\(ext == "jpg" ? "jpeg" : ext)"
-                let fid = item.id
-                var meta: [String: Any] = [
-                    "wallpullTarget": targetMode,
-                    "wallpullTitle": item.title,
-                ]
-                if let rid = item.remoteID { meta["wallpullItemId"] = rid }
-                if item.supportsLayerStudio { meta["wallpullHasSceneLayers"] = true }
-                if let cr = item.contentRating { meta["wallpullContentRating"] = cr }
-                fileDTOs[fid] = [
-                    "id": fid,
-                    "fileName": "\(item.title).\(ext.isEmpty ? "png" : ext)",
-                    "size": actualSize,
-                    "fileType": mime,
-                    "sha256": digest,
-                    "metadata": meta,
-                ]
-                prepared.append((fid, effectiveURL, actualSize))
             }
-            return (fileDTOs, prepared, tempFiles)
+            return (dtos, list, temps)
         }.value
+        defer { tempFiles.forEach { try? FileManager.default.removeItem(at: $0) } }
+        guard !prepared.isEmpty else { vault.showToast("无法读取本地壁纸文件", isError: true); return }
 
-        let fileDTOs = preparedData.0
-        let prepared = preparedData.1
-        let tempConvertedFiles = preparedData.2
-        defer {
-            for tmp in tempConvertedFiles {
-                try? FileManager.default.removeItem(at: tmp)
-            }
+        guard let infoObj = runtime.deviceInfoJSON(),
+              let prepBody = try? JSONSerialization.data(withJSONObject: ["info": infoObj, "files": fileDTOs]),
+              let prepRes = await authedData(peer: peer, path: "/api/localsend/v2/prepare-upload", method: "POST", timeout: 10, body: prepBody, contentType: "application/json")
+        else { vault.showToast("发送失败：无法连接「\(peer.alias)」", isError: true); return }
+
+        if prepRes.status == 401 { vault.showToast("发送给「\(peer.alias)」需要配对验证", isError: true); return }
+        if prepRes.status == 204 { vault.showToast("「\(peer.alias)」已确认无需重复发送"); return }
+        guard prepRes.status == 200, let json = try? JSONSerialization.jsonObject(with: prepRes.data) as? [String: Any],
+              let sessionId = json["sessionId"] as? String, let tokenMap = json["files"] as? [String: String] else {
+            vault.showToast("发送被「\(peer.alias)」拒绝", isError: true); return
         }
-        guard !prepared.isEmpty else {
-            vault.showToast("无法读取本地壁纸文件", isError: true)
-            return
-        }
 
-        let info = deviceInfo(announce: nil)
-        guard let infoData = try? JSONEncoder().encode(info),
-              let infoObj = try? JSONSerialization.jsonObject(with: infoData) else { return }
-        let preparePayload: [String: Any] = ["info": infoObj, "files": fileDTOs]
-        guard let prepURL = URL(string: "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/prepare-upload"),
-              let prepBody = try? JSONSerialization.data(withJSONObject: preparePayload) else { return }
-
-        var prepReq = URLRequest(url: prepURL, timeoutInterval: 10)
-        prepReq.httpMethod = "POST"
-        prepReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        applyAuthHeader(&prepReq, for: peer)
-        prepReq.httpBody = prepBody
-
-        var activeSessionId: String? = nil
+        var activeSid: String? = sessionId
         do {
-            let (respData, resp) = try await lanURLSession.data(for: prepReq)
-            guard let http = resp as? HTTPURLResponse else { return }
-            if http.statusCode == 401 {
-                handleUnauthorizedPeer(peer)
-                vault.showToast("发送给「\(peer.alias)」需要配对验证", isError: true)
-                return
-            }
-            if http.statusCode == 204 {
-                vault.showToast("「\(peer.alias)」已确认无需重复发送")
-                return
-            }
-            guard http.statusCode == 200,
-                  let json = try JSONSerialization.jsonObject(with: respData) as? [String: Any],
-                  let sessionId = json["sessionId"] as? String,
-                  let tokenMap = json["files"] as? [String: String] else {
-                vault.showToast("发送被「\(peer.alias)」拒绝", isError: true)
-                return
-            }
-            activeSessionId = sessionId
-
             for (idx, entry) in prepared.enumerated() {
-                guard let token = tokenMap[entry.id] else { continue }
-                transferProgress = TransferProgressState(
-                    title: "正在发送到「\(peer.alias)」",
-                    currentFileIndex: idx + 1,
-                    totalFiles: prepared.count,
-                    fraction: Double(idx + 1) / Double(prepared.count)
-                )
-                let encSid = sessionId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? sessionId
-                let encFid = entry.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? entry.id
-                let encTok = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
-                guard let upURL = URL(string: "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/upload?sessionId=\(encSid)&fileId=\(encFid)&token=\(encTok)") else { continue }
-                var upReq = URLRequest(url: upURL, timeoutInterval: 600)
-                upReq.httpMethod = "POST"
-                upReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-                applyAuthHeader(&upReq, for: peer)
+                guard let tok = tokenMap[entry.id],
+                      let upReq = Self.makeRequest(peer: peer, path: "/api/localsend/v2/upload", query: [("sessionId", sessionId), ("fileId", entry.id), ("token", tok)], method: "POST", timeout: 600, contentType: "application/octet-stream", token: authToken(for: peer)) else { continue }
+                transferProgress = TransferProgressState(title: "正在发送到「\(peer.alias)」", currentFileIndex: idx + 1, totalFiles: prepared.count, fraction: Double(idx + 1) / Double(prepared.count))
                 let (_, upResp) = try await uploadURLSession.upload(for: upReq, fromFile: entry.url)
                 if let h = upResp as? HTTPURLResponse, h.statusCode == 401 {
-                    if let sid = activeSessionId {
-                        await cancelRemoteUploadSession(sid, on: peer)
-                    }
-                    handleUnauthorizedPeer(peer)
-                    vault.showToast("发送给「\(peer.alias)」需要配对验证", isError: true)
-                    return
+                    await cancelRemoteUploadSession(sessionId, on: peer); handleUnauthorizedPeer(peer)
+                    vault.showToast("发送给「\(peer.alias)」需要配对验证", isError: true); return
                 }
-                if let h = upResp as? HTTPURLResponse, h.statusCode != 200 {
-                    throw URLError(.cannotWriteToFile)
-                }
+                if let h = upResp as? HTTPURLResponse, h.statusCode != 200 { throw URLError(.cannotWriteToFile) }
             }
-            activeSessionId = nil
-            touchPeerAlive(fingerprint: peer.fingerprint)
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-            vault.showToast(targetMode == "clipboard" ? "已隔空推送到「\(peer.alias)」剪贴板" : "已无损发送 \(prepared.count) 项给「\(peer.alias)」")
+            activeSid = nil; touchPeerAlive(fingerprint: peer.fingerprint); Haptics.notify(.success)
+            let doneMsg: String
+            if targetMode == "clipboard" { doneMsg = "已隔空推送到「\(peer.alias)」剪贴板" }
+            else if targetMode == "desktop" { doneMsg = "已推给「\(peer.alias)」并设为电脑桌面" }
+            else { doneMsg = "已无损发送 \(prepared.count) 项给「\(peer.alias)」" }
+            vault.showToast(doneMsg)
         } catch {
-            if let sid = activeSessionId {
-                await cancelRemoteUploadSession(sid, on: peer)
-            }
+            if let sid = activeSid { await cancelRemoteUploadSession(sid, on: peer) }
             vault.showToast("发送失败：\(error.localizedDescription)", isError: true)
         }
     }
 
-    private func cancelRemoteUploadSession(_ sessionId: String, on peer: LocalSendPeer) async {
-        let encSid = sessionId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? sessionId
-        guard let url = URL(string: "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/cancel?sessionId=\(encSid)") else {
+    func remoteApplyOnPC(itemID: String, assetIndex: Int? = nil, to peer: LocalSendPeer) async {
+        guard let vault else { return }
+        var bodyObj: [String: Any] = ["id": itemID]
+        if let assetIndex { bodyObj["assetIndex"] = assetIndex }
+        guard let reqBody = try? JSONSerialization.data(withJSONObject: bodyObj),
+              let res = await authedData(peer: peer, path: "/api/localsend/v2/wallpull/remote-apply", method: "POST", timeout: 10, body: reqBody, contentType: "application/json")
+        else { vault.showToast("无法连接「\(peer.alias)」切换桌面", isError: true); return }
+        if res.status == 401 {
+            handleUnauthorizedPeer(peer)
+            vault.showToast("切换电脑桌面需要先验证配对码", isError: true)
             return
         }
-        var req = URLRequest(url: url, timeoutInterval: 5)
-        req.httpMethod = "POST"
-        applyAuthHeader(&req, for: peer)
-        _ = try? await lanURLSession.data(for: req)
-    }
-
-    private func rememberEndpoint(scheme: String, ip: String, port: Int) {
-        let ep = "\(scheme)://\(ip):\(port)"
-        if lastKnownEndpoints.first == ep { return }
-        lastKnownEndpoints.removeAll { $0 == ep }
-        lastKnownEndpoints.insert(ep, at: 0)
-        if lastKnownEndpoints.count > 6 {
-            lastKnownEndpoints = Array(lastKnownEndpoints.prefix(6))
+        guard res.status == 200 else {
+            vault.showToast("电脑端切换桌面失败（状态码 \(res.status)）", isError: true)
+            return
         }
-        UserDefaults.standard.set(lastKnownEndpoints, forKey: lastEndpointsKey)
+        touchPeerAlive(fingerprint: peer.fingerprint)
+        Haptics.notify(.success)
+        vault.showToast("已隔空设为「\(peer.alias)」桌面壁纸")
     }
 
-    func touchPeerAlive(fingerprint: String) {
-        peerHeartbeatMeta[fingerprint] = (Date(), 0)
+    func sendPickedFilesToPC(urls: [URL], names: [String], to peer: LocalSendPeer, targetMode: String = "vault") async {
+        defer { urls.forEach { try? FileManager.default.removeItem(at: $0) } }
+        guard !urls.isEmpty, let vault else { return }
+        if isSendingItems || !activePullIDs.isEmpty { vault.showToast("已有传输任务进行中，请等待或先停止"); return }
+        isSendingItems = true; transferCancelled = false; canCancelTransfer = false
+        transferProgress = TransferProgressState(title: "正在准备推送相册文件到「\(peer.alias)」…", currentFileIndex: 0, totalFiles: urls.count, fraction: 0.05)
+        defer { isSendingItems = false; transferProgress = nil }
+
+        let pairs: [(URL, String)] = urls.enumerated().map { idx, u in
+            (u, idx < names.count && !names[idx].isEmpty ? names[idx] : u.lastPathComponent)
+        }
+        let (fileDTOs, prepared, tempFiles) = await Task.detached(priority: .userInitiated) { () -> ([String: [String: Any]], [(id: String, url: URL)], [URL]) in
+            var dtos: [String: [String: Any]] = [:], list: [(String, URL)] = [], temps: [URL] = []
+            let videoExts: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv", "avi"]
+            for (idx, pair) in pairs.enumerated() {
+                autoreleasepool {
+                    let origURL = pair.0, rawName = pair.1
+                    var effURL = origURL, ext = origURL.pathExtension.lowercased()
+                    let isVideo = videoExts.contains(ext)
+                    if !isVideo && (ext == "heic" || ext == "heif"),
+                       let jpg = UIImage(contentsOfFile: origURL.path)?.jpegData(compressionQuality: 0.94) {
+                        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ls_pick_\(UUID().uuidString).jpg")
+                        if (try? jpg.write(to: tmp, options: [.atomic])) != nil { effURL = tmp; ext = "jpg"; temps.append(tmp) }
+                    }
+                    let sz = FileManager.default.fileSize(at: effURL)
+                    guard sz > 0, let digest = LocalVaultStore.streamedFullSHA256(effURL) else { return }
+                    let fid = "pick-\(idx)-\(UUID().uuidString.prefix(8))"
+                    let stem = URL(fileURLWithPath: rawName).deletingPathExtension().lastPathComponent.nilIfBlank ?? "iPad 壁纸"
+                    let finalExt = ext.isEmpty ? "png" : ext
+                    let mime = isVideo ? "video/\(finalExt == "mov" ? "quicktime" : "mp4")" : "image/\(finalExt == "jpg" ? "jpeg" : finalExt)"
+                    let meta: [String: Any] = ["wallpullTarget": targetMode, "wallpullTitle": stem]
+                    dtos[fid] = ["id": fid, "fileName": "\(stem).\(finalExt)", "size": sz, "fileType": mime, "sha256": digest, "metadata": meta]
+                    list.append((fid, effURL))
+                }
+            }
+            return (dtos, list, temps)
+        }.value
+        defer { tempFiles.forEach { try? FileManager.default.removeItem(at: $0) } }
+        guard !prepared.isEmpty else { vault.showToast("无法读取所选相册文件", isError: true); return }
+
+        guard let infoObj = runtime.deviceInfoJSON(),
+              let prepBody = try? JSONSerialization.data(withJSONObject: ["info": infoObj, "files": fileDTOs]),
+              let prepRes = await authedData(peer: peer, path: "/api/localsend/v2/prepare-upload", method: "POST", timeout: 10, body: prepBody, contentType: "application/json")
+        else { vault.showToast("推送失败：无法连接「\(peer.alias)」", isError: true); return }
+
+        if prepRes.status == 401 {
+            handleUnauthorizedPeer(peer)
+            vault.showToast("推送给「\(peer.alias)」需要先验证配对码", isError: true)
+            return
+        }
+        guard prepRes.status == 200, let json = try? JSONSerialization.jsonObject(with: prepRes.data) as? [String: Any],
+              let sessionId = json["sessionId"] as? String, let tokenMap = json["files"] as? [String: String] else {
+            vault.showToast("推送被「\(peer.alias)」拒绝", isError: true); return
+        }
+
+        var activeSid: String? = sessionId
+        do {
+            for (idx, entry) in prepared.enumerated() {
+                guard let tok = tokenMap[entry.id],
+                      let upReq = Self.makeRequest(peer: peer, path: "/api/localsend/v2/upload", query: [("sessionId", sessionId), ("fileId", entry.id), ("token", tok)], method: "POST", timeout: 600, contentType: "application/octet-stream", token: authToken(for: peer)) else { continue }
+                transferProgress = TransferProgressState(title: "正在推送到「\(peer.alias)」", currentFileIndex: idx + 1, totalFiles: prepared.count, fraction: Double(idx + 1) / Double(prepared.count))
+                let (_, upResp) = try await uploadURLSession.upload(for: upReq, fromFile: entry.url)
+                if let h = upResp as? HTTPURLResponse, h.statusCode == 401 {
+                    await cancelRemoteUploadSession(sessionId, on: peer); handleUnauthorizedPeer(peer)
+                    vault.showToast("推送给「\(peer.alias)」需要配对验证", isError: true); return
+                }
+                if let h = upResp as? HTTPURLResponse, h.statusCode != 200 { throw URLError(.cannotWriteToFile) }
+            }
+            activeSid = nil; touchPeerAlive(fingerprint: peer.fingerprint); Haptics.notify(.success)
+            let msg: String
+            if targetMode == "desktop" { msg = "已推给「\(peer.alias)」并设为电脑桌面" }
+            else if targetMode == "clipboard" { msg = "已推送到「\(peer.alias)」剪贴板" }
+            else { msg = "已将 \(prepared.count) 项相册壁纸推入「\(peer.alias)」壁纸库" }
+            vault.showToast(msg)
+        } catch {
+            if let sid = activeSid { await cancelRemoteUploadSession(sid, on: peer) }
+            vault.showToast("推送失败：\(error.localizedDescription)", isError: true)
+        }
     }
 
+    private func cancelRemoteUploadSession(_ sid: String, on peer: LocalSendPeer) async {
+        _ = await authedData(peer: peer, path: "/api/localsend/v2/cancel", query: [("sessionId", sid)], method: "POST", timeout: 5)
+    }
+
+    // MARK: - Peer Table, Heartbeat & Authenticated DHCP IP Migration
+    private func rememberEndpoint(_ ep: String) {
+        if lastKnownEndpoints.first == ep { return }
+        lastKnownEndpoints.removeAll { $0 == ep }; lastKnownEndpoints.insert(ep, at: 0)
+        if lastKnownEndpoints.count > 6 { lastKnownEndpoints = Array(lastKnownEndpoints.prefix(6)) }
+        UserDefaults.standard.set(lastKnownEndpoints, forKey: "wp_last_peer_endpoints")
+    }
+
+    func touchPeerAlive(fingerprint: String) { peerHeartbeatMeta[fingerprint] = (Date(), 0) }
     private func touchPeerAliveByIP(_ ip: String) {
         let now = Date()
-        for peer in peers where peer.ip == ip {
-            peerHeartbeatMeta[peer.fingerprint] = (now, 0)
+        for p in peers where p.ip == ip { peerHeartbeatMeta[p.fingerprint] = (now, 0) }
+    }
+
+    private func probeTrustedPeerMigration(_ candidate: LocalSendPeer) {
+        let epKey = "\(candidate.fingerprint)@\(candidate.endpointKey)"
+        guard !probingEndpoints.contains(epKey), let tok = authToken(for: candidate) else { return }
+        probingEndpoints.insert(epKey)
+        let session = lanURLSession
+        Task { [weak self] in
+            defer { self?.probingEndpoints.remove(epKey) }
+            guard let req = Self.makeRequest(peer: candidate, path: "/api/localsend/v2/wallpull/catalog", timeout: 3, token: tok),
+                  let (_, resp) = try? await session.data(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+            self?.upsertPeer(candidate, authVerified: true)
         }
     }
 
     private func upsertPeer(_ peer: LocalSendPeer, authVerified: Bool = false) {
-        var normalized = peer
-        let now = Date()
-        normalized.lastSeen = now
-        normalized.missedHeartbeats = 0
-        if !authVerified,
-           runtime.isTrustedFingerprint(normalized.fingerprint),
-           let existing = peers.first(where: { $0.fingerprint == normalized.fingerprint }),
-           existing.ip != normalized.ip || existing.port != normalized.port {
-            return
+        var norm = peer; let now = Date(); norm.lastSeen = now
+        if !authVerified, runtime.isTrustedFingerprint(norm.fingerprint),
+           let ex = peers.first(where: { $0.fingerprint == norm.fingerprint }), ex.ip != norm.ip || ex.port != norm.port {
+            probeTrustedPeerMigration(norm); return
         }
-        peerHeartbeatMeta[normalized.fingerprint] = (now, 0)
-        rememberEndpoint(scheme: normalized.scheme, ip: normalized.ip, port: normalized.port)
+        peerHeartbeatMeta[norm.fingerprint] = (now, 0); rememberEndpoint(norm.endpointKey)
 
-        // Fast-path: if topology & visible metadata are unchanged, skip mutating @Published peers
-        // so 6s heartbeat beacons never trigger whole-gallery SwiftUI redraws.
-        let hasCollision = peers.contains { existing in
-            existing.ip == normalized.ip && existing.port == normalized.port && existing.fingerprint != normalized.fingerprint
-        }
-        if !hasCollision,
-           let existing = peers.first(where: { $0.fingerprint == normalized.fingerprint }),
-           existing.alias == normalized.alias,
-           existing.deviceModel == normalized.deviceModel,
-           existing.deviceType == normalized.deviceType,
-           existing.ip == normalized.ip,
-           existing.port == normalized.port,
-           existing.scheme == normalized.scheme,
-           existing.supportsWallPullCatalog == normalized.supportsWallPullCatalog {
-            return
-        }
+        let hasCollision = peers.contains { $0.ip == norm.ip && $0.port == norm.port && $0.fingerprint != norm.fingerprint }
+        if !hasCollision, let ex = peers.first(where: { $0.fingerprint == norm.fingerprint }),
+           ex.alias == norm.alias, ex.deviceModel == norm.deviceModel, ex.deviceType == norm.deviceType,
+           ex.endpointKey == norm.endpointKey, ex.supportsWallPullCatalog == norm.supportsWallPullCatalog { return }
 
-        var updated = peers
-        updated.removeAll { existing in
-            existing.ip == normalized.ip && existing.port == normalized.port && existing.fingerprint != normalized.fingerprint
-        }
-        if let idx = updated.firstIndex(where: { $0.fingerprint == normalized.fingerprint }) {
-            updated[idx] = normalized
-        } else {
-            updated.append(normalized)
-        }
-        updated.sort {
-            if $0.isWallPullPC != $1.isWallPullPC { return $0.isWallPullPC }
-            return $0.alias.localizedCaseInsensitiveCompare($1.alias) == .orderedAscending
-        }
+        var updated = peers.filter { !($0.ip == norm.ip && $0.port == norm.port && $0.fingerprint != norm.fingerprint) }
+        if let idx = updated.firstIndex(where: { $0.fingerprint == norm.fingerprint }) { updated[idx] = norm } else { updated.append(norm) }
+        updated.sort { $0.isWallPullPC != $1.isWallPullPC ? $0.isWallPullPC : $0.alias.localizedCaseInsensitiveCompare($1.alias) == .orderedAscending }
         peers = updated
     }
 
     private func heartbeatPeersAndEndpoints() async {
         runtime.pruneExpiredSessions()
-        var targets: [(scheme: String, ip: String, port: Int)] = []
-        var seenKeys: Set<String> = []
-        for peer in peers {
-            let key = "\(peer.scheme)://\(peer.ip):\(peer.port)"
-            if seenKeys.insert(key).inserted {
-                targets.append((peer.scheme, peer.ip, peer.port))
-            }
+        var targets: [(scheme: String, ip: String, port: Int)] = [], seen: Set<String> = []
+        for p in peers where seen.insert(p.endpointKey).inserted { targets.append((p.scheme, p.ip, p.port)) }
+        for ep in lastKnownEndpoints where seen.insert(ep).inserted {
+            if let u = URL(string: ep), let host = u.host { targets.append((u.scheme ?? "http", host, u.port ?? Self.wallpullDefaultPort)) }
         }
-        for ep in lastKnownEndpoints where seenKeys.insert(ep).inserted {
-            if let u = URL(string: ep), let host = u.host {
-                let sch = u.scheme ?? "http"
-                let port = u.port ?? Self.wallpullDefaultPort
-                targets.append((sch, host, port))
-            }
-        }
+        if targets.isEmpty { pruneStalePeers(); return }
 
-        if targets.isEmpty {
-            pruneStalePeers()
-            return
-        }
-
-        let infoData = (try? JSONEncoder().encode(deviceInfo(announce: nil))) ?? Data()
-        let myFP = fingerprint
-        var succeededKeys: Set<String> = []
-        var failedKeys: Set<String> = []
-
+        let infoData = runtime.deviceInfoData() ?? Data(), myFP = fingerprint, session = lanURLSession
+        var okKeys: Set<String> = [], failKeys: Set<String> = []
         await withTaskGroup(of: (String, LocalSendPeer?).self) { group in
             for t in targets {
-                let epKey = "\(t.scheme)://\(t.ip):\(t.port)"
-                group.addTask { [lanURLSession] in
-                    guard let url = URL(string: "\(epKey)/api/localsend/v2/register") else {
-                        return (epKey, nil)
-                    }
-                    var req = URLRequest(url: url, timeoutInterval: 2.2)
-                    req.httpMethod = "POST"
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = infoData
-                    if let (data, resp) = try? await lanURLSession.data(for: req),
-                       let http = resp as? HTTPURLResponse,
-                       http.statusCode == 200,
-                       let peerInfo = try? JSONDecoder().decode(LocalSendDeviceInfo.self, from: data),
-                       peerInfo.fingerprint != myFP,
-                       peerInfo.isWallPullDevice {
-                        let p = LocalSendPeer(
-                            fingerprint: peerInfo.fingerprint,
-                            alias: peerInfo.alias,
-                            deviceModel: peerInfo.deviceModel,
-                            deviceType: peerInfo.deviceType,
-                            ip: t.ip,
-                            port: peerInfo.port ?? t.port,
-                            scheme: t.scheme,
-                            supportsWallPullCatalog: peerInfo.download ?? false,
-                            lastSeen: Date(),
-                            missedHeartbeats: 0
-                        )
-                        return (epKey, p)
-                    }
-                    return (epKey, nil)
-                }
+                let key = "\(t.scheme)://\(t.ip):\(t.port)"
+                group.addTask { (key, await Self.probeRegister(scheme: t.scheme, ip: t.ip, port: t.port, timeout: 2.2, infoData: infoData, myFP: myFP, session: session)) }
             }
-            for await (epKey, foundPeer) in group {
-                if let p = foundPeer {
-                    succeededKeys.insert(epKey)
-                    upsertPeer(p)
-                } else {
-                    failedKeys.insert(epKey)
-                }
+            for await (key, found) in group {
+                if let p = found { okKeys.insert(key); upsertPeer(p) } else { failKeys.insert(key) }
             }
         }
-
-        for peer in peers {
-            let epKey = "\(peer.scheme)://\(peer.ip):\(peer.port)"
-            if !succeededKeys.contains(epKey) && failedKeys.contains(epKey) {
-                let prev = peerHeartbeatMeta[peer.fingerprint] ?? (peer.lastSeen, peer.missedHeartbeats)
-                peerHeartbeatMeta[peer.fingerprint] = (prev.lastSeen, prev.missed + 1)
-            }
+        for p in peers where !okKeys.contains(p.endpointKey) && failKeys.contains(p.endpointKey) {
+            let prev = peerHeartbeatMeta[p.fingerprint] ?? (p.lastSeen, 0)
+            peerHeartbeatMeta[p.fingerprint] = (prev.lastSeen, prev.missed + 1)
         }
         pruneStalePeers()
     }
 
     private func pruneStalePeers() {
         let now = Date()
-        let staleFingerprints = Set(peers.compactMap { peer -> String? in
-            let meta = peerHeartbeatMeta[peer.fingerprint] ?? (peer.lastSeen, peer.missedHeartbeats)
-            let age = now.timeIntervalSince(meta.lastSeen)
-            if age > 120 || (meta.missed >= 3 && age > 25) {
-                return peer.fingerprint
-            }
-            return nil
+        let stale = Set(peers.compactMap { p -> String? in
+            let meta = peerHeartbeatMeta[p.fingerprint] ?? (p.lastSeen, 0), age = now.timeIntervalSince(meta.lastSeen)
+            return (age > 120 || (meta.missed >= 3 && age > 25)) ? p.fingerprint : nil
         })
-        guard !staleFingerprints.isEmpty else { return }
-        for fp in staleFingerprints {
-            peerHeartbeatMeta.removeValue(forKey: fp)
-        }
-        peers.removeAll { staleFingerprints.contains($0.fingerprint) }
+        guard !stale.isEmpty else { return }
+        stale.forEach { peerHeartbeatMeta.removeValue(forKey: $0) }
+        peers.removeAll { stale.contains($0.fingerprint) }
     }
 
-    // MARK: - POSIX UDP Multicast (239.255.77.88:53417 dedicated WallPull channel)
+    // MARK: - POSIX UDP Multicast (239.255.77.88:53417)
     private func startUDPMulticast() {
         isStartingUDP = true
+        let wifiIP = Self.detectPhysicalWiFiIPv4(); lastBoundWiFiIP = wifiIP
+        let sharedSession = lanURLSession
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            defer {
+            var startFinished = false
+            func markStartFinished() {
+                guard !startFinished else { return }
+                startFinished = true
                 Task { @MainActor [weak self] in self?.isStartingUDP = false }
             }
+            defer { markStartFinished() }
+
             let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
             guard fd >= 0 else { return }
-            self.runtime.setUDPFD(fd)
-            defer {
-                self.runtime.clearUDPFDIfMatches(fd)
-                Darwin.close(fd)
-            }
-            var yes: Int32 = 1
-            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+            LanSocketIO.setIntOpt(fd, level: SOL_SOCKET, name: SO_REUSEADDR)
+            LanSocketIO.setIntOpt(fd, level: SOL_SOCKET, name: SO_REUSEPORT)
+            var rxTimeout = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rxTimeout, socklen_t(MemoryLayout<timeval>.size))
+            guard LanSocketIO.bind(fd, port: Self.wallpullDefaultPort) else { Darwin.close(fd); return }
 
-            var addr = sockaddr_in()
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = UInt16(Self.wallpullDefaultPort).bigEndian
-            addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
-            let bindRes = withUnsafePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-            guard bindRes == 0 else {
-                return
-            }
+            self.runtime.setUDPFD(fd)
+            defer { if self.runtime.takeUDPFDIfMatches(fd) { Darwin.close(fd) } }
 
             var mreq = ip_mreq()
             inet_pton(AF_INET, Self.wallpullMulticastIP, &mreq.imr_multiaddr)
-            if let wifiIP = Self.detectPhysicalWiFiIPv4() {
-                inet_pton(AF_INET, wifiIP, &mreq.imr_interface)
-            } else {
-                mreq.imr_interface = in_addr(s_addr: INADDR_ANY.bigEndian)
-            }
+            if let wifiIP { inet_pton(AF_INET, wifiIP, &mreq.imr_interface) } else { mreq.imr_interface = in_addr(s_addr: INADDR_ANY.bigEndian) }
             setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, socklen_t(MemoryLayout<ip_mreq>.size))
+            markStartFinished()
 
             var buf = [UInt8](repeating: 0, count: 8192)
-            while !self.runtime.isStopped {
-                var srcAddr = sockaddr_in()
-                var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-                let n = withUnsafeMutablePointer(to: &srcAddr) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        Darwin.recvfrom(fd, &buf, buf.count, 0, $0, &srcLen)
-                    }
-                }
-                if n < 0 {
-                    let err = Darwin.errno
-                    if err == EINTR || err == EAGAIN || err == EWOULDBLOCK { continue }
-                    break
-                }
+            while !self.runtime.isStopped && self.runtime.isCurrentUDPFD(fd) {
+                var src = sockaddr_in()
+                let n = LanSocketIO.withMutSockAddr(&src) { Darwin.recvfrom(fd, &buf, buf.count, 0, $0, &$1) }
+                if n < 0 { let e = Darwin.errno; if e == EINTR || e == EAGAIN || e == EWOULDBLOCK { continue }; break }
                 if n == 0 { continue }
-                let data = Data(buf[0..<n])
-                guard let info = try? JSONDecoder().decode(LocalSendDeviceInfo.self, from: data),
-                      info.fingerprint != self.runtime.fingerprint,
-                      info.isWallPullDevice else { continue }
-                var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                var addrCopy = srcAddr.sin_addr
-                inet_ntop(AF_INET, &addrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN))
-                let peerIP = String(cString: ipBuf)
-                let peer = LocalSendPeer(
-                    fingerprint: info.fingerprint,
-                    alias: info.alias,
-                    deviceModel: info.deviceModel,
-                    deviceType: info.deviceType,
-                    ip: peerIP,
-                    port: info.port ?? Self.wallpullDefaultPort,
-                    scheme: (info.protocolName ?? "https").lowercased() == "http" ? "http" : "https",
-                    supportsWallPullCatalog: info.download ?? false,
-                    lastSeen: Date()
-                )
-                Task { @MainActor [weak self] in
-                    self?.upsertPeer(peer)
-                }
+                guard let info = try? JSONDecoder().decode(LocalSendDeviceInfo.self, from: Data(buf[0..<n])),
+                      info.fingerprint != self.runtime.fingerprint, info.isWallPullDevice else { continue }
+                let peer = LocalSendPeer(info: info, ip: LanSocketIO.ipString(from: src.sin_addr))
+                Task { @MainActor [weak self] in self?.upsertPeer(peer) }
                 if info.announce == true {
-                    Self.dispatchMulticastPacket(info: self.runtime.deviceInfo(announce: false))
-                    let replyInfo = self.runtime.deviceInfo(announce: nil)
-                    if let url = URL(string: "\(peer.scheme)://\(peer.ip):\(peer.port)/api/localsend/v2/register"),
-                       let body = try? JSONEncoder().encode(replyInfo) {
-                        Task.detached {
-                            let cfg = URLSessionConfiguration.ephemeral
-                            cfg.connectionProxyDictionary = [:]
-                            cfg.timeoutIntervalForRequest = 4
-                            cfg.timeoutIntervalForResource = 6
-                            let session = URLSession(configuration: cfg, delegate: LocalSendInsecureLanDelegate(), delegateQueue: nil)
-                            defer { session.finishTasksAndInvalidate() }
-                            var req = URLRequest(url: url)
-                            req.httpMethod = "POST"
-                            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                            req.httpBody = body
-                            _ = try? await session.data(for: req)
-                        }
+                    Self.dispatchMulticastPacket(payload: self.runtime.deviceInfoData(announce: false))
+                    if let body = self.runtime.deviceInfoData(),
+                       let req = Self.makeRequest(peer: peer, path: "/api/localsend/v2/register", method: "POST", timeout: 4, body: body, contentType: "application/json") {
+                        Task.detached { _ = try? await sharedSession.data(for: req) }
                     }
                 }
             }
         }
     }
 
-    private func sendMulticastAnnouncement(announce: Bool) {
-        Self.dispatchMulticastPacket(info: runtime.deviceInfo(announce: announce))
-    }
+    private func sendMulticastAnnouncement(announce: Bool) { Self.dispatchMulticastPacket(payload: runtime.deviceInfoData(announce: announce)) }
 
-    nonisolated private static func dispatchMulticastPacket(info: LocalSendDeviceInfo) {
-        guard let payload = try? JSONEncoder().encode(info) else { return }
+    nonisolated private static func dispatchMulticastPacket(payload: Data?) {
+        guard let payload else { return }
         DispatchQueue.global(qos: .utility).async {
             let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
             guard fd >= 0 else { return }
             defer { Darwin.close(fd) }
-            var ttl: Int32 = 2
-            setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, socklen_t(MemoryLayout<Int32>.size))
-            var dst = sockaddr_in()
-            dst.sin_family = sa_family_t(AF_INET)
-            dst.sin_port = UInt16(wallpullDefaultPort).bigEndian
-            inet_pton(AF_INET, wallpullMulticastIP, &dst.sin_addr)
+            LanSocketIO.setIntOpt(fd, level: IPPROTO_IP, name: IP_MULTICAST_TTL, value: 2)
+            if let wifiIP = detectPhysicalWiFiIPv4() {
+                var ifAddr = in_addr()
+                if inet_pton(AF_INET, wifiIP, &ifAddr) == 1 { setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &ifAddr, socklen_t(MemoryLayout<in_addr>.size)) }
+            }
+            var dst = LanSocketIO.makeAddr(port: wallpullDefaultPort, ip: wallpullMulticastIP)
             payload.withUnsafeBytes { ptr in
                 guard let base = ptr.baseAddress else { return }
-                withUnsafePointer(to: &dst) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        _ = Darwin.sendto(fd, base, payload.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                    }
-                }
+                LanSocketIO.withSockAddr(&dst) { _ = Darwin.sendto(fd, base, payload.count, 0, $0, $1) }
             }
         }
     }
 
-    // MARK: - POSIX TCP HTTP Server (WallPull LAN Receiver on 53417/53418)
+    // MARK: - POSIX TCP HTTP Receiver Server
     private func startHTTPServer() {
         isStartingHTTP = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -2165,33 +1455,17 @@ final class LocalSendService: ObservableObject {
             for port in Self.wallpullPorts {
                 let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
                 guard fd >= 0 else { continue }
-                var yes: Int32 = 1
-                setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-                var addr = sockaddr_in()
-                addr.sin_family = sa_family_t(AF_INET)
-                addr.sin_port = UInt16(port).bigEndian
-                addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
-                let ok = withUnsafePointer(to: &addr) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
-                    }
-                }
-                if ok && Darwin.listen(fd, 32) == 0 {
+                LanSocketIO.setIntOpt(fd, level: SOL_SOCKET, name: SO_REUSEADDR)
+                if LanSocketIO.bind(fd, port: port) && Darwin.listen(fd, 32) == 0 {
                     self.runtime.setHTTP(fd, port: port)
-                    Task { @MainActor [weak self] in
-                        self?.listeningPort = port
-                        self?.isStartingHTTP = false
-                    }
+                    Task { @MainActor [weak self] in self?.listeningPort = port; self?.isStartingHTTP = false }
                     self.acceptLoop(serverFD: fd)
-                    self.runtime.clearHTTPFDIfMatches(fd)
-                    Darwin.close(fd)
+                    if self.runtime.takeHTTPFDIfMatches(fd) { Darwin.close(fd) }
                     return
                 }
                 Darwin.close(fd)
             }
-            Task { @MainActor [weak self] in
-                self?.isStartingHTTP = false
-            }
+            Task { @MainActor [weak self] in self?.isStartingHTTP = false }
         }
     }
 
@@ -2199,565 +1473,178 @@ final class LocalSendService: ObservableObject {
         var fatalErrors = 0
         while !runtime.isStopped {
             var clientAddr = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.accept(serverFD, $0, &len)
-                }
-            }
+            let clientFD = LanSocketIO.withMutSockAddr(&clientAddr) { Darwin.accept(serverFD, $0, &$1) }
             if clientFD < 0 {
-                let err = Darwin.errno
-                if err == EINTR || err == EAGAIN || err == EWOULDBLOCK { continue }
-                if err == EBADF || err == EINVAL { break }
-                fatalErrors += 1
-                if fatalErrors > 16 { break }
-                continue
+                let e = Darwin.errno
+                if e == EINTR || e == EAGAIN || e == EWOULDBLOCK { continue }
+                if e == EBADF || e == EINVAL { break }
+                fatalErrors += 1; if fatalErrors > 16 { break }; continue
             }
             fatalErrors = 0
-            var noSigPipe: Int32 = 1
-            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            LanSocketIO.setIntOpt(clientFD, level: SOL_SOCKET, name: SO_NOSIGPIPE)
             var ioTimeout = timeval(tv_sec: 30, tv_usec: 0)
             setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &ioTimeout, socklen_t(MemoryLayout<timeval>.size))
             setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &ioTimeout, socklen_t(MemoryLayout<timeval>.size))
-            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            var addrCopy = clientAddr.sin_addr
-            inet_ntop(AF_INET, &addrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN))
-            let remoteIP = String(cString: ipBuf)
+            let remoteIP = LanSocketIO.ipString(from: clientAddr.sin_addr)
+            guard httpWorkerLimit.wait(timeout: .now() + 5) == .success else {
+                LanSocketIO.sendErr(fd: clientFD, 503, "Server busy")
+                Darwin.close(clientFD)
+                continue
+            }
+            let sem = httpWorkerLimit
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.handleClient(fd: clientFD, remoteIP: remoteIP)
+                defer { sem.signal() }
+                if let self { self.handleClient(fd: clientFD, remoteIP: remoteIP) } else { Darwin.close(clientFD) }
             }
         }
     }
 
     nonisolated private func handleClient(fd: Int32, remoteIP: String) {
         defer { Darwin.close(fd) }
-        var headerData = Data()
-        var chunk = [UInt8](repeating: 0, count: 4096)
-        let separator = Data([13, 10, 13, 10])
-        var sepRange: Range<Data.Index>? = nil
-        while headerData.count < 65536 {
-            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
-            if n <= 0 { return }
-            headerData.append(contentsOf: chunk[0..<n])
-            if let r = headerData.range(of: separator) {
-                sepRange = r
-                break
-            }
-        }
-        guard let sep = sepRange,
-              let headerText = String(data: headerData[..<sep.lowerBound], encoding: .utf8) else { return }
-        let leftover = Data(headerData[sep.upperBound...])
-        let lines = headerText.components(separatedBy: "\r\n")
-        let reqParts = (lines.first ?? "").split(separator: " ")
-        guard reqParts.count >= 2 else { return }
-        let method = String(reqParts[0]).uppercased()
-        let rawTarget = String(reqParts[1])
-        let splitTarget = rawTarget.split(separator: "?", maxSplits: 1)
-        let path = String(splitTarget[0])
-        let queryStr = splitTarget.count > 1 ? String(splitTarget[1]) : ""
-        let query = Self.parseQuery(queryStr)
+        guard let head = LanSocketIO.readHTTPHead(fd: fd) else { return }
+        if head.invalidContentLength { LanSocketIO.sendErr(fd: fd, 400, "Invalid Content-Length"); return }
 
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            if let idx = line.firstIndex(of: ":") {
-                let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
-                let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
-                headers[k] = v
-            }
-        }
-        let contentLen = headers["content-length"].flatMap { Int64($0) }
-        let isChunked = (headers["transfer-encoding"] ?? "").lowercased().contains("chunked")
-
-        switch (method, path) {
+        switch (head.method, head.path) {
         case ("GET", "/api/localsend/v2/info"):
-            let info = snapshotDeviceInfo(announce: nil)
-            if let data = try? JSONEncoder().encode(info) {
-                Self.sendHTTP(fd: fd, status: 200, reason: "OK", contentType: "application/json", body: data)
-            }
+            LanSocketIO.sendDeviceInfo(fd: fd, runtime.deviceInfoData())
 
         case ("POST", "/api/localsend/v2/register"):
-            guard let body = Self.readRequestBody(fd: fd, leftover: leftover, contentLength: Int(contentLen ?? 0), isChunked: isChunked, maxBytes: 512 * 1024),
+            guard let body = LanSocketIO.readBody(fd: fd, head: head, maxBytes: 512 * 1024),
                   let peerInfo = try? JSONDecoder().decode(LocalSendDeviceInfo.self, from: body) else {
-                Self.sendHTTP(fd: fd, status: 400, reason: "Bad Request", contentType: "application/json", body: Data("{\"message\":\"Invalid body\"}".utf8))
-                return
+                LanSocketIO.sendErr(fd: fd, 400, "Invalid body"); return
             }
             if peerInfo.fingerprint != runtime.fingerprint && peerInfo.isWallPullDevice {
-                let peer = LocalSendPeer(
-                    fingerprint: peerInfo.fingerprint,
-                    alias: peerInfo.alias,
-                    deviceModel: peerInfo.deviceModel,
-                    deviceType: peerInfo.deviceType,
-                    ip: remoteIP,
-                    port: peerInfo.port ?? Self.wallpullDefaultPort,
-                    scheme: (peerInfo.protocolName ?? "https").lowercased() == "http" ? "http" : "https",
-                    supportsWallPullCatalog: peerInfo.download ?? false,
-                    lastSeen: Date()
-                )
-                Task { @MainActor [weak self] in
-                    self?.upsertPeer(peer)
-                }
+                let peer = LocalSendPeer(info: peerInfo, ip: remoteIP)
+                Task { @MainActor [weak self] in self?.upsertPeer(peer) }
             }
-            let reply = snapshotDeviceInfo(announce: nil)
-            if let data = try? JSONEncoder().encode(reply) {
-                Self.sendHTTP(fd: fd, status: 200, reason: "OK", contentType: "application/json", body: data)
-            }
+            LanSocketIO.sendDeviceInfo(fd: fd, runtime.deviceInfoData())
 
         case ("POST", "/api/localsend/v2/wallpull/pair"):
-            guard let body = Self.readRequestBody(fd: fd, leftover: leftover, contentLength: Int(contentLen ?? 0), isChunked: isChunked, maxBytes: 256 * 1024),
-                  let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-                  let infoObj = root["info"],
-                  let infoBytes = try? JSONSerialization.data(withJSONObject: infoObj),
-                  let peerInfo = try? JSONDecoder().decode(LocalSendDeviceInfo.self, from: infoBytes),
-                  peerInfo.isWallPullDevice,
-                  peerInfo.fingerprint != runtime.fingerprint else {
-                Self.sendHTTP(fd: fd, status: 400, reason: "Bad Request", contentType: "application/json", body: Data("{\"message\":\"Invalid pairing request\",\"code\":\"INVALID_REQUEST\"}".utf8))
-                return
+            guard let root = LanSocketIO.readJSON(fd: fd, head: head, maxBytes: 256 * 1024),
+                  let peerInfo = Self.decodeDeviceInfo(root["info"]), peerInfo.isWallPullDevice, peerInfo.fingerprint != runtime.fingerprint else {
+                LanSocketIO.sendErr(fd: fd, 400, "Invalid pairing request", code: "INVALID_REQUEST"); return
             }
-            let pin = (root["pin"] as? String) ?? ""
-            let clientToken = ((root["clientToken"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard clientToken.count >= 16 else {
-                Self.sendHTTP(fd: fd, status: 400, reason: "Bad Request", contentType: "application/json", body: Data("{\"message\":\"Invalid client token\",\"code\":\"INVALID_TOKEN\"}".utf8))
-                return
-            }
-            switch runtime.verifyPairPin(remoteIP: remoteIP, pin: pin) {
-            case .rateLimited:
-                Self.sendHTTP(fd: fd, status: 429, reason: "Too Many Requests", contentType: "application/json", body: Data("{\"message\":\"配对尝试过于频繁，请稍后再试\",\"code\":\"RATE_LIMITED\"}".utf8))
-                return
-            case .invalidPin:
-                Self.sendHTTP(fd: fd, status: 401, reason: "Unauthorized", contentType: "application/json", body: Data("{\"message\":\"配对码错误\",\"code\":\"INVALID_PIN\"}".utf8))
-                return
-            case .ok:
-                break
+            let clientToken = ((root["clientToken"] as? String) ?? "").trimmed
+            guard clientToken.count >= 16 else { LanSocketIO.sendErr(fd: fd, 400, "Invalid client token", code: "INVALID_TOKEN"); return }
+            switch runtime.verifyPairPin(remoteIP: remoteIP, pin: (root["pin"] as? String) ?? "") {
+            case .rateLimited: LanSocketIO.sendErr(fd: fd, 429, "配对尝试过于频繁，请稍后再试", code: "RATE_LIMITED"); return
+            case .invalidPin: LanSocketIO.sendErr(fd: fd, 401, "配对码错误", code: "INVALID_PIN"); return
+            case .ok: break
             }
             let serverToken = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-            let rec = TrustedLanPeerRecord(
-                fingerprint: peerInfo.fingerprint,
-                alias: peerInfo.alias,
-                incomingToken: serverToken,
-                outgoingToken: clientToken
-            )
-            let updatedList = runtime.upsertTrustedPeer(rec)
-            let discovered = LocalSendPeer(
-                fingerprint: peerInfo.fingerprint,
-                alias: peerInfo.alias,
-                deviceModel: peerInfo.deviceModel,
-                deviceType: peerInfo.deviceType,
-                ip: remoteIP,
-                port: peerInfo.port ?? Self.wallpullDefaultPort,
-                scheme: (peerInfo.protocolName ?? "http").lowercased() == "https" ? "https" : "http",
-                supportsWallPullCatalog: peerInfo.download ?? false,
-                lastSeen: Date()
-            )
-            Task { @MainActor [weak self] in
-                self?.persistTrustedPeers(updatedList)
-                self?.upsertPeer(discovered, authVerified: true)
-            }
-            let replyInfo = snapshotDeviceInfo(announce: nil)
-            let pairResp: [String: Any] = [
-                "ok": true,
-                "token": serverToken,
-                "fingerprint": replyInfo.fingerprint,
-                "alias": replyInfo.alias,
-            ]
-            if let respData = try? JSONSerialization.data(withJSONObject: pairResp) {
-                Self.sendHTTP(fd: fd, status: 200, reason: "OK", contentType: "application/json", body: respData)
-            }
+            let updatedList = runtime.upsertTrustedPeer(TrustedLanPeerRecord(fingerprint: peerInfo.fingerprint, alias: peerInfo.alias, incomingToken: serverToken, outgoingToken: clientToken))
+            let discovered = LocalSendPeer(info: peerInfo, ip: remoteIP, defaultScheme: "http")
+            Task { @MainActor [weak self] in self?.persistTrustedPeers(updatedList); self?.upsertPeer(discovered, authVerified: true) }
+            let reply = runtime.deviceInfo()
+            LanSocketIO.sendJSON(fd: fd, object: ["ok": true, "token": serverToken, "fingerprint": reply.fingerprint, "alias": reply.alias])
 
         case ("POST", "/api/localsend/v2/prepare-upload"):
-            guard runtime.isAuthorizedRequest(headers: headers, query: query) else {
-                Self.sendHTTP(fd: fd, status: 401, reason: "Unauthorized", contentType: "application/json", body: Data("{\"message\":\"设备尚未配对，请先输入配对码\",\"code\":\"PAIRING_REQUIRED\"}".utf8))
-                return
-            }
-            guard let body = Self.readRequestBody(fd: fd, leftover: leftover, contentLength: Int(contentLen ?? 0), isChunked: isChunked, maxBytes: 4 * 1024 * 1024),
-                  let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-                  let infoDict = root["info"] as? [String: Any],
-                  let infoBytes = try? JSONSerialization.data(withJSONObject: infoDict),
-                  let senderInfo = try? JSONDecoder().decode(LocalSendDeviceInfo.self, from: infoBytes),
-                  senderInfo.isWallPullDevice,
+            guard runtime.isAuthorizedRequest(headers: head.headers, query: head.query) else { LanSocketIO.sendUnauthorized(fd: fd); return }
+            guard let root = LanSocketIO.readJSON(fd: fd, head: head, maxBytes: 4 * 1024 * 1024),
+                  let infoDict = root["info"] as? [String: Any], let senderInfo = Self.decodeDeviceInfo(infoDict), senderInfo.isWallPullDevice,
                   let filesDict = root["files"] as? [String: [String: Any]] else {
-                Self.sendHTTP(fd: fd, status: 400, reason: "Bad Request", contentType: "application/json", body: Data("{\"message\":\"Invalid body\"}".utf8))
-                return
+                LanSocketIO.sendErr(fd: fd, 400, "Invalid body"); return
             }
-            if filesDict.isEmpty {
-                Self.sendHTTP(fd: fd, status: 204, reason: "No Content", contentType: "text/plain", body: Data())
-                return
+            if filesDict.isEmpty { LanSocketIO.sendHTTP(fd: fd, status: 204); return }
+            if filesDict.values.contains(where: { (($0["size"] as? NSNumber)?.int64Value ?? 0) > Self.maxLanUploadBytes }) {
+                LanSocketIO.sendErr(fd: fd, 413, "File exceeds 4 GB limit"); return
             }
-            for (_, fobj) in filesDict {
-                if let declaredSize = (fobj["size"] as? NSNumber)?.int64Value,
-                   declaredSize > Self.maxLanUploadBytes {
-                    Self.sendHTTP(fd: fd, status: 413, reason: "Payload Too Large", contentType: "application/json", body: Data("{\"message\":\"File exceeds 4 GB limit\"}".utf8))
-                    return
-                }
-            }
-            let senderAlias = (infoDict["alias"] as? String) ?? remoteIP
             let sessionId = UUID().uuidString
-            var sessionFiles: [String: LocalSendRuntimeState.SessionItem] = [:]
-            var responseTokens: [String: String] = [:]
+            var sessionFiles: [String: LocalSendRuntimeState.SessionItem] = [:], responseTokens: [String: String] = [:]
             for (fid, fobj) in filesDict {
-                let tok = UUID().uuidString
-                let fname = (fobj["fileName"] as? String) ?? "wallpaper.png"
-                let ftype = (fobj["fileType"] as? String) ?? "application/octet-stream"
-                let sha = fobj["sha256"] as? String
-                let meta = fobj["metadata"] as? [String: Any]
-                let target = (meta?["wallpullTarget"] as? String) ?? "vault"
-                let kind = (meta?["wallpullKind"] as? String) ?? "wallpaper"
-                let title = meta?["wallpullTitle"] as? String
-                let rid = meta?["wallpullItemId"] as? String
-                let hasLayers = (meta?["wallpullHasSceneLayers"] as? Bool) ?? false
-                let contentRating = meta?["wallpullContentRating"] as? String
+                let tok = UUID().uuidString, meta = fobj["metadata"] as? [String: Any], sz = (fobj["size"] as? NSNumber)?.int64Value
                 sessionFiles[fid] = LocalSendRuntimeState.SessionItem(
-                    fileName: fname,
-                    fileType: ftype,
-                    expectedSha256: sha,
-                    token: tok,
-                    target: target,
-                    kind: kind,
-                    title: title,
-                    remoteID: rid,
-                    hasSceneLayers: hasLayers,
-                    contentRating: contentRating
+                    fileName: (fobj["fileName"] as? String) ?? "wallpaper.png", fileType: (fobj["fileType"] as? String) ?? "application/octet-stream",
+                    token: tok, target: (meta?["wallpullTarget"] as? String) ?? "vault", kind: (meta?["wallpullKind"] as? String) ?? "wallpaper",
+                    expectedSize: (sz ?? 0) > 0 ? sz : nil, expectedSha256: fobj["sha256"] as? String,
+                    title: meta?["wallpullTitle"] as? String, remoteID: meta?["wallpullItemId"] as? String,
+                    contentRating: meta?["wallpullContentRating"] as? String, hasSceneLayers: (meta?["wallpullHasSceneLayers"] as? Bool) ?? false
                 )
                 responseTokens[fid] = tok
             }
-            runtime.createSession(
-                id: sessionId,
-                session: LocalSendRuntimeState.UploadSession(senderAlias: senderAlias, files: sessionFiles, createdAt: Date())
-            )
-            Task { @MainActor [weak self] in
-                self?.touchPeerAliveByIP(remoteIP)
-            }
-
-            let respObj: [String: Any] = ["sessionId": sessionId, "files": responseTokens]
-            if let respData = try? JSONSerialization.data(withJSONObject: respObj) {
-                Self.sendHTTP(fd: fd, status: 200, reason: "OK", contentType: "application/json", body: respData)
-            }
+            runtime.createSession(id: sessionId, session: LocalSendRuntimeState.UploadSession(senderAlias: (infoDict["alias"] as? String) ?? remoteIP, files: sessionFiles, createdAt: Date()))
+            Task { @MainActor [weak self] in self?.touchPeerAliveByIP(remoteIP) }
+            LanSocketIO.sendJSON(fd: fd, object: ["sessionId": sessionId, "files": responseTokens])
 
         case ("POST", "/api/localsend/v2/upload"):
-            guard runtime.isAuthorizedRequest(headers: headers, query: query) else {
-                Self.sendHTTP(fd: fd, status: 401, reason: "Unauthorized", contentType: "application/json", body: Data("{\"message\":\"设备尚未配对，请先输入配对码\",\"code\":\"PAIRING_REQUIRED\"}".utf8))
-                return
+            guard runtime.isAuthorizedRequest(headers: head.headers, query: head.query) else { LanSocketIO.sendUnauthorized(fd: fd); return }
+            guard let sid = head.query["sessionId"], let fid = head.query["fileId"], let tok = head.query["token"] else { LanSocketIO.sendErr(fd: fd, 400, "Missing parameters"); return }
+            guard let sess = runtime.session(for: sid), let item = sess.files[fid], item.token == tok else { LanSocketIO.sendErr(fd: fd, 403, "Invalid token"); return }
+            let expectedSha = item.expectedSha256?.trimmed ?? ""
+            if !head.isChunked && head.contentLength == nil && item.expectedSize == nil && expectedSha.isEmpty {
+                LanSocketIO.sendErr(fd: fd, 411, "Missing Content-Length or chunked encoding"); return
             }
-            if let contentLen, contentLen > Self.maxLanUploadBytes {
-                Self.sendHTTP(fd: fd, status: 413, reason: "Payload Too Large", contentType: "application/json", body: Data("{\"message\":\"Payload exceeds 4 GB limit\"}".utf8))
-                return
-            }
-            guard let sid = query["sessionId"], let fid = query["fileId"], let tok = query["token"] else {
-                Self.sendHTTP(fd: fd, status: 400, reason: "Bad Request", contentType: "application/json", body: Data("{\"message\":\"Missing parameters\"}".utf8))
-                return
-            }
-            guard let sess = runtime.session(for: sid), let item = sess.files[fid], item.token == tok else {
-                Self.sendHTTP(fd: fd, status: 403, reason: "Forbidden", contentType: "application/json", body: Data("{\"message\":\"Invalid token\"}".utf8))
-                return
-            }
+            let cap = item.target == "clipboard" ? min(Self.maxLanUploadBytes, Self.maxClipboardPushBytes) : Self.maxLanUploadBytes
+            if let cl = head.contentLength, cl > cap { LanSocketIO.sendErr(fd: fd, 413, "Payload exceeds limit"); return }
 
             let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("ls_rx_\(UUID().uuidString).part")
             defer { try? FileManager.default.removeItem(at: tempURL) }
-            guard let actualSha = Self.streamSocketToFile(fd: fd, leftover: leftover, contentLength: contentLen, isChunked: isChunked, destURL: tempURL, maxBytes: Self.maxLanUploadBytes) else {
-                Self.sendHTTP(fd: fd, status: 500, reason: "Internal Error", contentType: "application/json", body: Data("{\"message\":\"Stream failed\"}".utf8))
-                return
+            guard let streamRes = LanSocketIO.streamToFile(fd: fd, head: head, destURL: tempURL, maxBytes: cap) else {
+                LanSocketIO.sendErr(fd: fd, 400, "Upload stream failed or truncated"); return
             }
-            if let expected = item.expectedSha256?.trimmingCharacters(in: .whitespacesAndNewlines), !expected.isEmpty,
-               expected.lowercased() != actualSha.lowercased() {
-                Self.sendHTTP(fd: fd, status: 422, reason: "Unprocessable Entity", contentType: "application/json", body: Data("{\"message\":\"Checksum mismatch\"}".utf8))
-                return
-            }
+            if let expectedSize = item.expectedSize, streamRes.written != expectedSize { LanSocketIO.sendErr(fd: fd, 422, "Truncated upload size mismatch"); return }
+            if !expectedSha.isEmpty && expectedSha.lowercased() != streamRes.sha256.lowercased() { LanSocketIO.sendErr(fd: fd, 422, "Checksum mismatch"); return }
 
-            if item.target == "clipboard", item.fileType.hasPrefix("image/") || Self.looksLikeImage(item.fileName) {
+            let isImg = item.fileType.hasPrefix("image/") || ["png", "jpg", "jpeg", "webp", "gif", "bmp"].contains(item.fileName.lowerPathExt)
+            if item.target == "clipboard", isImg {
+                guard streamRes.written <= Self.maxClipboardPushBytes else { LanSocketIO.sendErr(fd: fd, 413, "Clipboard image exceeds 100 MB cap"); return }
                 if let imgData = try? Data(contentsOf: tempURL) {
                     runtime.completeSessionFile(id: sid, fileId: fid)
-                    Task { @MainActor [weak self] in
-                        self?.touchPeerAliveByIP(remoteIP)
-                        self?.vault?.copyIncomingBytesToClipboard(imgData, fileName: item.fileName, senderAlias: sess.senderAlias)
-                    }
-                    Self.sendHTTP(fd: fd, status: 200, reason: "OK", contentType: "text/plain", body: Data())
-                    return
+                    Task { @MainActor [weak self] in self?.touchPeerAliveByIP(remoteIP); self?.vault?.copyIncomingBytesToClipboard(imgData, fileName: item.fileName, senderAlias: sess.senderAlias) }
+                    LanSocketIO.sendHTTP(fd: fd); return
                 }
             }
 
-            let rawExt = URL(fileURLWithPath: item.fileName).pathExtension.lowercased()
-            let cleanExt = String(rawExt.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.prefix(8))
-            let safeExt = cleanExt.isEmpty ? "bin" : cleanExt
-            let copyForImport = FileManager.default.temporaryDirectory.appendingPathComponent("ls_imp_\(UUID().uuidString).\(safeExt)")
-            try? FileManager.default.removeItem(at: copyForImport)
-            guard (try? FileManager.default.moveItem(at: tempURL, to: copyForImport)) != nil else {
-                Self.sendHTTP(fd: fd, status: 500, reason: "Internal Error", contentType: "application/json", body: Data("{\"message\":\"Move failed\"}".utf8))
-                return
-            }
+            let cleanExt = String(item.fileName.lowerPathExt.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.prefix(8))
+            let copyForImport = FileManager.default.temporaryDirectory.appendingPathComponent("ls_imp_\(UUID().uuidString).\(cleanExt.isEmpty ? "bin" : cleanExt)")
+            guard FileManager.default.replaceItem(at: copyForImport, movingFrom: tempURL) else { LanSocketIO.sendErr(fd: fd, 500, "Move failed"); return }
             runtime.completeSessionFile(id: sid, fileId: fid)
-            final class AtomicBoolBox: @unchecked Sendable {
-                private let lock = NSLock()
-                private var flag = false
-                func setTrue() {
-                    lock.lock()
-                    flag = true
-                    lock.unlock()
-                }
-                var value: Bool {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    return flag
-                }
+
+            final class ResultBox: @unchecked Sendable {
+                private let l = NSLock(); private var v = false
+                func setTrue() { l.locked { v = true } }; var value: Bool { l.locked { v } }
             }
-            let sem = DispatchSemaphore(value: 0)
-            let importBox = AtomicBoolBox()
+            let sem = DispatchSemaphore(value: 0), box = ResultBox()
             Task { @MainActor [weak self] in
-                defer {
-                    try? FileManager.default.removeItem(at: copyForImport)
-                    sem.signal()
-                }
+                defer { try? FileManager.default.removeItem(at: copyForImport); sem.signal() }
                 self?.touchPeerAliveByIP(remoteIP)
-                guard let self, let vault = self.vault else { return }
-                let imported = await vault.importFile(
-                    from: copyForImport,
-                    suggestedFileName: item.fileName,
-                    titleOverride: item.title,
-                    sourceDevice: sess.senderAlias,
-                    isCutoutHint: item.kind == "cutout",
-                    sha256: actualSha,
-                    remoteID: item.remoteID,
-                    hasSceneLayers: item.hasSceneLayers,
-                    contentRating: item.contentRating
-                )
-                if let imported {
-                    importBox.setTrue()
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
-                    vault.showToast("已无损接收来自「\(sess.senderAlias)」：\(imported.title)")
-                }
+                guard let vault = self?.vault else { return }
+                if let imported = await vault.importFile(
+                    from: copyForImport, suggestedFileName: item.fileName, titleOverride: item.title, sourceDevice: sess.senderAlias,
+                    isCutoutHint: item.kind == "cutout", sha256: streamRes.sha256, remoteID: item.remoteID,
+                    hasSceneLayers: item.hasSceneLayers, contentRating: item.contentRating
+                ) { box.setTrue(); Haptics.notify(.success); vault.showToast("已无损接收来自「\(sess.senderAlias)」：\(imported.title)") }
             }
-            sem.wait()
-            if importBox.value {
-                Self.sendHTTP(fd: fd, status: 200, reason: "OK", contentType: "text/plain", body: Data())
+            if sem.wait(timeout: .now() + 120) == .timedOut {
+                LanSocketIO.sendErr(fd: fd, 504, "Import timed out")
+            } else if box.value {
+                LanSocketIO.sendHTTP(fd: fd)
             } else {
-                Self.sendHTTP(fd: fd, status: 500, reason: "Internal Error", contentType: "application/json", body: Data("{\"message\":\"Import failed\"}".utf8))
+                LanSocketIO.sendErr(fd: fd, 500, "Import failed")
             }
 
         case ("POST", "/api/localsend/v2/cancel"):
-            guard runtime.isAuthorizedRequest(headers: headers, query: query) else {
-                Self.sendHTTP(fd: fd, status: 401, reason: "Unauthorized", contentType: "application/json", body: Data("{\"message\":\"设备尚未配对，请先输入配对码\",\"code\":\"PAIRING_REQUIRED\"}".utf8))
-                return
-            }
-            if let sid = query["sessionId"] {
-                runtime.removeSession(id: sid)
-            }
-            Self.sendHTTP(fd: fd, status: 200, reason: "OK", contentType: "text/plain", body: Data())
+            guard runtime.isAuthorizedRequest(headers: head.headers, query: head.query) else { LanSocketIO.sendUnauthorized(fd: fd); return }
+            if let sid = head.query["sessionId"] { runtime.removeSession(id: sid) }
+            LanSocketIO.sendHTTP(fd: fd)
 
         default:
-            Self.sendHTTP(fd: fd, status: 404, reason: "Not Found", contentType: "application/json", body: Data("{\"message\":\"Not Found\"}".utf8))
+            LanSocketIO.sendErr(fd: fd, 404, "Not Found")
         }
-    }
-
-    nonisolated private static func consumeChunkedStream(
-        fd: Int32,
-        leftover: Data,
-        maxBytes: Int64?,
-        onChunk: (Data) -> Bool
-    ) -> Bool {
-        var buffer = leftover
-        var total: Int64 = 0
-        let crlf = Data([0x0D, 0x0A])
-        var recvBuf = [UInt8](repeating: 0, count: 65536)
-
-        func readMore() -> Bool {
-            let n = Darwin.recv(fd, &recvBuf, recvBuf.count, 0)
-            if n <= 0 { return false }
-            buffer.append(contentsOf: recvBuf[0..<n])
-            return true
-        }
-
-        while true {
-            var crlfRange: Range<Data.Index>?
-            while true {
-                if let found = buffer.range(of: crlf) {
-                    crlfRange = found
-                    break
-                }
-                if buffer.count > 1024 || !readMore() {
-                    return false
-                }
-            }
-            guard let foundRange = crlfRange else { return false }
-            let lineData = buffer[buffer.startIndex..<foundRange.lowerBound]
-            buffer.removeSubrange(buffer.startIndex..<foundRange.upperBound)
-            guard let lineStr = String(data: lineData, encoding: .utf8) else { return false }
-            let sizeToken = (lineStr.split(separator: ";", maxSplits: 1).first.map(String.init) ?? lineStr)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let chunkSize = Int(sizeToken, radix: 16), chunkSize >= 0 else { return false }
-            if chunkSize == 0 {
-                return true
-            }
-            if let maxBytes, total + Int64(chunkSize) > maxBytes {
-                return false
-            }
-
-            var remaining = chunkSize
-            while remaining > 0 {
-                if buffer.isEmpty && !readMore() { return false }
-                let take = min(remaining, buffer.count)
-                let endIdx = buffer.index(buffer.startIndex, offsetBy: take)
-                let slice = Data(buffer[buffer.startIndex..<endIdx])
-                buffer.removeSubrange(buffer.startIndex..<endIdx)
-                remaining -= take
-                total += Int64(take)
-                if !onChunk(slice) { return false }
-            }
-
-            while buffer.count < 2 {
-                if !readMore() { return false }
-            }
-            let b0 = buffer[buffer.startIndex]
-            let b1 = buffer[buffer.index(after: buffer.startIndex)]
-            guard b0 == 0x0D && b1 == 0x0A else { return false }
-            buffer.removeSubrange(buffer.startIndex..<buffer.index(buffer.startIndex, offsetBy: 2))
-        }
-    }
-
-    nonisolated private static func readRequestBody(fd: Int32, leftover: Data, contentLength: Int, isChunked: Bool, maxBytes: Int) -> Data? {
-        if isChunked {
-            var out = Data()
-            let ok = consumeChunkedStream(fd: fd, leftover: leftover, maxBytes: Int64(maxBytes)) { chunk in
-                out.append(chunk)
-                return true
-            }
-            return ok ? out : nil
-        }
-        if contentLength <= 0 { return leftover }
-        guard contentLength <= maxBytes else { return nil }
-        var out = Data()
-        out.reserveCapacity(contentLength)
-        let take = min(leftover.count, contentLength)
-        out.append(leftover.prefix(take))
-        var buf = [UInt8](repeating: 0, count: 16384)
-        while out.count < contentLength {
-            let need = min(buf.count, contentLength - out.count)
-            let n = Darwin.recv(fd, &buf, need, 0)
-            if n <= 0 { return nil }
-            out.append(contentsOf: buf[0..<n])
-        }
-        return out
-    }
-
-    nonisolated private static func streamSocketToFile(fd: Int32, leftover: Data, contentLength: Int64?, isChunked: Bool, destURL: URL, maxBytes: Int64) -> String? {
-        FileManager.default.createFile(atPath: destURL.path, contents: nil)
-        guard let handle = try? FileHandle(forWritingTo: destURL) else { return nil }
-        defer { try? handle.close() }
-        var hasher = SHA256()
-
-        if isChunked {
-            let ok = consumeChunkedStream(fd: fd, leftover: leftover, maxBytes: maxBytes) { slice in
-                do {
-                    try handle.write(contentsOf: slice)
-                } catch {
-                    return false
-                }
-                hasher.update(data: slice)
-                return true
-            }
-            guard ok else { return nil }
-            return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        }
-
-        var written: Int64 = 0
-        if !leftover.isEmpty {
-            let toWrite = contentLength.map { min(Int64(leftover.count), $0) } ?? Int64(leftover.count)
-            guard toWrite <= maxBytes else { return nil }
-            let slice = Data(leftover.prefix(Int(toWrite)))
-            do {
-                try handle.write(contentsOf: slice)
-            } catch {
-                return nil
-            }
-            hasher.update(data: slice)
-            written += toWrite
-        }
-
-        var buf = [UInt8](repeating: 0, count: 65536)
-        if let expectedLen = contentLength {
-            guard expectedLen <= maxBytes else { return nil }
-            while written < expectedLen {
-                let need = min(buf.count, Int(expectedLen - written))
-                let n = Darwin.recv(fd, &buf, need, 0)
-                if n <= 0 { return nil }
-                let d = Data(bytes: buf, count: n)
-                do {
-                    try handle.write(contentsOf: d)
-                } catch {
-                    return nil
-                }
-                hasher.update(data: d)
-                written += Int64(n)
-            }
-        } else {
-            while true {
-                let n = Darwin.recv(fd, &buf, buf.count, 0)
-                if n <= 0 { break }
-                written += Int64(n)
-                guard written <= maxBytes else { return nil }
-                let d = Data(bytes: buf, count: n)
-                do {
-                    try handle.write(contentsOf: d)
-                } catch {
-                    return nil
-                }
-                hasher.update(data: d)
-            }
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-
-    nonisolated private static func sendHTTP(fd: Int32, status: Int, reason: String, contentType: String, body: Data) {
-        let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-        var payload = Data(header.utf8)
-        payload.append(body)
-        payload.withUnsafeBytes { ptr in
-            guard let base = ptr.baseAddress else { return }
-            var sent = 0
-            while sent < payload.count {
-                let n = Darwin.send(fd, base.advanced(by: sent), payload.count - sent, 0)
-                if n <= 0 { break }
-                sent += n
-            }
-        }
-    }
-
-    nonisolated private static func parseQuery(_ raw: String) -> [String: String] {
-        var out: [String: String] = [:]
-        for pair in raw.split(separator: "&") {
-            let kv = pair.split(separator: "=", maxSplits: 1)
-            let k = String(kv[0]).removingPercentEncoding ?? String(kv[0])
-            let v = kv.count > 1 ? (String(kv[1]).removingPercentEncoding ?? String(kv[1])) : ""
-            out[k] = v
-        }
-        return out
-    }
-
-    nonisolated private static func looksLikeImage(_ fileName: String) -> Bool {
-        let ext = URL(fileURLWithPath: fileName).pathExtension.lowercased()
-        return ["png", "jpg", "jpeg", "webp", "gif", "bmp"].contains(ext)
     }
 
     nonisolated static func detectPhysicalWiFiIPv4() -> String? {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
         defer { freeifaddrs(ifaddr) }
-
-        var fallback: String? = nil
-        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        var fallback: String?, ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let cur = ptr {
-            let name = String(cString: cur.pointee.ifa_name)
-            let flags = Int32(cur.pointee.ifa_flags)
-            if (flags & IFF_UP) != 0,
-               (flags & IFF_LOOPBACK) == 0,
-               let addr = cur.pointee.ifa_addr,
-               addr.pointee.sa_family == UInt8(AF_INET) {
+            let name = String(cString: cur.pointee.ifa_name), flags = Int32(cur.pointee.ifa_flags)
+            if (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0, let addr = cur.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
                 var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                 getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
                 let ip = String(cString: host)
-                // Skip Fake-IP 198.18.0.0/15, link-local 169.254.*, and VPN utun*
-                if !name.hasPrefix("utun"),
-                   !ip.hasPrefix("198.18."),
-                   !ip.hasPrefix("198.19."),
-                   !ip.hasPrefix("169.254."),
-                   !ip.hasPrefix("127.") {
+                if !name.hasPrefix("utun"), !ip.hasPrefix("198.18."), !ip.hasPrefix("198.19."), !ip.hasPrefix("169.254."), !ip.hasPrefix("127.") {
                     if name == "en0" { return ip }
                     if fallback == nil { fallback = ip }
                 }

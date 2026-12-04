@@ -23,18 +23,17 @@ struct WallPullIPadApp: App {
                 .preferredColorScheme(vault.statusBarAppearanceMode.colorScheme)
                 .onAppear {
                     let mp = musicPlayer
-                    vault.onItemsDeleted = { deletedIDs in
-                        mp.handleDeletedItems(deletedIDs)
-                    }
+                    vault.onItemsDeleted = { mp.handleDeletedItems($0) }
                     ThemeRippleController.shared.applyWindowStyle(vault.appearanceMode, vault: vault)
                     localSend.start()
                 }
                 .onChange(of: scenePhase) { phase in
-                    GalleryVideoPreviewCoordinator.shared.setGloballyPaused(phase != .active)
+                    GalleryVideoPreviewCoordinator.shared.setPaused(phase != .active, reason: "sceneInactive")
                     if phase == .active {
                         ThemeRippleController.shared.applyWindowStyle(vault.appearanceMode, vault: vault)
                         localSend.handleAppDidBecomeActive()
                     } else {
+                        ThemeRippleController.shared.cancelAllImmediately()
                         SpringCardDragController.shared.cancelAllImmediately()
                         vault.flushCatalogSaveNow()
                     }
