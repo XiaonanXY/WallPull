@@ -1,17 +1,7 @@
 import { useEffect, useRef } from 'react'
 
 /**
- * Centralized LIFO + priority Escape overlay stack.
- * Guarantees pressing Escape closes ONLY the topmost active layer:
- *   100: WallpaperLensOverlay
- *    90: GlideSelect dropdown
- *    80: ImageCropDialog, PairingPinModal
- *    70: PeerPickerModal, DeleteConfirmDialog, VideoFrameCaptureDialog
- *    60: CardContextMenu
- *    50: SceneLayerStudioDialog, SuperToolboxDialog, DuplicateInspectorDialog
- *    40: WallpaperDetailDialog
- *    30: SettingsPage
- *    20: FilterPopover
+ * Centralized LIFO + priority Escape overlay stack so Escape closes ONLY the topmost active layer.
  */
 const layers = new Map()
 let nextOrder = 1
@@ -47,7 +37,7 @@ function syncListener() {
   }
 }
 
-export function registerEscapeLayer(priority, onClose) {
+function registerEscapeLayer(priority, onClose) {
   const id = Symbol('escape-layer')
   const entry = { priority, order: nextOrder++, onClose }
   layers.set(id, entry)

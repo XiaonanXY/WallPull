@@ -13,8 +13,8 @@ export default function LocalSendModals({
   return (
     <>
       <ModalShell
-        open={Boolean(peerPickerState)} onClose={onClosePeerPicker} priority={70} variant="compact" ariaLabel="选择接收设备"
-        backdropClassName="z-70 bg-black/42 p-5 backdrop-blur-[3px]"
+        open={Boolean(peerPickerState)} onClose={onClosePeerPicker} priority={85} variant="compact" ariaLabel="选择接收设备"
+        backdropClassName="z-85 bg-black/48 p-5"
         panelClassName="w-full max-w-sm rounded-[22px] border border-base-300/85 bg-base-100 p-5 shadow-2xl"
       >
         <div className="mb-3.5 flex items-center justify-between">
@@ -48,9 +48,9 @@ export default function LocalSendModals({
       </ModalShell>
 
       <ModalShell
-        open={Boolean(pairingPromptState)} onClose={() => { setLocalError(''); onClosePairing?.() }} priority={80} variant="compact"
+        open={Boolean(pairingPromptState)} onClose={() => { setLocalError(''); onClosePairing?.() }} priority={88} variant="compact"
         dismissible={!pairingPromptState?.submitting} asForm ariaLabel="设备配对验证"
-        backdropClassName="z-75 bg-black/46 p-5 backdrop-blur-[3px]"
+        backdropClassName="z-90 bg-black/52 p-5"
         panelClassName="w-full max-w-sm rounded-[22px] border border-base-300/85 bg-base-100 p-5 shadow-2xl"
         onSubmit={e => {
           e.preventDefault()
@@ -75,7 +75,7 @@ export default function LocalSendModals({
               length={4} label="跨端配对码" value={pairingPromptState.pin} error={effectiveError}
               verified={Boolean(pairingPromptState.verified)} verifiedLabel="已配对"
               disabled={pairingPromptState.submitting || Boolean(pairingPromptState.verified)} autoFocus
-              onChange={pin => { if (localError) setLocalError(''); onChangePin?.(pin) }}
+              onChange={(pin, preserveError) => { if (!preserveError && localError) setLocalError(''); onChangePin?.(pin, preserveError) }}
               onComplete={cleanPin => { if (!pairingPromptState.submitting && !pairingPromptState.verified) { setLocalError(''); onSubmitPin?.(cleanPin) } }}
             />
             {effectiveError && !pairingPromptState.verified ? <p role="alert" aria-live="assertive" className="mt-2 text-center text-xs font-medium text-error">{effectiveError}</p> : null}

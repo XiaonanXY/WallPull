@@ -3,7 +3,8 @@ use std::os::windows::ffi::OsStrExt;
 use windows::Win32::Foundation::{HINSTANCE, HWND};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, HICON, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SM_CXSMICON,
@@ -17,6 +18,7 @@ pub const CMD_TRAY_RANDOM_FAV: u32 = 1002;
 pub const CMD_TRAY_RANDOM_ALL: u32 = 1003;
 pub const CMD_TRAY_EXIT: u32 = 1004;
 pub const CMD_TRAY_OPEN_EXPORT: u32 = 1005;
+pub const CMD_TRAY_BOSS_KEY: u32 = 1006;
 
 pub(crate) fn load_resource_icon(hinst: HINSTANCE, res_id: usize, cx: i32, cy: i32) -> HICON {
     // SAFETY: integer resource IDs (`MAKEINTRESOURCEW`) with `LR_SHARED` require no cleanup.
@@ -66,13 +68,13 @@ impl TrayManager {
             szTip: tip,
             ..Default::default()
         };
-        if unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() } {
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() || Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() } {
             self.added = true;
         }
     }
 
     pub fn recreate(&mut self) {
-        self.added = false;
+        self.remove();
         self.ensure_added();
     }
 

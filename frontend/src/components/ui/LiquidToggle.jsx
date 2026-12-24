@@ -10,21 +10,25 @@ const SIZES = {
 export default function LiquidToggle({ checked = false, onChange, disabled = false, ariaLabel = '切换开关', size = 'md', stretch = 46, className = '' }) {
   const reduced = Boolean(useReducedMotion())
   const spec = SIZES[size] || SIZES.md
-  const pad = (spec.height - spec.thumb) / 2, shutX = pad, openX = spec.track - spec.thumb - pad, midX = (shutX + openX) / 2
+  const pad = (spec.height - spec.thumb) / 2
+  const shutX = pad - 1
+  const openX = spec.track - spec.thumb - pad - 1
+  const midX = (shutX + openX) / 2
 
   const [held, setHeld] = useState(false)
   const [hot, setHot] = useState(false)
-  const railRef = useRef(null), gripRef = useRef(null)
+  const railRef = useRef(null)
+  const gripRef = useRef(null)
   const checkedRef = useRef(Boolean(checked))
   checkedRef.current = Boolean(checked)
 
   const x = useMotionValue(checked ? openX : shutX)
-  const easedVel = useSpring(useVelocity(x), { stiffness: 380, damping: 32, mass: 0.55 })
-  const swell = useSpring(hot && !disabled && !reduced ? 1.06 : 1, { stiffness: 380, damping: 32, mass: 0.55 })
-  const lengthen = v => (reduced ? 1 : 1 + Math.min(0.42, Math.abs(v) / spec.velDivisor) * (clamp(stretch, 0, 100) / 100))
+  const easedVel = useSpring(useVelocity(x), { stiffness: 420, damping: 32, mass: 0.48 })
+  const swell = useSpring(hot && !disabled && !reduced ? 1.05 : 1, { stiffness: 420, damping: 32, mass: 0.48 })
+  const lengthen = v => (reduced ? 1 : 1 + Math.min(0.28, Math.abs(v) / spec.velDivisor) * (clamp(stretch, 0, 100) / 100))
   const scaleX = useTransform([easedVel, swell], ([v, s]) => lengthen(v) * s)
   const scaleY = useTransform([easedVel, swell], ([v, s]) => s / lengthen(v))
-  const settleSpring = useMemo(() => (reduced ? { duration: 0.12 } : { type: 'spring', stiffness: 210, damping: 21.5, mass: 0.85 }), [reduced])
+  const settleSpring = useMemo(() => (reduced ? { duration: 0.12 } : { type: 'spring', stiffness: 320, damping: 26, mass: 0.72 }), [reduced])
 
   useEffect(() => {
     if (held) return undefined
@@ -41,20 +45,26 @@ export default function LiquidToggle({ checked = false, onChange, disabled = fal
 
   const endPointer = e => {
     const g = gripRef.current
-    if (!g) return
+    if (!g || (e?.pointerId !== undefined && g.id !== e.pointerId)) return
     gripRef.current = null
     try { railRef.current?.releasePointerCapture?.(e.pointerId) } catch { /* ignore */ }
-    if (!g.moved && !disabled) { checkedRef.current = !checkedRef.current; onChange?.(checkedRef.current) }
+    if (e?.type === 'pointerup' && !g.moved && !disabled) { checkedRef.current = !checkedRef.current; onChange?.(checkedRef.current) }
     setHeld(false)
   }
 
   return (
     <button
-      ref={railRef} type="button" role="switch" disabled={disabled} aria-checked={Boolean(checked)} aria-label={ariaLabel}
-      data-on={checked ? 'true' : 'false'} className={`liq-sw ${className}`}
+      ref={railRef}
+      type="button"
+      role="switch"
+      disabled={disabled}
+      aria-checked={Boolean(checked)}
+      aria-label={ariaLabel}
+      data-on={checked ? 'true' : 'false'}
+      className={`liq-sw ${className}`}
       style={{ '--liq-track': `${spec.track}px`, '--liq-height': `${spec.height}px`, '--liq-thumb': `${spec.thumb}px` }}
       onPointerDown={e => {
-        if (disabled || e.button !== 0) return
+        if (disabled || e.button !== 0 || gripRef.current) return
         e.stopPropagation()
         gripRef.current = { id: e.pointerId, grab: null, moved: false }
         setHeld(true)
@@ -71,11 +81,16 @@ export default function LiquidToggle({ checked = false, onChange, disabled = fal
         const past = next > midX
         if (past !== checkedRef.current) { checkedRef.current = past; onChange?.(past) }
       }}
-      onPointerUp={endPointer} onPointerCancel={endPointer}
-      onPointerEnter={() => setHot(true)} onPointerLeave={() => setHot(false)}
+      onPointerUp={endPointer}
+      onPointerCancel={endPointer}
+      onLostPointerCapture={() => { gripRef.current = null; setHeld(false) }}
+      onPointerEnter={() => setHot(true)}
+      onPointerLeave={() => setHot(false)}
       onKeyDown={e => { if (!disabled && (e.key === ' ' || e.key === 'Enter')) { e.preventDefault(); onChange?.(!checked) } }}
     >
-      <span className="liq-sw-blobs" aria-hidden="true"><motion.span className="liq-thumb" style={{ x, scaleX, scaleY }} /></span>
+      <span className="liq-sw-blobs" aria-hidden="true">
+        <motion.span className="liq-thumb" style={{ x, scaleX, scaleY }} />
+      </span>
     </button>
   )
 }

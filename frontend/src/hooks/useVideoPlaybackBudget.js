@@ -13,8 +13,18 @@ const observer = typeof IntersectionObserver === 'undefined'
         entry.visible = change.isIntersecting && change.intersectionRatio >= 0.15
         entry.ratio = change.intersectionRatio
       })
-      updatePlaybackBudget()
+      schedulePlaybackBudget()
     }, { threshold: [0, 0.15, 0.5, 0.9] })
+
+let budgetQueued = false
+function schedulePlaybackBudget() {
+  if (budgetQueued) return
+  budgetQueued = true
+  queueMicrotask(() => {
+    budgetQueued = false
+    updatePlaybackBudget()
+  })
+}
 
 function updatePlaybackBudget() {
   const allowed = new Set(
@@ -53,13 +63,21 @@ export default function useVideoPlaybackBudget(surfaceRef, priority = 0, identit
     }
     entries.set(element, entry)
     observer?.observe(element)
-    updatePlaybackBudget()
+    schedulePlaybackBudget()
     return () => {
       observer?.unobserve(element)
       entries.delete(element)
-      updatePlaybackBudget()
+      schedulePlaybackBudget()
     }
   }, [identity, surfaceRef, waitForVisibility])
+
+  useEffect(() => {
+    const element = surfaceRef.current
+    const entry = element ? entries.get(element) : null
+    if (!entry || entry.priority === priority) return
+    entry.priority = priority
+    schedulePlaybackBudget()
+  }, [priority, surfaceRef])
 
   return allowed
 }

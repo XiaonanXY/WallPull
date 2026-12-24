@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { CheckCircle, FolderOpen, WarningCircle, X } from '@phosphor-icons/react'
 import { dismissToast, setToastHovered, useToasts } from '../../hooks/useActivityStore.js'
+import { arcMotion } from '../arc/arcMotion.js'
 
 function ToastCard({ toast, idx, total, expanded, isDark, onAction }) {
   const reduced = useReducedMotion()
@@ -28,9 +29,9 @@ function ToastCard({ toast, idx, total, expanded, isDark, onAction }) {
       initial={reduced ? { opacity: 0 } : { opacity: 0, y: 18, scale: 0.94 }}
       animate={{ opacity, y: yOffset, scale }}
       exit={reduced ? { opacity: 0 } : { opacity: 0, y: 12, scale: 0.92 }}
-      transition={reduced ? { duration: 0.1 } : { type: 'spring', stiffness: 460, damping: 32 }}
+      transition={reduced ? { duration: 0.1 } : arcMotion.spring.snappy}
       style={{ backgroundColor: surface, zIndex: 210 + idx }}
-      className="pointer-events-auto absolute bottom-0 left-1/2 flex w-max max-w-[min(92vw,460px)] -translate-x-1/2 items-center gap-2.5 rounded-2xl border border-base-300/85 px-3.5 py-2 shadow-xl backdrop-blur-2xl"
+      className="pointer-events-auto absolute bottom-0 left-1/2 flex w-max max-w-[min(92vw,460px)] -translate-x-1/2 items-center gap-2.5 rounded-2xl border border-base-300/70 px-3.5 py-2 shadow-[0_2px_6px_rgba(15,23,42,0.06),0_14px_32px_-6px_rgba(15,23,42,0.16)] backdrop-blur-md"
     >
       {isRunning ? (
         <span className="loading loading-spinner loading-xs shrink-0 text-primary-ink" />
@@ -54,9 +55,9 @@ function ToastCard({ toast, idx, total, expanded, isDark, onAction }) {
         type="button"
         aria-label="关闭通知"
         onClick={() => dismissToast(toast.id)}
-        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-base-content/65 transition hover:bg-base-content/10 hover:text-base-content"
+        className="-mr-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-base-content/65 transition hover:bg-base-content/10 hover:text-base-content"
       >
-        <X size={12} weight="bold" />
+        <X size={13} weight="bold" />
       </button>
     </motion.div>
   )
@@ -74,6 +75,8 @@ export default function StackedToaster({ onAction, isDark = false, offsetBottomC
     }
   }, [visible.length])
 
+  useEffect(() => () => setToastHovered(false), [])
+
   if (typeof document === 'undefined') return null
   const containerHeight = expanded && visible.length > 1 ? 44 + (visible.length - 1) * 56 : 44
   const latest = visible[visible.length - 1] ?? null
@@ -90,7 +93,7 @@ export default function StackedToaster({ onAction, isDark = false, offsetBottomC
     >
       <div role="alert" aria-live="assertive" aria-atomic="true" className="sr-only">{latestAlert}</div>
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">{latestStatus}</div>
-      <div className="relative w-[min(92vw,460px)]" style={{ height: `${containerHeight}px` }}>
+      <div className={`relative w-[min(92vw,460px)] ${expanded && visible.length > 1 ? 'pointer-events-auto' : 'pointer-events-none'}`} style={{ height: `${containerHeight}px` }}>
         <AnimatePresence initial={false}>
           {visible.map((toast, idx) => (
             <ToastCard

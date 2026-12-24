@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useReducedMotion } from 'motion/react'
-import { clamp } from '../../appConfig.js'
+import { clamp, corsMode } from '../../appConfig.js'
+
 /**
  * Jelly Bezier image comparison slider — mutates clip-path, SVG curve, grip position,
  * and labels directly via DOM refs inside rAF for zero React re-renders during drag/glide.
@@ -14,15 +15,26 @@ export default function ImageCompareSlider({
   aspectRatio = '16 / 9',
   canvasRatio = null,
   fitContainer = false,
+  zoom = 1,
+  zoomOrigin = '50% 46%',
+  interactiveZoom = false,
+  onZoomChange = null,
   surfaceClassName = 'border-base-300/80 bg-black/85',
   className = '',
 }) {
   const reduced = Boolean(useReducedMotion())
   const initFrac = clamp((Number(defaultPosition) || 50) / 100, 0, 1)
+  const [internalZoom, setInternalZoom] = useState(1)
+  const effectiveZoom = interactiveZoom ? (onZoomChange ? zoom : internalZoom) : zoom
+  const zoomRef = useRef(effectiveZoom)
+  zoomRef.current = effectiveZoom
+  const panRef = useRef({ x: 0, y: 0 })
 
   const stageWrapRef = useRef(null)
   const rootRef = useRef(null)
   const beforeRef = useRef(null)
+  const afterImgRef = useRef(null)
+  const beforeImgRef = useRef(null)
   const svgRef = useRef(null)
   const pathRef = useRef(null)
   const gripRef = useRef(null)
@@ -40,6 +52,90 @@ export default function ImageCompareSlider({
   const endsRef = useRef({ x: initFrac, v: 0 })
   const rafRef = useRef(0)
   const dragRef = useRef(null)
+
+  const clampComparePan = useCallback((rawX, rawY, z = zoomRef.current) => {
+    if (z <= 1) return { x: 0, y: 0 }
+    const { width: w, height: h } = boxSizeRef.current
+    if (w <= 0 || h <= 0) return { x: rawX, y: rawY }
+    const maxX = Math.max(0, (w * (z - 1)) / 2)
+    const maxY = Math.max(0, (h * (z - 1)) / 2)
+    return { x: clamp(rawX, -maxX, maxX), y: clamp(rawY, -maxY, maxY) }
+  }, [])
+
+  const syncZoomTransform = useCallback((nextPan = panRef.current, z = zoomRef.current, animateTransform = false) => {
+    const t = z > 1
+      ? (interactiveZoom ? `translate3d(${nextPan.x.toFixed(1)}px, ${nextPan.y.toFixed(1)}px, 0) scale(${z})` : `scale(${z})`)
+      : ''
+    const origin = interactiveZoom ? '50% 50%' : zoomOrigin
+    for (const img of [afterImgRef.current, beforeImgRef.current]) {
+      if (!img) continue
+      img.style.transition = animateTransform && !reduced ? 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)' : 'none'
+      img.style.transformOrigin = origin
+      img.style.transform = t
+    }
+  }, [interactiveZoom, reduced, zoomOrigin])
+
+  const commitZoom = useCallback((nextRaw, anchor = null, animateTransform = false) => {
+    const prev = zoomRef.current
+    const next = clamp(Number(nextRaw) || 1, 1, 6)
+    zoomRef.current = next
+    if (onZoomChange) onZoomChange(next)
+    else setInternalZoom(next)
+    if (next <= 1) {
+      panRef.current = { x: 0, y: 0 }
+      syncZoomTransform(panRef.current, 1, animateTransform)
+      return
+    }
+    let nx = panRef.current.x
+    let ny = panRef.current.y
+    if (anchor && rootRef.current && prev > 0) {
+      const rect = rootRef.current.getBoundingClientRect()
+      if (rect.width > 0 && rect.height > 0) {
+        const cx = anchor.clientX - (rect.left + rect.width / 2)
+        const cy = anchor.clientY - (rect.top + rect.height / 2)
+        const ratio = next / prev
+        nx = cx - (cx - nx) * ratio
+        ny = cy - (cy - ny) * ratio
+      }
+    }
+    panRef.current = clampComparePan(nx, ny, next)
+    syncZoomTransform(panRef.current, next, animateTransform)
+  }, [clampComparePan, onZoomChange, syncZoomTransform])
+
+  useLayoutEffect(() => {
+    panRef.current = clampComparePan(panRef.current.x, panRef.current.y, effectiveZoom)
+    syncZoomTransform(panRef.current, effectiveZoom, true)
+  }, [clampComparePan, effectiveZoom, syncZoomTransform])
+
+  const prevPairRef = useRef(`${beforeSrc || ''}\n${afterSrc || ''}`)
+  useLayoutEffect(() => {
+    const pairKey = `${beforeSrc || ''}\n${afterSrc || ''}`
+    if (prevPairRef.current === pairKey) return
+    prevPairRef.current = pairKey
+    panRef.current = { x: 0, y: 0 }
+    if (!onZoomChange) {
+      zoomRef.current = 1
+      setInternalZoom(1)
+      syncZoomTransform(panRef.current, 1, false)
+    } else {
+      syncZoomTransform(panRef.current, zoomRef.current, false)
+    }
+  }, [afterSrc, beforeSrc, onZoomChange, syncZoomTransform])
+
+  useEffect(() => {
+    const el = rootRef.current
+    if (!interactiveZoom || !el) return undefined
+    const onWheel = event => {
+      if ((event.buttons & 2) !== 0) return
+      event.preventDefault()
+      event.stopPropagation()
+      const factor = event.deltaY < 0 ? 1.18 : 0.85
+      const next = Number((zoomRef.current * factor).toFixed(2))
+      commitZoom(next < 1.06 ? 1 : next, { clientX: event.clientX, clientY: event.clientY }, false)
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [commitZoom, interactiveZoom])
 
   const paintDom = useCallback((frac, bend, fracY = curYRef.current) => {
     const root = rootRef.current
@@ -229,7 +325,7 @@ export default function ImageCompareSlider({
     dragRef.current = null
     if (rootRef.current) delete rootRef.current.dataset.held
     try { event.currentTarget.releasePointerCapture(event.pointerId) } catch { /* ignore */ }
-    if (!reduced && Math.abs(d.v) > 0.0024) glideTo(d.v > 0 ? 1 : 0)
+    if (d.mode === 'split' && !reduced && performance.now() - d.t < 40 && Math.abs(d.v) > 0.0032) glideTo(d.v > 0 ? 1 : 0)
   }
 
   const frameNode = (
@@ -238,47 +334,95 @@ export default function ImageCompareSlider({
       style={fittedStyle}
       onPointerDown={event => {
         if (event.button !== 0 || !event.isPrimary || !rootRef.current) return
+        if (event.target.closest?.('[data-compare-reset]')) return
         event.stopPropagation()
         const onHandle = Boolean(event.target.closest?.('[data-compare-handle]'))
-        pressedHandleRef.current = onHandle
+        const rect = rootRef.current.getBoundingClientRect()
+        const splitPx = rect.left + curRef.current * rect.width
+        const nearSplit = Math.abs(event.clientX - splitPx) <= 18
+        const shouldPan = interactiveZoom && zoomRef.current > 1 && !onHandle && !nearSplit
+        pressedHandleRef.current = onHandle || nearSplit
         try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* ignore */ }
+        if (shouldPan) {
+          dragRef.current = {
+            mode: 'pan',
+            pointerId: event.pointerId,
+            originX: event.clientX - panRef.current.x,
+            originY: event.clientY - panRef.current.y,
+          }
+          return
+        }
         const v = fractionAt(event.clientX)
         const vy = fractionYAt(event.clientY)
-        dragRef.current = { pointerId: event.pointerId, v: 0, t: performance.now(), last: v }
+        dragRef.current = { mode: 'split', pointerId: event.pointerId, v: 0, t: performance.now(), last: v }
         rootRef.current.dataset.held = 'true'
-        if (onHandle) placeAt(v, vy)
-        else glideTo(v, vy)
+        if (onHandle || nearSplit) {
+          handleRef.current?.focus({ preventScroll: true })
+          placeAt(v, vy)
+        } else glideTo(v, vy)
       }}
       onPointerMove={event => {
         const d = dragRef.current
         if (!d || d.pointerId !== event.pointerId) return
         event.stopPropagation()
+        if (d.mode === 'pan') {
+          panRef.current = clampComparePan(event.clientX - d.originX, event.clientY - d.originY, zoomRef.current)
+          syncZoomTransform(panRef.current, zoomRef.current, false)
+          return
+        }
         const v = fractionAt(event.clientX)
         const vy = fractionYAt(event.clientY)
         const now = performance.now()
-        d.v = (v - d.last) / Math.max(1, now - d.t)
-        d.t = now
-        d.last = v
+        const dt = now - d.t
+        if (dt >= 8) {
+          const instV = (v - d.last) / dt
+          d.v = d.v ? d.v * 0.35 + instV * 0.65 : instV
+          d.t = now
+          d.last = v
+        }
         placeAt(v, vy)
       }}
       onPointerUp={onPointerEnd}
       onPointerCancel={onPointerEnd}
       onLostPointerCapture={onPointerEnd}
-      onMouseDown={e => { e.preventDefault(); e.stopPropagation() }}
+      onMouseDown={e => {
+        if (e.target.closest?.('[data-compare-reset], [data-compare-handle]')) return
+        e.preventDefault()
+        e.stopPropagation()
+      }}
       onDragStart={e => e.preventDefault()}
       onDoubleClick={e => {
+        if (e.target.closest?.('[data-compare-reset]')) return
         e.stopPropagation()
-        if (pressedHandleRef.current) glideTo(0.5, 0.5)
+        if (pressedHandleRef.current) {
+          glideTo(0.5, 0.5)
+        } else if (interactiveZoom) {
+          commitZoom(zoomRef.current > 1 ? 1 : 2.5, { clientX: e.clientX, clientY: e.clientY }, true)
+        }
       }}
-      className={`wp-compare-frame relative ${fitContainer ? '' : 'w-full'} overflow-hidden rounded-2xl border cursor-ew-resize ${surfaceClassName} ${className}`}
+      className={`wp-compare-frame relative ${fitContainer ? '' : 'w-full'} overflow-hidden rounded-2xl border ${interactiveZoom && effectiveZoom > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-ew-resize'} ${surfaceClassName} ${className}`}
     >
-      <img src={afterSrc} alt={afterLabel} draggable={false} className="absolute inset-0 h-full w-full object-contain" />
+      <img ref={afterImgRef} src={afterSrc} crossOrigin={corsMode(afterSrc)} alt={afterLabel} draggable={false} className="absolute inset-0 h-full w-full object-contain will-change-transform" />
       <div ref={beforeRef} className="wp-compare-before">
-        <img src={beforeSrc} alt={beforeLabel} draggable={false} className="h-full w-full object-contain" />
+        <img ref={beforeImgRef} src={beforeSrc} crossOrigin={corsMode(beforeSrc)} alt={beforeLabel} draggable={false} className="h-full w-full object-contain will-change-transform" />
       </div>
 
       <span ref={leftTagRef} className="wp-compare-tag wp-compare-tag--left">{beforeLabel}</span>
       <span ref={rightTagRef} className="wp-compare-tag wp-compare-tag--right">{afterLabel}</span>
+
+      {interactiveZoom && effectiveZoom > 1.02 ? (
+        <button
+          type="button"
+          data-compare-reset=""
+          onClick={e => {
+            e.stopPropagation()
+            commitZoom(1, null, true)
+          }}
+          className="absolute bottom-2.5 right-2.5 z-10 inline-flex h-6 items-center gap-1 rounded-full border border-white/18 bg-black/68 px-2.5 text-[11px] font-medium tabular-nums text-white/95 backdrop-blur-md transition hover:bg-black/82"
+        >
+          <span>{effectiveZoom.toFixed(1)}× · 重置视图</span>
+        </button>
+      ) : null}
 
       <svg ref={svgRef} className="wp-compare-line" aria-hidden="true">
         <path ref={pathRef} />
@@ -298,8 +442,8 @@ export default function ImageCompareSlider({
             const base = targetRef.current ?? curRef.current
             if (event.key === 'ArrowLeft') { event.preventDefault(); glideTo(base - step) }
             else if (event.key === 'ArrowRight') { event.preventDefault(); glideTo(base + step) }
-            else if (event.key === 'Home') { event.preventDefault(); glideTo(1) }
-            else if (event.key === 'End') { event.preventDefault(); glideTo(0) }
+            else if (event.key === 'Home') { event.preventDefault(); glideTo(0) }
+            else if (event.key === 'End') { event.preventDefault(); glideTo(1) }
           }}
           className="wp-compare-knob"
         >

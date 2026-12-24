@@ -22,7 +22,6 @@ function applySeekWidth(el, w, span) {
   el.style.setProperty('--say', clamp((p - 0.52) / 0.48, 0, 1).toFixed(3))
 }
 
-/** Expanding search pill with exact baseline spring physics driven via CSS vars (zero React re-renders). */
 const SeekSearch = forwardRef(function SeekSearch(
   { value = '', onChange, placeholder = '搜索标题或 ID (Ctrl+F)', ariaLabel = '搜索壁纸', give = 48, spring = 28, paused = false },
   ref,
@@ -37,8 +36,11 @@ const SeekSearch = forwardRef(function SeekSearch(
     return () => mq.removeEventListener('change', sync)
   }, [])
 
-  const frameRef = useRef(null), skinRef = useRef(null), fieldRef = useRef(null)
-  const beatTimerRef = useRef(0), restTimerRef = useRef(0)
+  const frameRef = useRef(null)
+  const skinRef = useRef(null)
+  const fieldRef = useRef(null)
+  const beatTimerRef = useRef(0)
+  const restTimerRef = useRef(0)
   const [open, setOpen] = useState(() => Boolean(value))
   const [press, setPress] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -63,7 +65,6 @@ const SeekSearch = forwardRef(function SeekSearch(
 
   useLayoutEffect(() => { applySeekWidth(frameRef.current, curRef.current, span) }, [span])
 
-  // Exact baseline second-order spring physics updating CSS variables directly (zero React setState per frame)
   useEffect(() => {
     const el = frameRef.current
     if (!el) return undefined
@@ -74,7 +75,8 @@ const SeekSearch = forwardRef(function SeekSearch(
       return undefined
     }
     const { k, d } = springOf(clamp(spring, 0, 100))
-    let raf = 0, prev = 0
+    let raf = 0
+    let prev = 0
     const tick = t => {
       const dt = prev ? clamp((t - prev) / 16.67, 0, 2.5) : 1
       prev = t
@@ -85,6 +87,7 @@ const SeekSearch = forwardRef(function SeekSearch(
         curRef.current = targetWidth
         velRef.current = 0
         applySeekWidth(el, targetWidth, span)
+        if (open) fieldRef.current?.dispatchEvent(new Event('wp-caret-sync'))
         raf = 0
         return
       }
@@ -93,17 +96,25 @@ const SeekSearch = forwardRef(function SeekSearch(
     }
     raf = globalThis.requestAnimationFrame(tick)
     return () => globalThis.cancelAnimationFrame(raf)
-  }, [span, spring, targetWidth])
+  }, [open, span, spring, targetWidth])
 
-  // Subtle 92px proximity magnetic cursor lean when closed; disabled while open or behind modals
+  useEffect(() => {
+    if (open) fieldRef.current?.dispatchEvent(new Event('wp-caret-sync'))
+  }, [open, value])
+
   useEffect(() => {
     const el = frameRef.current
     if (!el || open || paused || prefersReducedMotion()) {
       setLean(0, 0)
       return undefined
     }
-    let raf = 0, rect = null, rectAt = 0
-    let nx = 0, ny = 0, lx = 0, ly = 0
+    let raf = 0
+    let rect = null
+    let rectAt = 0
+    let nx = 0
+    let ny = 0
+    let lx = 0
+    let ly = 0
     const invalidate = () => { rect = null }
     const publish = () => {
       raf = 0
@@ -112,7 +123,8 @@ const SeekSearch = forwardRef(function SeekSearch(
     const onMove = e => {
       const now = e.timeStamp
       if (!rect || now - rectAt > 250) { rect = el.getBoundingClientRect(); rectAt = now }
-      const dx = e.clientX - (rect.left + rect.width / 2), dy = e.clientY - (rect.top + rect.height / 2)
+      const dx = e.clientX - (rect.left + rect.width / 2)
+      const dy = e.clientY - (rect.top + rect.height / 2)
       const d = Math.hypot(dx, dy)
       const radius = 92
       if (d > radius) {
@@ -141,7 +153,9 @@ const SeekSearch = forwardRef(function SeekSearch(
   useImperativeHandle(ref, () => ({
     focus() {
       globalThis.clearTimeout(beatTimerRef.current)
-      setPress(false); setOpen(true); setLean(0, 0)
+      setPress(false)
+      setOpen(true)
+      setLean(0, 0)
       globalThis.requestAnimationFrame(() => fieldRef.current?.focus())
     },
     select() { globalThis.requestAnimationFrame(() => fieldRef.current?.select()) },
@@ -150,7 +164,8 @@ const SeekSearch = forwardRef(function SeekSearch(
 
   const startOpen = () => {
     if (open) return
-    setPress(true); setLean(0, 0)
+    setPress(true)
+    setLean(0, 0)
     globalThis.clearTimeout(beatTimerRef.current)
     beatTimerRef.current = globalThis.setTimeout(
       () => { setPress(false); setOpen(true); fieldRef.current?.focus() },
@@ -160,29 +175,51 @@ const SeekSearch = forwardRef(function SeekSearch(
 
   return (
     <div
-      ref={frameRef} className="wp-sek"
-      data-open={open ? 'true' : 'false'} data-press={press ? 'true' : 'false'} data-busy={busy ? 'true' : 'false'}
+      ref={frameRef}
+      className="wp-sek"
+      data-open={open ? 'true' : 'false'}
+      data-press={press ? 'true' : 'false'}
+      data-busy={busy ? 'true' : 'false'}
       style={{ '--inset': `${INSET}px`, '--lens': `${LENS}px`, '--shut': `${SHUT}px` }}
     >
       <div ref={skinRef} className="wp-sek-skin">
         <svg className="wp-sek-lens" viewBox="0 0 18 18" aria-hidden="true">
-          <circle cx="7.6" cy="7.6" r="5.4" /><path d="M11.6 11.6 L15.4 15.4" />
+          <circle cx="7.6" cy="7.6" r="5.4" />
+          <path d="M11.6 11.6 L15.4 15.4" />
         </svg>
         <input
-          ref={fieldRef} className="wp-sek-field" type="text" value={value} placeholder={placeholder} aria-label={ariaLabel} tabIndex={open ? 0 : -1}
+          ref={fieldRef}
+          name="wallpaper-search"
+          className="wp-sek-field"
+          type="text"
+          value={value}
+          placeholder={placeholder}
+          aria-label={ariaLabel}
+          tabIndex={open ? 0 : -1}
           onChange={e => {
-            onChange?.(e.target.value); setBusy(true)
+            onChange?.(e.target.value)
+            setBusy(true)
             globalThis.clearTimeout(restTimerRef.current)
             restTimerRef.current = globalThis.setTimeout(() => setBusy(false), 340)
           }}
           onBlur={() => { if (!String(value || '').trim()) setOpen(false) }}
           onKeyDown={e => {
             if (e.key !== 'Escape') return
-            e.preventDefault(); e.stopPropagation(); onChange?.(''); setOpen(false); fieldRef.current?.blur()
+            e.preventDefault()
+            e.stopPropagation()
+            onChange?.('')
+            setOpen(false)
+            fieldRef.current?.blur()
           }}
         />
         {open && value ? (
-          <button type="button" className="wp-sek-clear" aria-label="清空搜索" onMouseDown={e => e.preventDefault()} onClick={() => { onChange?.(''); fieldRef.current?.focus() }}>
+          <button
+            type="button"
+            className="wp-sek-clear"
+            aria-label="清空搜索"
+            onMouseDown={e => e.preventDefault()}
+            onClick={() => { onChange?.(''); fieldRef.current?.focus() }}
+          >
             <X size={12} weight="bold" />
           </button>
         ) : null}

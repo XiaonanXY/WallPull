@@ -3,6 +3,7 @@ import {
   ArrowCounterClockwise, CaretDown, CaretRight, Columns, Copy, Crop, Desktop,
   DeviceTablet, DownloadSimple, Eraser, Eye, EyeSlash, Image as ImageIcon, PaperPlaneTilt, Stack, X,
 } from '@phosphor-icons/react'
+import { corsMode } from '../appConfig.js'
 import usePanZoom from '../hooks/usePanZoom.js'
 import ImageCompareSlider from './ui/ImageCompareSlider.jsx'
 import LiquidToggle from './ui/LiquidToggle.jsx'
@@ -37,11 +38,12 @@ export default function SceneLayerStudioDialog({ open, state, isNative, onPrevie
   const [trimBounds, setTrimBounds] = useState(true)
   const [compareMode, setCompareMode] = useState(false)
   const [previewFailed, setPreviewFailed] = useState(false)
+  const [previewPending, setPreviewPending] = useState(false)
   const previewTimerRef = useRef(null), initializedForRef = useRef(null)
   const visibleSetRef = useRef(visibleSet)
   visibleSetRef.current = visibleSet
 
-  useEffect(() => { setPreviewFailed(false) }, [state?.previewUrl])
+  useEffect(() => { setPreviewFailed(false); if (!state?.rendering && !previewTimerRef.current) setPreviewPending(false) }, [state?.previewUrl, state?.rendering])
 
   const manifest = state?.manifest ?? null
   const groups = useMemo(() => manifest?.groups ?? [], [manifest])
@@ -62,15 +64,19 @@ export default function SceneLayerStudioDialog({ open, state, isNative, onPrevie
   }, [groups, layers, manifest, open, resetPanZoom, state?.wallpaperId])
 
   useEffect(() => {
-    if (!open && previewTimerRef.current) { globalThis.clearTimeout(previewTimerRef.current); previewTimerRef.current = null }
+    if (!open) {
+      setPreviewPending(false)
+      if (previewTimerRef.current) { globalThis.clearTimeout(previewTimerRef.current); previewTimerRef.current = null }
+    }
     return () => { if (previewTimerRef.current) { globalThis.clearTimeout(previewTimerRef.current); previewTimerRef.current = null } }
   }, [open])
 
   const commitVisibleSet = useCallback(nextSet => {
     setVisibleSet(nextSet)
     if (!state?.wallpaperId) return
+    setPreviewPending(true)
     if (previewTimerRef.current) globalThis.clearTimeout(previewTimerRef.current)
-    previewTimerRef.current = globalThis.setTimeout(() => onPreviewChange?.(state.wallpaperId, [...nextSet]), 55)
+    previewTimerRef.current = globalThis.setTimeout(() => { previewTimerRef.current = null; onPreviewChange?.(state.wallpaperId, [...nextSet]) }, 55)
   }, [onPreviewChange, state?.wallpaperId])
 
   const toggleGroupExpanded = useCallback(key => setExpandedGroups(prev => { const n = new Set(prev); if (n.has(key)) n.delete(key); else n.add(key); return n }), [])
@@ -94,14 +100,14 @@ export default function SceneLayerStudioDialog({ open, state, isNative, onPrevie
   return (
     <ModalShell
       open={Boolean(open)} onClose={onClose} priority={50} variant="large" ariaLabel="2D 壁纸图层拆解"
-      backdropClassName="z-55 bg-black/60 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-55 bg-black/64 p-4"
       panelClassName="flex h-[88vh] w-full max-w-6xl flex-col overflow-hidden rounded-[22px] border border-base-300 bg-base-100 text-base-content shadow-2xl"
     >
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-base-300/70 px-5 py-3.5 sm:px-6 sm:py-4">
         <div className="flex min-w-0 flex-1 items-center gap-3">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary/14 text-primary-ink"><Stack size={19} weight="bold" /></div>
           <div className="min-w-0">
-            <h2 className="truncate text-base font-semibold tracking-tight">图层拆解 · {state?.title || '正在解析图层'}</h2>
+            <h2 className="truncate text-base font-semibold">图层拆解 · {state?.title || '正在解析图层'}</h2>
             <p className="text-xs text-base-content/68">
               {manifest ? `${manifest.canvasWidth} × ${manifest.canvasHeight} 原画布 · 共 ${layers.length} 个可拆图层（已开 ${visibleSet.size} 层）` : '正在读取场景图层…'}
             </p>
@@ -130,7 +136,7 @@ export default function SceneLayerStudioDialog({ open, state, isNative, onPrevie
               <ImageCompareSlider beforeSrc={baselineUrl} afterSrc={state.previewUrl} beforeLabel="原图" afterLabel="当前拆解" fitContainer canvasRatio={canvasRatio} surfaceClassName="border-base-content/18 bg-transparent shadow-2xl" />
             </div>
           ) : state?.previewUrl && !previewFailed ? (
-            <img ref={panTargetRef} src={state.previewUrl} alt={state.title || '图层预览'} draggable={false} onError={() => setPreviewFailed(true)} className="max-h-full max-w-full object-contain select-none" style={zoom > 1 ? { transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`, transformOrigin: 'center center' } : undefined} />
+            <img ref={panTargetRef} src={state.previewUrl} crossOrigin={corsMode(state.previewUrl)} alt={state.title || '图层预览'} draggable={false} onError={() => setPreviewFailed(true)} className="max-h-full max-w-full object-contain select-none" style={zoom > 1 ? { transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`, transformOrigin: 'center center' } : undefined} />
           ) : previewFailed ? (
             <div className="flex flex-col items-center gap-2 text-base-content/70">
               <span className="text-sm">预览图加载中断，请点击下方重试重绘</span>
@@ -233,7 +239,7 @@ export default function SceneLayerStudioDialog({ open, state, isNative, onPrevie
           <button type="button" className="btn btn-ghost btn-sm" disabled={actionDisabled} onClick={() => onExport?.({ mode: 'copy', layerIndices: [...visibleSet], trimBounds, includeBackground })}><Copy size={15} weight="bold" />复制透明图</button>
           {onOpenCrop && state?.previewUrl ? (
             <button
-              type="button" className="btn btn-ghost btn-sm" disabled={!manifest || !visibleSet.size}
+              type="button" className="btn btn-ghost btn-sm" disabled={!manifest || !visibleSet.size || Boolean(state?.loading || state?.rendering || previewPending)}
               onClick={() => onOpenCrop({ src: state.previewUrl, heading: `${state.title || '拆解立绘'} · 比例裁切`, suggestedName: `${state.title || 'scene'}_立绘`, sourceKind: 'studio', layerIndices: [...visibleSet], trimBounds: false, includeBackground, nativeSize: manifest?.canvasWidth > 0 && manifest?.canvasHeight > 0 ? { w: manifest.canvasWidth, h: manifest.canvasHeight } : null })}
             >
               <Crop size={15} weight="bold" />比例裁切

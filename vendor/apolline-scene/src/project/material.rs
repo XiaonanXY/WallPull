@@ -1,5 +1,6 @@
 use super::*;
 use crate::shader::{Fragment, Template};
+use rayon::prelude::*;
 use serde_json::Map;
 use sha2::{Digest, Sha256};
 
@@ -9,6 +10,8 @@ const AUDIO_BARS_VERTEX: &str = "shaders/workshop/3082978660/effects/Simple_Audi
 pub(super) struct Resources {
     /// Textures by file, and by whether they were read as stills, which refuses animations.
     pub textures: HashMap<(String, bool), Result<Arc<Texture>, String>>,
+    /// Package textures decoded in parallel ahead of sequential layer & budget accounting.
+    predecoded: HashMap<(String, bool), Result<Arc<Texture>, String>>,
     materials: HashMap<String, Result<Material, String>>,
     source_bytes: usize,
     custom_materials: usize,
@@ -29,6 +32,8 @@ pub(super) struct Material {
     pub sprite: bool,
     /// A composition layer: its picture is the scene drawn so far, under it.
     pub compose: bool,
+    /// Its material binds a system-supplied texture (such as `$mediaThumbnail`) over a placeholder.
+    pub system_texture: bool,
 }
 
 impl Project {
@@ -47,19 +52,33 @@ impl Project {
                 .map_err(|message| Error::Format(message.clone()));
         }
         let result = (|| {
-            let texture = match self.try_file(&file, crate::files::RESOURCE_BYTES)? {
-                Some(bytes) => {
-                    let parse = if still {
-                        Texture::parse_still_with_budget
-                    } else {
-                        Texture::parse_with_budget
-                    };
-                    parse(&bytes, *remaining)
-                        .map_err(|error| Error::Format(format!("{file}: {error}")))?
+            let texture = if let Some(pre) = resources.predecoded.remove(&(file.clone(), still)) {
+                let arc = pre.map_err(Error::Format)?;
+                let bytes: usize = arc
+                    .images
+                    .iter()
+                    .flatten()
+                    .map(|mip| mip.pixels.len())
+                    .sum();
+                *remaining = remaining
+                    .checked_sub(bytes)
+                    .ok_or_else(|| Error::Format("scene textures exceed their budget".into()))?;
+                return Ok(arc);
+            } else {
+                match self.try_file(&file, crate::files::RESOURCE_BYTES)? {
+                    Some(bytes) => {
+                        let parse = if still {
+                            Texture::parse_still_with_budget
+                        } else {
+                            Texture::parse_with_budget
+                        };
+                        parse(&bytes, *remaining)
+                            .map_err(|error| Error::Format(format!("{file}: {error}")))?
+                    }
+                    None => constant_texture(&file).ok_or_else(|| {
+                        Error::Format(format!("{file} isn't in the project or the assets"))
+                    })?,
                 }
-                None => constant_texture(&file).ok_or_else(|| {
-                    Error::Format(format!("{file} isn't in the project or the assets"))
-                })?,
             };
             let bytes: usize = texture
                 .images
@@ -79,6 +98,155 @@ impl Project {
             .map_err(|message| Error::Format(message.clone()));
         resources.textures.insert((file, still), result);
         returned
+    }
+
+    /// Pre-decodes packaged `.tex` slices referenced by visible image layers across CPU cores
+    /// without altering sequential layer/puppet budget accounting in `Self::texture`.
+    pub(super) fn prewarm_package_textures(
+        &self,
+        shown: &[(usize, &Object)],
+        still: bool,
+        budget_cap: usize,
+        resources: &mut Resources,
+    ) {
+        let Some(pkg) = self.package.as_ref() else {
+            return;
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut jobs: Vec<((String, bool), &[u8])> = Vec::new();
+        let mut raw_bytes_sum = 0usize;
+
+        for (_, object) in shown {
+            let Object::Image(image) = object else {
+                continue;
+            };
+            if image.light_shafts_quad {
+                continue;
+            }
+            let Ok(model) = self.json(&image.model) else {
+                continue;
+            };
+            let Some(mat_name) = text(model.get("material")) else {
+                continue;
+            };
+            if !relative(mat_name) {
+                continue;
+            }
+            let Ok(mut mat) = self.json(mat_name) else {
+                continue;
+            };
+            if let Some(inst) = image.instance.as_ref()
+                && lay_over(&mut mat, inst).is_err()
+            {
+                continue;
+            }
+            let Some(pass) = mat
+                .get("passes")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+            else {
+                continue;
+            };
+            let is_sprite = pass
+                .get("combos")
+                .and_then(Value::as_object)
+                .is_some_and(|c| {
+                    crate::value::number(c.get("SPRITESHEET")).is_some_and(|v| v != 0.0)
+                        || crate::value::number(c.get("spritesheet")).is_some_and(|v| v != 0.0)
+                });
+            let Some(tex_arr) = pass.get("textures").and_then(Value::as_array) else {
+                continue;
+            };
+            let shader_name = text(pass.get("shader")).unwrap_or_default();
+            let max_slots = if matches!(
+                shader_name,
+                "genericimage" | "genericimage2" | "genericimage3" | "genericimage4"
+            ) && tex_arr.len() <= 3
+            {
+                1
+            } else {
+                8
+            };
+            for (slot, val) in tex_arr.iter().take(max_slots).enumerate() {
+                let Some(name) = val.as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if crate::scene::composite(name).is_some() || name.starts_with("_rt_") {
+                    continue;
+                }
+                let Ok(file) = texture_file(name) else {
+                    continue;
+                };
+                let slot_still = still && !(is_sprite && slot == 0);
+                let key = (file, slot_still);
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let Some(slice) = pkg.get(&key.0) else {
+                    continue;
+                };
+                if slice.len() > crate::files::RESOURCE_BYTES {
+                    continue;
+                }
+                raw_bytes_sum = raw_bytes_sum.saturating_add(slice.len());
+                if raw_bytes_sum > crate::files::PACKAGE_BYTES || jobs.len() >= 256 {
+                    break;
+                }
+                jobs.push((key, slice));
+            }
+            if raw_bytes_sum > crate::files::PACKAGE_BYTES || jobs.len() >= 256 {
+                break;
+            }
+        }
+
+        if jobs.len() < 2 {
+            return;
+        }
+        let shared_budget = std::sync::atomic::AtomicUsize::new(budget_cap);
+        let single_cap = crate::MAX_TEXTURE_BYTES.min(budget_cap);
+        type DecodedTexJob = ((String, bool), Result<Arc<Texture>, String>);
+        let decoded: Vec<DecodedTexJob> = jobs
+            .into_par_iter()
+            .filter_map(|((file, slot_still), bytes)| {
+                let rem = shared_budget.load(std::sync::atomic::Ordering::Relaxed);
+                if rem == 0 {
+                    return None;
+                }
+                let parse = if slot_still {
+                    Texture::parse_still_with_budget
+                } else {
+                    Texture::parse_with_budget
+                };
+                match parse(bytes, single_cap) {
+                    Ok(tex) => {
+                        let cost: usize = tex
+                            .images
+                            .iter()
+                            .flatten()
+                            .map(|mip| mip.pixels.len())
+                            .sum();
+                        let mut cur = shared_budget.load(std::sync::atomic::Ordering::Relaxed);
+                        loop {
+                            if cur < cost {
+                                return None;
+                            }
+                            match shared_budget.compare_exchange_weak(
+                                cur,
+                                cur - cost,
+                                std::sync::atomic::Ordering::Relaxed,
+                                std::sync::atomic::Ordering::Relaxed,
+                            ) {
+                                Ok(_) => break,
+                                Err(actual) => cur = actual,
+                            }
+                        }
+                        Some(((file, slot_still), Ok(Arc::new(tex))))
+                    }
+                    Err(_) => None,
+                }
+            })
+            .collect();
+        resources.predecoded.extend(decoded);
     }
 
     /// Material `name` as a layer's `instance` changes it.
@@ -181,6 +349,7 @@ impl Project {
                 _ => return Err(Error::Format("unsupported material blending mode".into())),
             },
         };
+        let system_texture = has_system_user_texture(pass.get("usertextures"));
         self.user_textures(pass.get("usertextures"))?;
         let combos = object(pass.get("combos"), 64, 64)?;
         let constants = object(pass.get("constantshadervalues"), 128, 128)?;
@@ -202,6 +371,7 @@ impl Project {
                 solid: true,
                 sprite: false,
                 compose: false,
+                system_texture: false,
             });
         }
         // Wallpaper Engine's composition layers: what's been drawn under them, which their
@@ -222,6 +392,7 @@ impl Project {
                 solid: false,
                 sprite: false,
                 compose: true,
+                system_texture: false,
             });
         }
         if matches!(
@@ -249,6 +420,7 @@ impl Project {
                 solid: false,
                 sprite,
                 compose: false,
+                system_texture,
             });
         }
         let fragment = self.custom(shader, &combos, &constants, &mut names, None, resources)?;
@@ -261,6 +433,7 @@ impl Project {
             solid: false,
             sprite: false,
             compose: false,
+            system_texture,
         })
     }
 
@@ -346,7 +519,7 @@ impl Project {
                 names.resize(highest, None);
             }
         }
-        template.fill_defaults(names, combos)?;
+        template.fill_defaults_with_vertex(names, combos, vertex.as_ref())?;
         let mask = if let Some(provides) = provides {
             let mut mask = provides;
             for (slot, name) in names.iter_mut().enumerate() {
@@ -397,6 +570,14 @@ fn compatibility_source(name: &str, source: &str) -> String {
         return lines.join("\n");
     }
     source.to_owned()
+}
+
+fn has_system_user_texture(given: Option<&Value>) -> bool {
+    given.and_then(Value::as_array).is_some_and(|slots| {
+        slots.iter().any(|slot| {
+            slot.as_object().and_then(|s| text(s.get("type"))) == Some("system")
+        })
+    })
 }
 
 fn constant_texture(file: &str) -> Option<Texture> {

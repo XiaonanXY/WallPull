@@ -4,9 +4,10 @@ import { motion, useMotionValue, useReducedMotion, useSpring, useTransform } fro
 const PROGRESS_SPRING = { stiffness: 300, damping: 35, restDelta: 0.01, restSpeed: 0.1 }
 
 /**
- * Animate UI-inspired spring progress bar (zero overshoot) with synchronized smooth-counting readout.
+ * Spring progress bar (zero overshoot) with synchronized smooth-counting readout.
  */
 export function SpringPercentText({ value, fallback = '处理中…', className = '' }) {
+  const reduced = Boolean(useReducedMotion())
   const valid = Number.isFinite(value)
   const clamped = valid ? Math.max(0, Math.min(100, value)) : 0
   const mv = useMotionValue(clamped)
@@ -14,8 +15,18 @@ export function SpringPercentText({ value, fallback = '处理中…', className 
   const [display, setDisplay] = useState(() => Math.round(clamped))
 
   useEffect(() => {
-    if (valid) mv.set(clamped)
-  }, [clamped, mv, valid])
+    if (!valid) {
+      mv.jump(0)
+      spring.jump(0)
+      setDisplay(0)
+    } else if (reduced) {
+      mv.jump(clamped)
+      spring.jump(clamped)
+      setDisplay(Math.round(clamped))
+    } else {
+      mv.set(clamped)
+    }
+  }, [clamped, mv, reduced, spring, valid])
 
   useEffect(() => spring.on('change', latest => {
     const next = Math.round(latest)
@@ -35,11 +46,16 @@ export default function SpringProgressBar({ value = null, height = 6, className 
   const widthPct = useTransform(smooth, v => `${Math.max(0, Math.min(100, v)).toFixed(2)}%`)
 
   useEffect(() => {
-    if (valid) {
-      if (reduced) mv.jump(clamped)
-      else mv.set(clamped)
+    if (!valid) {
+      mv.jump(0)
+      smooth.jump(0)
+    } else if (reduced) {
+      mv.jump(clamped)
+      smooth.jump(clamped)
+    } else {
+      mv.set(clamped)
     }
-  }, [clamped, mv, reduced, valid])
+  }, [clamped, mv, reduced, smooth, valid])
 
   return (
     <div

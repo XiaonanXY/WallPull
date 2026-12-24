@@ -231,3 +231,77 @@ fn older_planar_groups_must_partition_the_mesh_for_one_material() {
         assert!(Puppet::parse(&invalid).is_err());
     }
 }
+
+#[test]
+fn bone_rotation_interpolates_shortest_arc_across_pi_branch_cut() {
+    let mut puppet = Puppet::parse(&arm()).unwrap();
+    let rest_angle = 175.0_f32.to_radians();
+    let crossed_angle = -175.0_f32.to_radians();
+    puppet.bones[1].rest.angle = rest_angle;
+    puppet.animations[0].tracks[1][0].angle = rest_angle;
+    puppet.animations[0].tracks[1][1].angle = crossed_angle;
+    puppet.animations[0].tracks[1][2].angle = rest_angle;
+
+    let half_step = 5.0_f32.to_radians();
+    let expected = [100.0 + 100.0 * half_step.cos(), 100.0 * half_step.sin()];
+    let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-2 && (a[1] - b[1]).abs() < 1e-2;
+
+    // Non-additive Pose::mix halfway between frame 0 (+175 deg) and frame 1 (-175 deg)
+    // must turn +5 deg across pi rather than -175 deg back through 0.
+    let mixed = puppet.corners_at(
+        &[Posed {
+            animation: 7,
+            rate: 1.0,
+            blend: 1.0,
+            additive: false,
+        }],
+        0.25,
+    );
+    assert!(near(mixed[2], expected), "mixed={:?} expected={:?}", mixed[2], expected);
+
+    // Additive Pose::add with blend=0.5 at frame 1 (-175 deg vs +175 deg rest) must also add +5 deg.
+    let added = puppet.corners_at(
+        &[Posed {
+            animation: 7,
+            rate: 1.0,
+            blend: 0.5,
+            additive: true,
+        }],
+        0.5,
+    );
+    assert!(near(added[2], expected), "added={:?} expected={:?}", added[2], expected);
+}
+
+#[test]
+fn extreme_animation_rate_never_poisons_corners_with_nan() {
+    let puppet = Puppet::parse(&arm()).unwrap();
+    for rate in [f32::MAX, f32::INFINITY, f32::NAN, -1e30] {
+        let corners = puppet.corners_at(
+            &[Posed {
+                animation: 7,
+                rate,
+                blend: 1.0,
+                additive: false,
+            }],
+            1e20,
+        );
+        assert!(
+            corners.iter().all(|c| c[0].is_finite() && c[1].is_finite()),
+            "non-finite corners for rate={rate}: {corners:?}"
+        );
+    }
+}
+
+#[test]
+fn truncated_mesh_rejects_huge_declared_corner_bytes_before_allocating() {
+    let mut mdl = Vec::new();
+    mdl.extend_from_slice(b"MDLV0019\0");
+    mdl.extend_from_slice(&[0u8; 12]);
+    mdl.extend_from_slice(b"m\0");
+    mdl.extend_from_slice(&[0u8; 28]);
+    mdl.extend_from_slice(&(super::POSITION | super::TEXCOORD).to_le_bytes());
+    // 20 * 1_000_000 = 20_000_000 bytes (<= CORNERS), but 0 bytes follow.
+    mdl.extend_from_slice(&(20_000_000u32).to_le_bytes());
+    let err = Puppet::parse(&mdl).unwrap_err().to_string();
+    assert!(err.contains("cut short"), "{err}");
+}

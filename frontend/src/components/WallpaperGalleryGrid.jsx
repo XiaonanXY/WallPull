@@ -11,10 +11,13 @@ import { SPARK_EVENT } from './ClickSpark.jsx'
 import { clamp, formatBytes, formatShortDate, parseResolutionDimensions, prefersReducedMotion } from '../appConfig.js'
 import { saveVideoTime } from '../utils/mediaRevealState.js'
 import useSpringCard from '../hooks/useSpringCard.js'
+import { useI18n } from '../i18n/index.jsx'
 
 const CARD_RADIUS = 16
-const DARK_PILL = 'inline-flex items-center gap-1 rounded-full bg-black/48 border border-white/12 px-2 py-0.5 text-[11px] font-medium text-white/95 backdrop-blur-md'
+const LIVE_HOVER_DELAY_MS = 180
+const DARK_PILL = 'inline-flex items-center gap-1 rounded-full bg-black/56 border border-white/10 px-2 py-0.5 text-[11px] font-medium text-white/92'
 const EASE_OUT = [0.22, 1, 0.36, 1]
+const EXIT_EASE = [0.32, 0.72, 0, 1]
 
 function computeAdaptiveCardHeight(item, cardSize, fallbackRatio = 0) {
   const { width, height } = parseResolutionDimensions(item?.resolution)
@@ -22,46 +25,57 @@ function computeAdaptiveCardHeight(item, cardSize, fallbackRatio = 0) {
   return Math.max(88, Math.round(cardSize / clamp(ratio, 0.56, 2.4)))
 }
 
-function makeSlotVariants(x, y, wasVisible, allReplaced, col, cols, dirHint, reduced) {
+function makeSlotVariants(x, y, width, height, wasVisible, allReplaced, col, cols, dirHint, reduced) {
   if (reduced) {
     return {
-      enter: { x, y, opacity: 0 },
-      center: { x, y, opacity: 1, transition: { duration: 0.06 } },
-      exit: { opacity: 0, pointerEvents: 'none', transition: { duration: 0.06 } },
+      initial: { x, y, width, height, opacity: 0 },
+      animate: { x, y, width, height, opacity: 1, transition: { duration: 0.06 } },
+      exit: { x, y, width, height, opacity: 0, pointerEvents: 'none', transition: { duration: 0.06 } },
     }
   }
   const waveIdx = dirHint < 0 ? Math.max(0, cols - 1 - col) : col
   return {
-    enter: ({ dir = 1, replaced = allReplaced } = {}) => ({
-      x: x + dir * (replaced ? 48 : 12),
-      y,
+    initial: {
+      x: x + dirHint * (allReplaced ? 64 : 14),
+      y: allReplaced ? y : y + 8,
+      width,
+      height,
       opacity: 0,
-      scale: replaced ? 0.975 : 0.985,
-    }),
-    center: {
-      x, y, opacity: 1, scale: 1,
+      scale: allReplaced ? 1 : 0.985,
+    },
+    animate: {
+      x,
+      y,
+      width,
+      height,
+      opacity: 1,
+      scale: 1,
       transition: wasVisible
         ? { duration: 0.28, ease: EASE_OUT }
         : allReplaced
-          ? { duration: 0.34, delay: 0.075 + Math.min(waveIdx, 4) * 0.02, ease: EASE_OUT }
+          ? { duration: 0.28, delay: Math.min(waveIdx, 3) * 0.01, ease: EASE_OUT }
           : { duration: 0.22, ease: EASE_OUT },
     },
     exit: ({ dir = 1, replaced = false } = {}) => ({
-      x: x - dir * (replaced ? 48 : 18),
+      x: x - dir * (replaced ? 64 : 18),
+      y,
+      width,
+      height,
       opacity: 0,
-      scale: replaced ? 0.975 : 0.985,
+      scale: replaced ? 1 : 0.985,
       pointerEvents: 'none',
-      transition: { duration: replaced ? 0.22 : 0.14, ease: [0.32, 0.72, 0, 1] },
+      transition: { duration: replaced ? 0.24 : 0.14, ease: EXIT_EASE },
     }),
   }
 }
 
 const PreviewCard = memo(function PreviewCard({
   item, mode, selected, selectionMode = false, favorited = false, badgeScheme = 'B',
-  cardSize, cardHeight, selectionBorderMode, paused = false, livePreviewEnabled = false,
+  cardSize, cardHeight, selectionBorderMode, paused = false, livePreviewEnabled = false, ffmpegAvailable = false,
   liveRevision = 0, liveScene = null, onContextMenuItem, onToggleFavorite, onSelect, onToggleSelect, onHoverItem, onIntrinsicRatio,
 }) {
   const selectModsRef = useRef({ shiftKey: false, ctrlKey: false })
+  const { t } = useI18n()
   const showArchiveBadge = badgeScheme === 'C' && Boolean(item.isArchivedOffline)
   const resolvedHeight = cardHeight || cardSize
   const { width: resW, height: resH } = parseResolutionDimensions(item?.resolution)
@@ -86,12 +100,12 @@ const PreviewCard = memo(function PreviewCard({
     <div className="fusion-card-surface" style={{ borderRadius: CARD_RADIUS }}>
       <BorderGlow active={selected} borderRadius={CARD_RADIUS} mode={selectionBorderMode}>
         <MediaSurface
-          key={item.id} item={item} paused={paused} livePreviewEnabled={livePreviewEnabled}
+          key={item.id} item={item} paused={paused} livePreviewEnabled={livePreviewEnabled} ffmpegAvailable={ffmpegAvailable}
           liveRevision={liveRevision} liveScene={liveScene} onIntrinsicSize={onIntrinsicRatio && !hasKnownResolution ? handleIntrinsicSize : null}
         />
         {onToggleSelect ? (
           <div
-            className={`fusion-select-wrap absolute top-2.5 left-2.5 z-10 transition-opacity ${selected ? 'opacity-100' : selectionMode ? 'opacity-92' : 'opacity-0'}`}
+            className={`fusion-select-wrap absolute top-2.5 left-2.5 z-10 transition-opacity ${selected || selectionMode ? 'is-visible' : ''} ${selected ? 'opacity-100' : selectionMode ? 'opacity-92' : 'opacity-0'}`}
             onClickCapture={e => { selectModsRef.current = { shiftKey: e.shiftKey, ctrlKey: e.ctrlKey || e.metaKey } }}
             onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}
           >
@@ -100,18 +114,18 @@ const PreviewCard = memo(function PreviewCard({
         ) : null}
         {onToggleFavorite ? (
           <div className="fusion-fav-wrap absolute top-2.5 right-2.5 z-10 opacity-0 transition-opacity" onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
-            <PulseHeart liked={favorited} onChange={() => onToggleFavorite(item.id)} size={17} corner={999} pillColor="rgba(0, 0, 0, 0.44)" idleColor="rgba(255, 255, 255, 0.92)" likedColor="#ff4d6d" label={favorited ? '取消收藏' : '加入收藏'} />
+            <PulseHeart liked={favorited} onChange={() => onToggleFavorite(item.id)} size={17} corner={999} pillColor="rgba(0, 0, 0, 0.44)" idleColor="rgba(255, 255, 255, 0.92)" likedColor="#ff4d6d" label={favorited ? t.removeFav : t.addFav} />
           </div>
         ) : null}
         {item.assetCount > 1 || item.hasAudio || item.hasSceneLayers || showArchiveBadge ? (
-          <div data-spring-badges className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 flex flex-wrap items-center gap-1.5" style={{ willChange: 'transform', transform: 'translate3d(0px, 0px, 0px)' }}>
-            {item.hasSceneLayers ? <span aria-hidden="true" className="inline-flex items-center gap-1 rounded-full bg-primary/85 px-2 py-0.5 text-[11px] font-medium text-primary-content shadow-xs backdrop-blur-md"><Stack size={11} weight="bold" />可拆图层</span> : null}
-            {item.assetCount > 1 ? <span aria-hidden="true" className={DARK_PILL}>{item.assetCount} 张</span> : null}
-            {item.hasAudio ? <span aria-hidden="true" className={DARK_PILL}><MusicNotes size={11} weight="fill" />配乐</span> : null}
-            {showArchiveBadge ? <span aria-hidden="true" className="fusion-archive-badge inline-flex items-center gap-1 rounded-full bg-emerald-600/88 px-2 py-0.5 text-[11px] font-medium text-white opacity-0 transition-opacity backdrop-blur-md"><ShieldCheck size={11} weight="fill" />已备份</span> : null}
+          <div data-spring-badges className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 flex flex-wrap items-center gap-1.5">
+            {item.hasSceneLayers ? <span aria-hidden="true" className={DARK_PILL}><Stack size={11} weight="bold" />{t.badgeLayers}</span> : null}
+            {item.assetCount > 1 ? <span aria-hidden="true" className={DARK_PILL}>{t.badgePhotos(item.assetCount)}</span> : null}
+            {item.hasAudio ? <span aria-hidden="true" className={DARK_PILL}><MusicNotes size={11} weight="fill" />{t.badgeAudio}</span> : null}
+            {showArchiveBadge ? <span aria-hidden="true" className="fusion-archive-badge inline-flex items-center gap-1 rounded-full bg-emerald-600/92 px-2 py-0.5 text-[11px] font-medium text-white opacity-0 transition-opacity"><ShieldCheck size={11} weight="fill" />{t.badgeArchived}</span> : null}
           </div>
         ) : null}
-        {item.type === 'video' ? <span aria-hidden="true" className={`pointer-events-none absolute right-2.5 bottom-2.5 z-10 tracking-tight ${DARK_PILL}`}>{item.duration || '视频'}</span> : null}
+        {item.type === 'video' ? <span aria-hidden="true" className={`pointer-events-none absolute right-2.5 bottom-2.5 z-10 tracking-tight ${DARK_PILL}`}>{item.duration || t.mediaVideo}</span> : null}
       </BorderGlow>
     </div>
   )
@@ -119,7 +133,7 @@ const PreviewCard = memo(function PreviewCard({
   const content = mode === 'magnet'
     ? <Magnet magnetStrength={7} wrapperClassName="fusion-magnet" innerClassName="fusion-magnet-inner">{mediaPanel}</Magnet>
     : mode === 'tilt'
-      ? <HoloCard width={cardSize} aspectRatio={cardSize / resolvedHeight} radius={CARD_RADIUS} tiltMax={15} hoverScale={1.03}>{mediaPanel}</HoloCard>
+      ? <HoloCard width={cardSize} aspectRatio={cardSize / resolvedHeight} radius={CARD_RADIUS} tiltMax={7} hoverScale={1.018}>{mediaPanel}</HoloCard>
       : mediaPanel
 
   return (
@@ -152,18 +166,56 @@ const WallpaperGalleryGrid = memo(function WallpaperGalleryGrid({
   items, mode, dragMode = 'spline', layoutMode = 'square', transitionDir = 1,
   onSelect, onContextMenuItem, onHoverItem, favoriteIds = [], onToggleFavorite, selectedIds = [], onToggleSelect,
   badgeScheme = 'B', cardSize = 230, cardHeight = 230, columnGap = 64, projectPreview = null,
-  livePreviewEnabled = false, gridColumns = 0, selectionBorderMode = 'snake', showSize = false, showSubscribedDate = false,
+  livePreviewEnabled = false, ffmpegAvailable = false, liveSceneMode = 'all', gridColumns = 0, selectionBorderMode = 'snake', showSize = false, showSubscribedDate = false,
   skeletonCount = 0, paused = false,
 }) {
   const reduceMotion = prefersReducedMotion()
+  const { t } = useI18n()
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
   const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds])
   const selectionMode = selectedIds.length > 0
   const resolvedCardHeight = cardHeight || cardSize
   const isAdaptive = layoutMode === 'adaptive'
   const [intrinsicRatios, setIntrinsicRatios] = useState({})
+  const [liveHoverId, setLiveHoverId] = useState(null)
+  const liveHoverTimerRef = useRef(0)
   const gridRef = useRef(null)
   useSpringCard(gridRef, !reduceMotion, dragMode)
+
+  const clearLiveHoverTimer = useCallback(() => {
+    if (liveHoverTimerRef.current) {
+      globalThis.clearTimeout(liveHoverTimerRef.current)
+      liveHoverTimerRef.current = 0
+    }
+  }, [])
+
+  useEffect(() => clearLiveHoverTimer, [clearLiveHoverTimer])
+
+  useEffect(() => {
+    clearLiveHoverTimer()
+    setLiveHoverId(null)
+  }, [clearLiveHoverTimer, items])
+
+  useEffect(() => {
+    if (!livePreviewEnabled || paused || liveSceneMode !== 'hover') {
+      clearLiveHoverTimer()
+      setLiveHoverId(null)
+    }
+  }, [clearLiveHoverTimer, livePreviewEnabled, liveSceneMode, paused])
+
+  const handleCardHover = useCallback(item => {
+    onHoverItem?.(item)
+    clearLiveHoverTimer()
+    if (!item || !livePreviewEnabled || paused || liveSceneMode !== 'hover' || item.originalType !== 'scene' || !item.canRunOriginal || item.type === 'video') {
+      setLiveHoverId(null)
+      return
+    }
+    const targetId = item.id
+    liveHoverTimerRef.current = globalThis.setTimeout(() => {
+      liveHoverTimerRef.current = 0
+      setLiveHoverId(targetId)
+    }, LIVE_HOVER_DELAY_MS)
+  }, [clearLiveHoverTimer, livePreviewEnabled, liveSceneMode, onHoverItem, paused])
 
   const handleIntrinsicRatio = useCallback((id, ratio) => {
     if (!id || !Number.isFinite(ratio) || ratio <= 0) return
@@ -200,42 +252,53 @@ const WallpaperGalleryGrid = memo(function WallpaperGalleryGrid({
   }, [cardSize, cols, columnGap, intrinsicRatios, isAdaptive, items, resolvedCardHeight, skeletonCount])
 
   const allReplaced = prevSnapshot.mounted && prevSnapshot.ids.size > 0 && items.length > 0 && items.every(it => !prevSnapshot.ids.has(it.id))
-  const transitionMeta = { dir: transitionDir, replaced: allReplaced }
+  const transitionMeta = useMemo(() => ({ dir: transitionDir, replaced: allReplaced }), [allReplaced, transitionDir])
 
   return (
-    <section className="fusion-stage" aria-label="壁纸预览" data-columns={gridColumns} style={{ '--card-size': `${cardSize}px`, '--card-height': `${resolvedCardHeight}px`, '--grid-columns': gridColumns || 'auto-fit' }}>
+    <section className="fusion-stage" aria-label={t.galleryLabel} data-columns={gridColumns} style={{ '--card-size': `${cardSize}px`, '--card-height': `${resolvedCardHeight}px`, '--grid-columns': gridColumns || 'auto-fit' }}>
       <div ref={gridRef} className="fusion-grid" style={{ width: `${layoutPlan.totalWidth}px`, height: `${layoutPlan.totalHeight}px` }}>
         <AnimatePresence initial={false} custom={transitionMeta}>
-          {layoutPlan.renderSlots.map(({ item, slotHeight, x, y, col }) => {
-            const dateSuffix = showSubscribedDate ? formatShortDate(item.subscribedAt) : ''
-            const metaLabel = `${item.type === 'video' ? '视频' : '图片'}${item.resolution ? `  ${item.resolution}` : ''}${showSize ? ` · ${formatBytes(item.folderSize || item.fileSize)}` : ''}${dateSuffix ? ` · ${dateSuffix}` : ''}`
-            const wasAlreadyVisible = !prevSnapshot.mounted || prevSnapshot.ids.has(item.id)
-            return (
-              <motion.div
-                key={item.id} custom={transitionMeta}
-                variants={makeSlotVariants(x, y, wasAlreadyVisible, allReplaced, col, cols, transitionDir, reduceMotion)}
-                initial={wasAlreadyVisible ? false : 'enter'} animate="center" exit="exit"
-                style={{ width: cardSize, height: slotHeight + 52 }}
-                className="fusion-grid-slot" data-spring-slot
-              >
-                <div className="fusion-card-positioner" data-spring-mover style={{ willChange: 'transform', transform: 'translate3d(0px, 0px, 0px)' }}>
-                  <div data-spring-shadow className="spring-elevation-shadow" />
-                  <PreviewCard
-                    item={item} mode={mode} selected={selectedSet.has(item.id)} selectionMode={selectionMode}
-                    favorited={favoriteSet.has(item.id)} badgeScheme={badgeScheme} cardSize={cardSize} cardHeight={slotHeight}
-                    selectionBorderMode={selectionBorderMode} paused={paused} livePreviewEnabled={livePreviewEnabled}
-                    liveRevision={projectPreview?.revisionById?.get(item.id) || 0} liveScene={projectPreview?.liveScene || null}
-                    onContextMenuItem={onContextMenuItem} onToggleFavorite={onToggleFavorite} onSelect={onSelect}
-                    onToggleSelect={onToggleSelect} onHoverItem={onHoverItem} onIntrinsicRatio={isAdaptive ? handleIntrinsicRatio : null}
-                  />
-                </div>
-                <div className="fusion-meta">
-                  <p className="fusion-meta-title w-full truncate font-medium">{item.title}</p>
-                  <p className="fusion-meta-sub mt-1 truncate text-sm">{metaLabel}</p>
-                </div>
-              </motion.div>
-            )
-          })}
+        {layoutPlan.renderSlots.map(({ item, slotHeight, x, y, col }) => {
+          const dateSuffix = showSubscribedDate ? formatShortDate(item.subscribedAt) : ''
+          const metaLabel = `${item.type === 'video' ? t.mediaVideo : t.mediaImage}${item.resolution ? `  ${item.resolution}` : ''}${showSize ? ` · ${formatBytes(item.folderSize || item.fileSize)}` : ''}${dateSuffix ? ` · ${dateSuffix}` : ''}`
+          const wasAlreadyVisible = !prevSnapshot.mounted || prevSnapshot.ids.has(item.id)
+          const slotVariants = makeSlotVariants(x, y, cardSize, slotHeight + 52, wasAlreadyVisible, allReplaced, col, cols, transitionDir, reduceMotion)
+          const cardLiveEnabled = Boolean(
+            livePreviewEnabled
+            && (liveSceneMode === 'all' || (liveSceneMode === 'hover' && liveHoverId === item.id)),
+          )
+          return (
+            <motion.div
+              key={item.id}
+              custom={transitionMeta}
+              variants={slotVariants}
+              initial={wasAlreadyVisible ? false : 'initial'}
+              animate="animate"
+              exit="exit"
+              className="fusion-grid-slot" data-spring-slot data-spring-card-id={item.id}
+            >
+              <div className="fusion-card-positioner" data-spring-mover>
+                <div data-spring-shadow className="spring-elevation-shadow" />
+                <PreviewCard
+                  item={item} mode={mode} selected={selectedSet.has(item.id)} selectionMode={selectionMode}
+                  favorited={favoriteSet.has(item.id)} badgeScheme={badgeScheme} cardSize={cardSize} cardHeight={slotHeight}
+                  selectionBorderMode={selectionBorderMode} paused={paused} livePreviewEnabled={cardLiveEnabled} ffmpegAvailable={ffmpegAvailable}
+                  liveRevision={projectPreview?.revisionById?.get(item.id) || 0} liveScene={projectPreview?.liveScene || null}
+                  onContextMenuItem={onContextMenuItem} onToggleFavorite={onToggleFavorite} onSelect={onSelect}
+                  onToggleSelect={onToggleSelect} onHoverItem={handleCardHover} onIntrinsicRatio={handleIntrinsicRatio}
+                />
+              </div>
+              <div className="fusion-meta">
+                <p className="fusion-meta-title block w-full truncate font-medium">
+                  {item.title}
+                </p>
+                <p className="fusion-meta-sub mt-0.5 block w-full truncate text-xs">
+                  {metaLabel}
+                </p>
+              </div>
+            </motion.div>
+          )
+        })}
         </AnimatePresence>
         {layoutPlan.skeletonSlots.map(({ key, x, y }) => (
           <div key={key} className="fusion-grid-slot" aria-hidden="true" style={{ width: `${cardSize}px`, height: `${resolvedCardHeight + 52}px`, transform: `translate3d(${x}px, ${y}px, 0)` }}>

@@ -16,7 +16,6 @@ const RELEASES_PAGE: &str = "https://github.com/XiaonanXY/WallPull/releases";
 const DOWNLOAD_BASE: &str = "https://github.com/XiaonanXY/WallPull/releases/download";
 const MIN_EXE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_EXE_BYTES: u64 = 256 * 1024 * 1024;
-const OLD_EXE_NAME: &str = "WallPull.old.exe";
 const TRUSTED_GITHUB_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",
@@ -52,16 +51,29 @@ pub struct UpdateProgress {
     pub bytes_per_second: u64,
 }
 
-/// Removes leftover `WallPull.old.exe` left by a prior atomic self-update.
+fn is_old_backup_exe_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "wallpull.old.exe" || (lower.starts_with("wallpull.old.") && lower.ends_with(".exe"))
+}
+
+/// Removes leftover `WallPull.old*.exe` backups left by prior atomic self-updates.
 pub fn cleanup_old_exe_on_startup() {
     let Ok(cur) = std::env::current_exe() else { return };
     let Some(dir) = cur.parent() else { return };
-    let old = dir.join(OLD_EXE_NAME);
-    if !old.is_file() { return; }
+    let targets: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| is_old_backup_exe_name(e.file_name().to_str()?).then(|| e.path()))
+        .collect();
+    if targets.is_empty() { return; }
     std::thread::spawn(move || {
-        for _ in 0..12 {
-            if fs::remove_file(&old).is_ok() || !old.exists() { break; }
-            std::thread::sleep(Duration::from_millis(300));
+        for old in targets {
+            for _ in 0..12 {
+                if fs::remove_file(&old).is_ok() || !old.exists() { break; }
+                std::thread::sleep(Duration::from_millis(300));
+            }
         }
     });
 }
@@ -99,7 +111,7 @@ pub(crate) fn detect_system_proxy() -> Option<String> {
 }
 
 /// Reads the Windows `ProxyServer` value even when `ProxyEnable == 0`, used strictly as a
-/// last-resort fallback for local proxy clients (e.g. Clash/Mihomo) if direct connections fail.
+/// last-resort fallback for local proxy clients if direct connections fail.
 pub(crate) fn detect_inactive_registry_proxy() -> Option<String> {
     let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings").ok()?;
     let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
@@ -126,6 +138,53 @@ pub fn is_trusted_github_url(raw: &str) -> bool {
         None => authority,
     };
     TRUSTED_GITHUB_HOSTS.iter().any(|allowed| host.eq_ignore_ascii_case(allowed))
+}
+
+fn resolve_and_verify_redirect_hop(current_url: &str, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err("跳转缺少 Location 地址，已中止更新。".into());
+    }
+    let next = if loc.starts_with('/') {
+        let rest = current_url.strip_prefix("https://").ok_or_else(|| "当前地址不受信任。".to_string())?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        format!("https://{authority}{loc}")
+    } else {
+        loc.to_string()
+    };
+    if !is_trusted_github_url(&next) {
+        return Err("下载跳转到了不受信任的外部域名，已中止更新。".into());
+    }
+    Ok(next)
+}
+
+fn fetch_trusted_github(
+    agent_no_redir: &ureq::Agent,
+    head: bool,
+    start_url: &str,
+    ua: &str,
+    max_hops: usize,
+) -> Result<ureq::Response, String> {
+    if !is_trusted_github_url(start_url) {
+        return Err("更新下载地址不在受信任的 GitHub 官方域名范围内，已中止更新。".into());
+    }
+    let mut url = start_url.to_string();
+    for _ in 0..max_hops {
+        let req = if head { agent_no_redir.head(&url) } else { agent_no_redir.get(&url) };
+        let resp = req
+            .set("User-Agent", ua)
+            .call()
+            .map_err(|e| format!("连接 GitHub 失败，请检查网络或代理设置：{e}"))?;
+        if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
+            url = resolve_and_verify_redirect_hop(&url, resp.header("location").unwrap_or(""))?;
+            continue;
+        }
+        if !(200..300).contains(&resp.status()) {
+            return Err(format!("GitHub 返回异常状态码 {}。", resp.status()));
+        }
+        return Ok(resp);
+    }
+    Err("更新下载跳转次数过多，已中止更新。".into())
 }
 
 fn check_self_replace_capability() -> (bool, Option<String>) {
@@ -179,50 +238,21 @@ fn pick_windows_assets(assets: &[serde_json::Value]) -> PickedWindowsAssets {
     }
 }
 
-fn probe_web_asset(agent: &ureq::Agent, url: &str, ua: &str) -> Option<Option<u64>> {
-    if !is_trusted_github_url(url) { return None; }
-    match agent.head(url).set("User-Agent", ua).call() {
-        Ok(resp) if (200..300).contains(&resp.status()) => {
-            Some(resp.header("content-length").and_then(|v| v.trim().parse::<u64>().ok()))
-        }
-        _ => None,
-    }
+fn probe_web_asset(agent_no_redir: &ureq::Agent, url: &str, ua: &str) -> Option<Option<u64>> {
+    fetch_trusted_github(agent_no_redir, true, url, ua, 5)
+        .ok()
+        .map(|resp| resp.header("content-length").and_then(|v| v.trim().parse::<u64>().ok()))
 }
 
-/// Fetches latest GitHub Release info using REST API first (rich notes & assets) with a
-/// zero-rate-limit `releases/latest` HTTP redirect fallback when GitHub API returns 403.
 pub fn fetch_latest_release(current_version: &str) -> Result<UpdateReleaseInfo, String> {
     const NO_REL: &str = "暂未在 GitHub Releases 找到已发布版本，请稍后再试。";
     const NET_ERR: &str = "无法连接到 GitHub 检查更新，请检查网络或代理设置后重试。";
 
     let ua = format!("WallPull/{current_version}");
     let (can_self_replace, cannot_replace_reason) = check_self_replace_capability();
-    let api_agent = build_agent(Duration::from_secs(8), 5);
-
-    if let Ok(resp) = api_agent.get(LATEST_API).set("User-Agent", &ua).set("Accept", "application/vnd.github+json").call()
-        && let Ok(body) = resp.into_json::<serde_json::Value>()
-        && let Some(tag) = body.get("tag_name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
-    {
-        let html_url = body.get("html_url").and_then(|v| v.as_str()).map(str::trim)
-            .filter(|s| s.starts_with("https://") || s.starts_with("http://")).unwrap_or(RELEASES_PAGE).to_string();
-        let notes: String = body.get("body").and_then(|v| v.as_str()).unwrap_or("").trim().chars().take(6000).collect();
-        let published_at = body.get("published_at").and_then(|v| v.as_str()).map(str::to_string);
-        let assets = body.get("assets").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or(&[]);
-        let picked = pick_windows_assets(assets);
-        return Ok(UpdateReleaseInfo {
-            has_update: is_newer_version(tag, current_version),
-            current_version: current_version.to_string(),
-            latest_tag: tag.to_string(),
-            html_url, notes, published_at,
-            asset_name: picked.asset_name, download_url: picked.download_url,
-            asset_size: picked.asset_size, sha256_url: picked.sha256_url,
-            can_self_replace, cannot_replace_reason,
-        });
-    }
-
-    // Rate-limit-free web redirect fallback (`HEAD /releases/latest` -> `/releases/tag/vX.Y.Z`).
     let no_redir = build_agent(Duration::from_secs(8), 0);
-    let (tag, html_url) = match no_redir.head(LATEST_WEB).set("User-Agent", &ua).call() {
+
+    let (mut tag, mut html_url) = match no_redir.head(LATEST_WEB).set("User-Agent", &ua).call() {
         Ok(resp) if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
             let loc = resp.header("location").unwrap_or("");
             if let Some(pair) = extract_release_tag_from_location(loc) { pair }
@@ -238,28 +268,56 @@ pub fn fetch_latest_release(current_version: &str) -> Result<UpdateReleaseInfo, 
         _ => return Err(NO_REL.to_string()),
     };
 
-    let has_update = is_newer_version(&tag, current_version);
-    let (mut asset_name, mut download_url, mut asset_size, mut sha256_url) = (None, None, None, None);
-    if has_update {
-        let exe_url = format!("{DOWNLOAD_BASE}/{tag}/WallPull.exe");
-        if let Some(sz) = probe_web_asset(&api_agent, &exe_url, &ua) {
-            asset_name = Some("WallPull.exe".into());
-            download_url = Some(exe_url);
-            asset_size = sz;
-            let sha_cand = format!("{DOWNLOAD_BASE}/{tag}/WallPull.exe.sha256");
-            if probe_web_asset(&api_agent, &sha_cand, &ua).is_some() { sha256_url = Some(sha_cand); }
+    let (mut notes, mut published_at, mut picked) = (String::new(), None, PickedWindowsAssets::default());
+    if is_newer_version(&tag, current_version) {
+        let api_agent = build_agent(Duration::from_secs(8), 5);
+        if let Ok(resp) = api_agent.get(LATEST_API).set("User-Agent", &ua).set("Accept", "application/vnd.github+json").call()
+            && let Ok(body) = resp.into_json::<serde_json::Value>()
+            && let Some(api_tag) = body.get("tag_name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+        {
+            tag = api_tag.to_string();
+            if let Some(u) = body.get("html_url").and_then(|v| v.as_str()).map(str::trim).filter(|s| s.starts_with("https://")) {
+                html_url = u.to_string();
+            }
+            notes = body.get("body").and_then(|v| v.as_str()).unwrap_or("").trim().chars().take(6000).collect();
+            published_at = body.get("published_at").and_then(|v| v.as_str()).map(str::to_string);
+            let assets = body.get("assets").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or(&[]);
+            picked = pick_windows_assets(assets);
+        }
+        if picked.download_url.is_none() {
+            let exe_url = format!("{DOWNLOAD_BASE}/{tag}/WallPull.exe");
+            if let Some(sz) = probe_web_asset(&no_redir, &exe_url, &ua) {
+                let sha_cand = format!("{DOWNLOAD_BASE}/{tag}/WallPull.exe.sha256");
+                let sha256_url = probe_web_asset(&no_redir, &sha_cand, &ua).map(|_| sha_cand);
+                picked = PickedWindowsAssets {
+                    asset_name: Some("WallPull.exe".into()),
+                    download_url: Some(exe_url),
+                    asset_size: sz,
+                    sha256_url,
+                };
+            }
         }
     }
+    if html_url.is_empty() { html_url = RELEASES_PAGE.to_string(); }
     Ok(UpdateReleaseInfo {
-        has_update, current_version: current_version.to_string(), latest_tag: tag, html_url,
-        notes: String::new(), published_at: None, asset_name, download_url, asset_size, sha256_url,
-        can_self_replace, cannot_replace_reason,
+        has_update: is_newer_version(&tag, current_version),
+        current_version: current_version.to_string(),
+        latest_tag: tag,
+        html_url,
+        notes,
+        published_at,
+        asset_name: picked.asset_name,
+        download_url: picked.download_url,
+        asset_size: picked.asset_size,
+        sha256_url: picked.sha256_url,
+        can_self_replace,
+        cannot_replace_reason,
     })
 }
 
-fn atomic_swap_exe(current_exe: &Path, staged_exe: &Path) -> Result<(), String> {
+fn atomic_swap_exe(current_exe: &Path, staged_exe: &Path) -> Result<PathBuf, String> {
     let dir = current_exe.parent().ok_or_else(|| "无法定位程序所在目录。".to_string())?;
-    let backup = dir.join(OLD_EXE_NAME);
+    let backup = dir.join(format!("WallPull.old.{}.exe", std::process::id()));
     if backup.exists() { let _ = fs::remove_file(&backup); }
     if let Err(e) = fs::rename(current_exe, &backup) {
         let _ = fs::remove_file(staged_exe);
@@ -270,11 +328,21 @@ fn atomic_swap_exe(current_exe: &Path, staged_exe: &Path) -> Result<(), String> 
         let _ = fs::remove_file(staged_exe);
         return Err(format!("写入新版本程序失败，已自动回滚：{err}"));
     }
-    Ok(())
+    Ok(backup)
 }
 
-/// Streams the GitHub Release executable to a sibling temp file, verifies PE header + optional
-/// SHA-256 checksum, and performs an atomic in-place NTFS rename ready for seamless restart.
+fn resolve_required_sha256_url(download_url: &str, sha256_url: Option<&str>) -> Result<String, String> {
+    let url = sha256_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{download_url}.sha256"));
+    if !is_trusted_github_url(&url) {
+        return Err("校验文件地址不受信任，已中止更新。".into());
+    }
+    Ok(url)
+}
+
 pub fn download_and_apply_update(
     download_url: &str,
     sha256_url: Option<&str>,
@@ -285,15 +353,13 @@ pub fn download_and_apply_update(
     if !is_trusted_github_url(download_url) {
         return Err("更新下载地址不在受信任的 GitHub 官方域名范围内，已中止更新。".into());
     }
-    if let Some(su) = sha256_url && !is_trusted_github_url(su) {
-        return Err("校验文件地址不受信任，已中止更新。".into());
-    }
+    let required_sha_url = resolve_required_sha256_url(download_url, sha256_url)?;
     let current_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
     let exe_dir = current_exe.parent().ok_or_else(|| "当前程序目录无效。".to_string())?;
     let staged = exe_dir.join(format!(".WallPull.update.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&staged);
 
-    let agent = build_agent(Duration::from_secs(30), 8);
+    let no_redir = build_agent(Duration::from_secs(30), 0);
     let ua = format!("WallPull/{}", env!("CARGO_PKG_VERSION"));
 
     on_progress(UpdateProgress {
@@ -301,11 +367,7 @@ pub fn download_and_apply_update(
         downloaded_bytes: 0, total_bytes: expected_size.unwrap_or(0), percent: Some(0.0), bytes_per_second: 0,
     });
 
-    let resp = agent.get(download_url).set("User-Agent", &ua).call()
-        .map_err(|e| format!("下载新版本失败，请检查网络或代理设置：{e}"))?;
-    if !is_trusted_github_url(resp.get_url()) {
-        return Err("下载跳转到了不受信任的外部域名，已中止更新。".into());
-    }
+    let resp = fetch_trusted_github(&no_redir, false, download_url, &ua, 8)?;
     let total_bytes = resp.header("content-length").and_then(|v| v.trim().parse::<u64>().ok()).or(expected_size).unwrap_or(0);
     if total_bytes > MAX_EXE_BYTES { return Err("更新文件体积超出安全上限，已中止下载。".into()); }
 
@@ -359,26 +421,20 @@ pub fn download_and_apply_update(
         return Err(CANCELLED_ERR.to_string());
     }
     let actual_sha = hex::encode(hasher.finalize());
-    if let Some(su) = sha256_url {
-        on_progress(UpdateProgress {
-            stage: "verifying".into(), message: "正在校验 SHA-256 文件完整性…".into(),
-            downloaded_bytes: downloaded, total_bytes: downloaded, percent: Some(99.7), bytes_per_second: 0,
-        });
-        let sha_resp = agent.get(su).set("User-Agent", &ua).call()
-            .map_err(|e| { let _ = fs::remove_file(&staged); format!("拉取 SHA-256 校验文件失败：{e}") })?;
-        if !is_trusted_github_url(sha_resp.get_url()) {
-            let _ = fs::remove_file(&staged);
-            return Err("SHA-256 校验文件跳转到了不受信任的外部域名，已中止替换。".into());
-        }
-        let sha_txt = sha_resp.into_string().unwrap_or_default();
-        let Some(expected_sha) = parse_sha256_text(&sha_txt) else {
-            let _ = fs::remove_file(&staged);
-            return Err("GitHub SHA-256 校验文件格式异常，已中止替换。".into());
-        };
-        if !expected_sha.eq_ignore_ascii_case(&actual_sha) {
-            let _ = fs::remove_file(&staged);
-            return Err("新版本 SHA-256 完整性校验不匹配，已自动删除损坏文件。".into());
-        }
+    on_progress(UpdateProgress {
+        stage: "verifying".into(), message: "正在校验 SHA-256 文件完整性…".into(),
+        downloaded_bytes: downloaded, total_bytes: downloaded, percent: Some(99.7), bytes_per_second: 0,
+    });
+    let sha_resp = fetch_trusted_github(&no_redir, false, &required_sha_url, &ua, 8)
+        .map_err(|e| { let _ = fs::remove_file(&staged); format!("拉取必填 SHA-256 校验文件失败，已中止替换：{e}") })?;
+    let sha_txt = sha_resp.into_string().unwrap_or_default();
+    let Some(expected_sha) = parse_sha256_text(&sha_txt) else {
+        let _ = fs::remove_file(&staged);
+        return Err("GitHub SHA-256 校验文件格式异常，已中止替换。".into());
+    };
+    if !expected_sha.eq_ignore_ascii_case(&actual_sha) {
+        let _ = fs::remove_file(&staged);
+        return Err("新版本 SHA-256 完整性校验不匹配，已自动删除损坏文件。".into());
     }
 
     if cancel.load(Ordering::SeqCst) {
@@ -428,10 +484,34 @@ mod tests {
         let staged = dir.join(".WallPull.update.tmp");
         fs::write(&cur, b"OLD_BINARY").unwrap();
         fs::write(&staged, b"NEW_BINARY").unwrap();
-        atomic_swap_exe(&cur, &staged).unwrap();
+        let backup = atomic_swap_exe(&cur, &staged).unwrap();
         assert_eq!(fs::read(&cur).unwrap(), b"NEW_BINARY");
-        assert_eq!(fs::read(dir.join(OLD_EXE_NAME)).unwrap(), b"OLD_BINARY");
+        assert_eq!(fs::read(&backup).unwrap(), b"OLD_BINARY");
+        assert!(is_old_backup_exe_name(backup.file_name().unwrap().to_str().unwrap()));
         assert!(!staged.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redirect_hop_and_mandatory_sha256_url_are_enforced() {
+        assert!(resolve_and_verify_redirect_hop(
+            "https://github.com/XiaonanXY/WallPull/releases/download/v1.0.7/WallPull.exe",
+            "https://evil.example/WallPull.exe"
+        ).is_err());
+        assert_eq!(
+            resolve_and_verify_redirect_hop(
+                "https://github.com/XiaonanXY/WallPull/releases/latest",
+                "/XiaonanXY/WallPull/releases/tag/v1.0.8"
+            ).unwrap(),
+            "https://github.com/XiaonanXY/WallPull/releases/tag/v1.0.8"
+        );
+        assert_eq!(
+            resolve_required_sha256_url("https://github.com/XiaonanXY/WallPull/releases/download/v1.0.7/WallPull.exe", None).unwrap(),
+            "https://github.com/XiaonanXY/WallPull/releases/download/v1.0.7/WallPull.exe.sha256"
+        );
+        assert!(resolve_required_sha256_url(
+            "https://github.com/XiaonanXY/WallPull/releases/download/v1.0.7/WallPull.exe",
+            Some("https://evil.example/a.sha256")
+        ).is_err());
     }
 }

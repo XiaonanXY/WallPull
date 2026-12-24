@@ -2,6 +2,8 @@ use crate::image_capture::load_oriented_image;
 use crate::models::WallpaperItem;
 use crate::process_runner::{os_args, run_status};
 use crate::settings::{discover_steam_library_roots, local_app_data_root};
+use image::ImageFormat;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
@@ -9,6 +11,7 @@ use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, MAX_PATH};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
@@ -23,9 +26,55 @@ const WE_PROC_NAMES: &[&str] = &["wallpaper64", "wallpaper32"];
 fn has_ext(path: &Path, exts: &[&str]) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
-fn is_native_static_wallpaper_image(path: &Path) -> bool { has_ext(path, &["png", "jpg", "jpeg", "bmp"]) }
+fn is_native_static_wallpaper_image(path: &Path) -> bool {
+    if !has_ext(path, &["png", "jpg", "jpeg", "bmp"]) {
+        return false;
+    }
+    let mut hdr = [0u8; 32];
+    let Ok(mut f) = fs::File::open(path) else { return false };
+    let Ok(n) = std::io::Read::read(&mut f, &mut hdr) else { return false };
+    matches!(
+        image::guess_format(&hdr[..n]),
+        Ok(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Bmp)
+    )
+}
 fn is_we_live_image_file(path: &Path) -> bool { has_ext(path, &["png", "jpg", "jpeg", "bmp", "webp", "gif"]) }
 pub fn is_wallpaper_engine_running() -> bool { !find_process_ids_by_names(WE_PROC_NAMES).is_empty() }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WeMonitorAssignment {
+    pub monitor_index: Option<usize>,
+    pub location: Option<String>,
+    pub project_file: PathBuf,
+    #[serde(default)]
+    pub playlist: Option<String>,
+}
+
+fn sanitize_live_slot_ext(media_path: &Path, is_video: bool) -> String {
+    let clean: String = media_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(12)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        (if is_video { ".mp4" } else { ".png" }).into()
+    } else {
+        format!(".{clean}")
+    }
+}
+
+fn parse_monitor_index(key: &str) -> Option<usize> {
+    let prefix = key.as_bytes().get(..7)?;
+    if !prefix.eq_ignore_ascii_case(b"monitor") {
+        return None;
+    }
+    key.get(7..)?.parse::<usize>().ok()
+}
 
 pub fn find_process_ids_by_names(targets: &[&str]) -> Vec<(u32, String)> {
     let mut found = Vec::new();
@@ -63,23 +112,218 @@ pub fn send_control_command(command: &str, extra_args: &[&str]) -> bool {
     true
 }
 
-fn walk_we_selected_wallpapers<F: FnMut(&str, &str)>(exe_path: &Path, mut visit: F) {
-    let Some(doc) = exe_path.parent().and_then(|d| fs::read(d.join("config.json")).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return };
-    fn recurse<F: FnMut(&str, &str)>(val: &Value, visit: &mut F) {
-        match val {
-            Value::Object(map) => for (k, v) in map {
-                if k.eq_ignore_ascii_case("wallpaperconfigrecent") { continue; }
-                if k.eq_ignore_ascii_case("selectedwallpapers") {
-                    if let Some(m) = v.as_object() {
-                        for (mk, mv) in m { visit(mk, mv.get("file").and_then(Value::as_str).unwrap_or("")); }
-                    }
-                } else { recurse(v, visit); }
-            },
-            Value::Array(arr) => for item in arr { recurse(item, visit); },
-            _ => {}
+/// Sends pause+mute (or play+unmute) in parallel to a running Wallpaper Engine without closing/reloading scenes.
+pub fn set_we_paused_and_muted(paused: bool) -> bool {
+    let Some(we_exe) = try_find_running_executable(None) else { return false };
+    let (c1, c2) = if paused { ("pause", "mute") } else { ("play", "unmute") };
+    let exe_ref = &we_exe;
+    std::thread::scope(|s| {
+        let h1 = s.spawn(move || dispatch_control_command(exe_ref, &["-control".into(), c1.into()]).is_ok());
+        let h2 = s.spawn(move || dispatch_control_command(exe_ref, &["-control".into(), c2.into()]).is_ok());
+        h1.join().unwrap_or(false) | h2.join().unwrap_or(false)
+    })
+}
+
+fn select_active_we_user_root<'a>(doc: &'a Value, active_username: Option<&str>) -> Option<&'a Value> {
+    let map = doc.as_object()?;
+    if let Some(user) = active_username.map(str::trim).filter(|s| !s.is_empty())
+        && let Some((_, v)) = map.iter().find(|(k, v)| k.eq_ignore_ascii_case(user) && v.get("general").is_some())
+    {
+        return Some(v);
+    }
+    if let Some(v) = map.get("?installdirectory?").filter(|v| v.get("general").is_some()) {
+        return Some(v);
+    }
+    map.values()
+        .find(|v| {
+            v.get("general")
+                .and_then(|g| g.get("wallpaperconfig"))
+                .and_then(|wc| wc.get("selectedwallpapers"))
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+        })
+        .or_else(|| map.values().find(|v| v.get("general").is_some()))
+}
+
+#[cfg(test)]
+fn resolve_we_entry_to_openable_path(raw_file: &str, we_install_dir: &Path) -> Option<PathBuf> {
+    let trimmed = raw_file.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('/', "\\");
+    let candidate = {
+        let p = Path::new(&normalized);
+        if p.is_absolute() { p.to_path_buf() } else { we_install_dir.join(p) }
+    };
+    if candidate.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("project.json"))
+        && candidate.is_file()
+    {
+        return Some(candidate);
+    }
+    let mut cur_dir = if candidate.is_dir() { Some(candidate.as_path()) } else { candidate.parent() };
+    for _ in 0..2 {
+        let Some(dir) = cur_dir else { break };
+        let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(
+            dir_name.to_ascii_lowercase().as_str(),
+            "431960" | "myprojects" | "defaultprojects" | "backup" | "projects" | "wallpaper_engine"
+        ) {
+            break;
+        }
+        let pj = dir.join("project.json");
+        if pj.is_file() {
+            return Some(pj);
+        }
+        cur_dir = dir.parent();
+    }
+    candidate.is_file().then_some(candidate)
+}
+
+#[cfg(test)]
+fn parse_we_config_selected_wallpapers(
+    doc: &Value,
+    we_install_dir: &Path,
+    active_username: Option<&str>,
+) -> Vec<WeMonitorAssignment> {
+    let Some(user_root) = select_active_we_user_root(doc, active_username) else {
+        return Vec::new();
+    };
+    let Some(sel_map) = user_root
+        .get("general")
+        .and_then(|g| g.get("wallpaperconfig"))
+        .and_then(|wc| wc.get("selectedwallpapers"))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(sel_map.len());
+    let mut seen_monitors = HashSet::new();
+    for (mk, mv) in sel_map {
+        let mon_key_low = mk.trim().to_ascii_lowercase();
+        if mon_key_low.is_empty() || !seen_monitors.insert(mon_key_low) {
+            continue;
+        }
+        let raw_file = mv.get("file").and_then(Value::as_str).unwrap_or("");
+        let Some(project_file) = resolve_we_entry_to_openable_path(raw_file, we_install_dir) else {
+            continue;
+        };
+        let mon_idx = parse_monitor_index(mk);
+        let location = mon_idx.is_none().then(|| mk.trim().to_string()).filter(|s| !s.is_empty());
+        let playlist = mv
+            .get("playlist")
+            .and_then(|pl| pl.get("name").or(Some(pl)))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        out.push(WeMonitorAssignment {
+            monitor_index: mon_idx,
+            location,
+            project_file,
+            playlist,
+        });
+    }
+    out
+}
+
+pub fn select_restore_we_entries(entries: &[WeMonitorAssignment], multi_mon: bool) -> Vec<&WeMonitorAssignment> {
+    let valid: Vec<&WeMonitorAssignment> = entries.iter().filter(|e| e.project_file.is_file()).collect();
+    if multi_mon || valid.len() <= 1 {
+        return valid;
+    }
+    valid
+        .iter()
+        .copied()
+        .find(|e| e.monitor_index == Some(0))
+        .or_else(|| valid.iter().copied().min_by_key(|e| e.monitor_index.unwrap_or(usize::MAX)))
+        .into_iter()
+        .collect()
+}
+
+pub fn restore_we_wallpapers(entries: &[WeMonitorAssignment]) -> Result<bool, String> {
+    let multi_mon = unsafe { GetSystemMetrics(SM_CMONITORS) } > 1;
+    let valid = select_restore_we_entries(entries, multi_mon);
+    if valid.is_empty() { return Ok(false); }
+    let hint = valid.first().and_then(|e| e.project_file.parent()).and_then(Path::to_str);
+    let Some(we_exe) = find_or_launch_wallpaper_engine(hint, true) else { return Ok(false); };
+    let apply_one = |entry: &WeMonitorAssignment| -> Result<(), String> {
+        if let Some(ref pl_name) = entry.playlist {
+            let mut pl_args = vec!["-control".to_string(), "openPlaylist".to_string(), "-playlist".to_string(), pl_name.clone()];
+            if multi_mon {
+                if let Some(m) = entry.monitor_index {
+                    pl_args.extend(["-monitor".into(), m.to_string()]);
+                } else if let Some(ref loc) = entry.location {
+                    pl_args.extend(["-location".into(), loc.clone()]);
+                }
+            }
+            if dispatch_control_command(&we_exe, &pl_args).is_ok() {
+                return Ok(());
+            }
+        }
+        let full_pj = std::path::absolute(&entry.project_file)
+            .unwrap_or_else(|_| entry.project_file.clone())
+            .to_string_lossy()
+            .into_owned();
+        if multi_mon {
+            if let Some(m) = entry.monitor_index {
+                dispatch_control_command(
+                    &we_exe,
+                    &["-control".into(), "openWallpaper".into(), "-file".into(), full_pj, "-monitor".into(), m.to_string()],
+                )
+            } else if let Some(ref loc) = entry.location {
+                dispatch_control_command(
+                    &we_exe,
+                    &["-control".into(), "openWallpaper".into(), "-file".into(), full_pj, "-location".into(), loc.clone()],
+                )
+            } else {
+                run_open_wallpaper(&we_exe, &entry.project_file)
+            }
+        } else {
+            dispatch_control_command(&we_exe, &["-control".into(), "openWallpaper".into(), "-file".into(), full_pj])
+        }
+    };
+    let outcomes: Vec<Result<(), String>> = if valid.len() > 1 {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = valid.iter().map(|entry| s.spawn(move || apply_one(entry))).collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("恢复壁纸线程异常中断。".into()))).collect()
+        })
+    } else {
+        valid.iter().map(|entry| apply_one(entry)).collect()
+    };
+    let (mut any_ok, mut last_err) = (false, None);
+    for res in outcomes {
+        match res {
+            Ok(()) => any_ok = true,
+            Err(e) => last_err = Some(e),
         }
     }
-    recurse(&doc, &mut visit);
+    if !any_ok && let Some(err) = last_err { return Err(err); }
+    Ok(any_ok)
+}
+
+fn walk_we_selected_wallpapers<F: FnMut(&str, &str)>(exe_path: &Path, mut visit: F) {
+    let Some(we_dir) = exe_path.parent() else { return };
+    let Some(doc) = fs::read(we_dir.join("config.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return };
+    let username = std::env::var("USERNAME").ok();
+    let Some(user_root) = select_active_we_user_root(&doc, username.as_deref()) else { return };
+    if let Some(sel_map) = user_root
+        .get("general")
+        .and_then(|g| g.get("wallpaperconfig"))
+        .and_then(|wc| wc.get("selectedwallpapers"))
+        .and_then(Value::as_object)
+    {
+        for (mk, mv) in sel_map {
+            let raw = mv.get("file").and_then(Value::as_str).unwrap_or("");
+            if !raw.is_empty() {
+                let resolved = {
+                    let p = Path::new(raw);
+                    if p.is_absolute() { raw.to_string() } else { we_dir.join(p).to_string_lossy().into_owned() }
+                };
+                visit(mk, &resolved);
+            }
+        }
+    }
 }
 
 fn is_wallpaper_currently_active(exe_path: &Path, workshop_dir: &str) -> bool {
@@ -136,7 +380,6 @@ fn extract_full_video_desktop_frame(wallpaper: &WallpaperItem) -> Option<PathBuf
 
 fn is_we_ipc_ready() -> bool {
     let name: Vec<u16> = "cxWallpaperEngineGlobalMutex".encode_utf16().chain(Some(0)).collect();
-    // SAFETY: `name` is NUL-terminated UTF-16; ACCESS_DENIED proves the mutex exists under an elevated WE process.
     match unsafe { OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), false, PCWSTR(name.as_ptr())) } {
         Ok(h) => { unsafe { let _ = CloseHandle(h); } true }
         Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
@@ -160,8 +403,6 @@ pub fn apply_wallpaper_item(wallpaper: &WallpaperItem, asset_index: Option<usize
     apply_wallpaper_item_with_engine(wallpaper, asset_index, find_or_launch_wallpaper_engine)
 }
 
-/// Core desktop-apply state machine. Enforces KNOWN_PITFALLS #1:
-/// non-image original types (e.g. 2D `scene`) MUST NEVER fall through into Windows static wallpaper API.
 fn apply_wallpaper_item_with_engine<F: FnOnce(Option<&str>, bool) -> Option<PathBuf>>(
     wallpaper: &WallpaperItem, asset_index: Option<usize>, locate_we: F,
 ) -> Result<bool, String> {
@@ -175,13 +416,17 @@ fn apply_wallpaper_item_with_engine<F: FnOnce(Option<&str>, bool) -> Option<Path
                     else { Err("当前动态场景壁纸缺少 project.json，已阻止静态桌面覆盖。".into()) };
             }
             let img_path = PathBuf::from(resolve_wallpaper_asset_path(wallpaper, asset_index));
-            if img_path.is_file() { let _ = apply_desktop_wallpaper_path(&img_path); }
-            if img_path.is_file() && is_we_live_image_file(&img_path) {
+            if !img_path.is_file() {
+                return Err("当前壁纸缺少可用的原画面文件，无法在 Wallpaper Engine 中打开。".into());
+            }
+            let static_res = apply_desktop_wallpaper_path(&img_path);
+            if is_we_live_image_file(&img_path) {
                 let wrapper = materialize_live_slot(&img_path, &wallpaper.title, false)?;
                 run_open_wallpaper(&we_exe, &wrapper)?;
                 return Ok(true);
             }
-            return Err("当前壁纸缺少可用的原画面文件，无法在 Wallpaper Engine 中打开。".into());
+            static_res?;
+            return Ok(false);
         }
         if is_primary && !wallpaper.workshop_directory.trim().is_empty() {
             let pj = Path::new(&wallpaper.workshop_directory).join("project.json");
@@ -234,6 +479,15 @@ pub fn resolve_wallpaper_asset_path(item: &WallpaperItem, asset_index: Option<us
 }
 
 pub fn apply_desktop_wallpaper_path(target_path: &Path) -> Result<(), String> {
+    apply_desktop_wallpaper_path_with_style(target_path, None, None, true)
+}
+
+pub fn apply_desktop_wallpaper_path_with_style(
+    target_path: &Path,
+    style_override: Option<&str>,
+    tile_override: Option<&str>,
+    broadcast_change: bool,
+) -> Result<(), String> {
     let apply_path = if is_native_static_wallpaper_image(target_path) {
         target_path.to_path_buf()
     } else if target_path.is_file() {
@@ -253,15 +507,20 @@ pub fn apply_desktop_wallpaper_path(target_path: &Path) -> Result<(), String> {
         conv
     } else { return Err("Windows 原生静态桌面壁纸仅支持常见图片格式。".into()); };
 
-    let (w, h) = crate::media::read_image_dimensions(&apply_path);
+    let resolved_style = style_override.map(str::to_string).unwrap_or_else(|| {
+        let (w, h) = crate::media::read_image_dimensions(&apply_path);
+        if w > 0 && h > w { "6".into() } else { "10".into() }
+    });
+    let resolved_tile = tile_override.unwrap_or("0");
     if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(r"Control Panel\Desktop", KEY_SET_VALUE) {
-        let _ = key.set_value("TileWallpaper", &"0");
-        let _ = key.set_value("WallpaperStyle", &(if w > 0 && h > w { "6" } else { "10" }));
+        let _ = key.set_value("TileWallpaper", &resolved_tile);
+        let _ = key.set_value("WallpaperStyle", &resolved_style);
     }
     let full = std::path::absolute(&apply_path).unwrap_or(apply_path);
     let wide: Vec<u16> = full.as_os_str().encode_wide().chain(Some(0)).collect();
+    let flags = if broadcast_change { SPIF_UPDATEINIFILE | SPIF_SENDCHANGE } else { SPIF_UPDATEINIFILE };
     // SAFETY: `wide` is NUL-terminated UTF-16 valid for the call.
-    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(wide.as_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) }
+    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(wide.as_ptr() as *mut _), flags) }
         .map_err(|e| format!("设置 Windows 桌面壁纸失败：{e}"))
 }
 
@@ -291,7 +550,7 @@ fn get_active_monitor_indices(exe_path: &Path) -> Vec<usize> {
     if unsafe { GetSystemMetrics(SM_CMONITORS) } <= 1 { return Vec::new(); }
     let mut indices = BTreeSet::new();
     walk_we_selected_wallpapers(exe_path, |mk, _| {
-        if mk.len() > 7 && mk[..7].eq_ignore_ascii_case("monitor") && let Ok(idx) = mk[7..].parse::<usize>() { indices.insert(idx); }
+        if let Some(idx) = parse_monitor_index(mk) { indices.insert(idx); }
     });
     indices.into_iter().collect()
 }
@@ -302,12 +561,10 @@ fn materialize_live_slot(media_path: &Path, title: &str, is_video: bool) -> Resu
     let seq = SLOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let slot_dir = live_root.join(format!("slot-{}-{}-{seq}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
     fs::create_dir_all(&slot_dir).map_err(|e| format!("无法创建 LiveDesktop 目录：{e}"))?;
-    let ext = media_path.extension().and_then(|e| e.to_str()).map(|e| format!(".{}", e.to_ascii_lowercase()))
-        .unwrap_or_else(|| if is_video { ".mp4".into() } else { ".png".into() });
+    let ext = sanitize_live_slot_ext(media_path, is_video);
     let media_name = format!("wallpaper{ext}");
     let dst_media = slot_dir.join(&media_name);
     if fs::hard_link(media_path, &dst_media).is_err() {
-        // Unlink any pre-existing hardlink before copy so we never truncate the source workshop file.
         let _ = fs::remove_file(&dst_media);
         fs::copy(media_path, &dst_media).map_err(|e| format!("复制壁纸文件失败：{e}"))?;
     }
@@ -325,11 +582,35 @@ fn materialize_live_slot(media_path: &Path, title: &str, is_video: bool) -> Resu
     Ok(pj_path)
 }
 
+static PROTECTED_LIVE_SLOTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn protected_slots_lock() -> &'static Mutex<HashSet<String>> {
+    PROTECTED_LIVE_SLOTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn set_protected_live_slot_names(names: HashSet<String>) {
+    if let Ok(mut g) = protected_slots_lock().lock() {
+        *g = names;
+    }
+}
+
+fn is_slot_protected_by_boss_key(slot_dir: &Path) -> bool {
+    let Some(name) = slot_dir.file_name().and_then(|n| n.to_str()) else { return false };
+    let lower = name.to_ascii_lowercase();
+    if protected_slots_lock().lock().ok().is_some_and(|g| g.contains(&lower)) {
+        return true;
+    }
+    let session_file = local_app_data_root().join("AppliedDesktop").join("boss-key-session.json");
+    fs::read_to_string(session_file)
+        .ok()
+        .is_some_and(|txt| txt.contains("\"active\": true") && txt.to_ascii_lowercase().contains(&lower))
+}
+
 fn cleanup_older_slots(live_root: &Path, current_slot: &Path) {
     let Ok(rd) = fs::read_dir(live_root) else { return };
     let mut dirs: Vec<_> = rd.flatten().filter_map(|e| {
         let p = e.path();
-        (p.is_dir() && p != current_slot && p.file_name()?.to_str()?.starts_with("slot-"))
+        (p.is_dir() && p != current_slot && p.file_name()?.to_str()?.starts_with("slot-") && !is_slot_protected_by_boss_key(&p))
             .then(|| (e.metadata().ok().and_then(|m| m.created().ok()).unwrap_or(UNIX_EPOCH), p))
     }).collect();
     dirs.sort_by_key(|(ct, _)| std::cmp::Reverse(*ct));
@@ -393,5 +674,96 @@ mod tests {
         };
         let err = apply_wallpaper_item_with_engine(&scene_item, None, |_, _| None).unwrap_err();
         assert!(err.contains("已阻止静态桌面覆盖"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn live_slot_ext_blocks_html_injection_and_monitor_parser_handles_utf8() {
+        assert_eq!(sanitize_live_slot_ext(Path::new(r#"foo.png"><svg>"#), false), ".pngsvg");
+        assert_eq!(sanitize_live_slot_ext(Path::new(r#"foo.png"><script>x</script>"#), false), ".png");
+        assert_eq!(sanitize_live_slot_ext(Path::new("foo.JPG"), false), ".jpg");
+        assert_eq!(sanitize_live_slot_ext(Path::new("noext"), true), ".mp4");
+        assert_eq!(parse_monitor_index("monitor0"), Some(0));
+        assert_eq!(parse_monitor_index("Monitor12"), Some(12));
+        assert_eq!(parse_monitor_index("显示器1"), None);
+    }
+
+    #[test]
+    fn we_config_parser_selects_active_user_resolves_project_json_and_preserves_locations() {
+        let base = std::env::temp_dir().join(format!("wp_we_cfg_parse_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let we_dir = base.join("wallpaper_engine");
+        let ws_1001 = base.join("431960").join("1001");
+        let my_proj = we_dir.join("projects").join("myprojects").join("custom_sunset");
+        let stale_dir = base.join("431960").join("9999");
+        for d in [&ws_1001, &my_proj, &stale_dir] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("project.json"), b"{}").unwrap();
+            fs::write(d.join("scene.pkg"), b"pkg").unwrap();
+        }
+        let doc = json!({
+            "Administrator": {
+                "general": {
+                    "wallpaperconfig": {
+                        "selectedwallpapers": {
+                            "Monitor0": { "file": stale_dir.join("scene.pkg").to_string_lossy() }
+                        }
+                    }
+                }
+            },
+            "TargetUser": {
+                "general": {
+                    "wallpaperconfig": {
+                        "selectedwallpapers": {
+                            "//?/DISPLAY#GSM5BBF#1": {
+                                "file": ws_1001.join("scene.pkg").to_string_lossy(),
+                                "playlist": { "name": "EveningCycle" }
+                            },
+                            "Monitor1": {
+                                "file": "projects/myprojects/custom_sunset/scene.pkg"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let parsed = parse_we_config_selected_wallpapers(&doc, &we_dir, Some("targetuser"));
+        assert_eq!(parsed.len(), 2, "must ignore Administrator: {parsed:?}");
+        let dev_entry = parsed.iter().find(|e| e.location.as_deref() == Some("//?/DISPLAY#GSM5BBF#1")).expect("device location entry");
+        assert_eq!(dev_entry.monitor_index, None);
+        assert_eq!(dev_entry.project_file, ws_1001.join("project.json"));
+        assert_eq!(dev_entry.playlist.as_deref(), Some("EveningCycle"));
+
+        let mon1 = parsed.iter().find(|e| e.monitor_index == Some(1)).expect("Monitor1 entry");
+        assert_eq!(mon1.location, None);
+        assert_eq!(mon1.project_file, my_proj.join("project.json"));
+
+        let mon0 = WeMonitorAssignment {
+            monitor_index: Some(0),
+            location: None,
+            project_file: ws_1001.join("project.json"),
+            playlist: None,
+        };
+        let multi_entries = vec![mon1.clone(), mon0.clone()];
+        let single_picked = select_restore_we_entries(&multi_entries, false);
+        assert_eq!(single_picked.len(), 1);
+        assert_eq!(single_picked[0].monitor_index, Some(0));
+
+        let live_root = base.join("LiveDesktop");
+        let s_protected = live_root.join("slot-1-100-0");
+        let s1 = live_root.join("slot-1-200-1");
+        let s2 = live_root.join("slot-1-300-2");
+        let s_cur = live_root.join("slot-1-400-3");
+        for s in [&s_protected, &s1, &s2, &s_cur] {
+            fs::create_dir_all(s).unwrap();
+            fs::write(s.join("project.json"), b"{}").unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        set_protected_live_slot_names(["slot-1-100-0".to_string()].into_iter().collect());
+        cleanup_older_slots(&live_root, &s_cur);
+        assert!(s_protected.is_dir(), "Boss Key protected slot must survive cleanup_older_slots");
+        set_protected_live_slot_names(HashSet::new());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

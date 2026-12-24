@@ -14,8 +14,10 @@ struct LocalSendSheetView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    @EnvironmentObject private var i18n: WallPullI18n
 
     @State private var tab: LocalSendSheetTab = .devices
+    @State private var showQRScanner = false
     @State private var manualIP = ""
     @State private var catalogQuery = ""
     @State private var selectedCatalogIDs: Set<String> = []
@@ -80,7 +82,7 @@ struct LocalSendSheetView: View {
         ZStack {
             VStack(spacing: 0) {
                 sheetHeader
-                WallPullSegmentedPill(options: LocalSendSheetTab.allCases, selection: $tab, label: \.rawValue, height: 36).padding(.bottom, 12)
+                WallPullSegmentedPill(options: LocalSendSheetTab.allCases, selection: $tab, label: { $0 == .devices ? i18n.t.tabDevices : i18n.t.tabCatalog }, height: 36).padding(.bottom, 12)
                 if tab == .devices { devicesTab } else { pcCatalogTab(filtered: filtered, unimported: unimported, unimportedBytes: unimportedBytes) }
             }
             if let targetPeer = localSend.pairingRequiredPeer {
@@ -112,6 +114,19 @@ struct LocalSendSheetView: View {
             PhotoLibraryPicker { urls, names in
                 Task { await localSend.sendPickedFilesToPC(urls: urls, names: names, to: req.peer, targetMode: req.targetMode) }
             }
+        }
+        .fullScreenCover(isPresented: $showQRScanner) {
+            WallPullQRScannerSheetView(
+                localSend: localSend,
+                accentColor: vault.accentColor,
+                onPairedSuccess: { peer in
+                    localSend.selectPeer(peer)
+                    tab = .catalog
+                    Task { await localSend.fetchPCCatalog(from: peer) }
+                },
+                onClose: { showQRScanner = false }
+            )
+            .environmentObject(i18n)
         }
     }
 
@@ -162,11 +177,15 @@ struct LocalSendSheetView: View {
 
     private var sheetHeader: some View {
         HStack {
-            Text("跨端互联").font(.system(size: 22, weight: .bold, design: .rounded))
+            Text(i18n.t.lanTitle).font(.system(size: 22, weight: .bold, design: .rounded))
             Spacer()
             HStack(spacing: 8) {
                 WallPullPillButton(
-                    title: "刷新扫描", systemImage: "arrow.clockwise", fontSize: 13,
+                    title: i18n.t.scanQRPair, systemImage: "qrcode.viewfinder", fontSize: 13,
+                    foreground: .white, fill: vault.accentColor, hPad: 13, height: 34
+                ) { showQRScanner = true }
+                WallPullPillButton(
+                    title: i18n.t.refreshScan, systemImage: "arrow.clockwise", fontSize: 13,
                     fill: WallPullPalette.track(colorScheme), border: WallPullPalette.hairline(colorScheme), hPad: 12, height: 34, isBusy: localSend.isScanning
                 ) { Task { await localSend.scanNetwork() } }
                 WallPullCircleButton(systemName: "xmark", fill: WallPullPalette.track(colorScheme), action: onClose)
@@ -178,31 +197,31 @@ struct LocalSendSheetView: View {
     private var devicesTab: some View {
         ScrollView {
             VStack(spacing: 16) {
-                WallPullSectionCard(title: "本机接收服务", icon: "dot.radiowaves.left.and.right", badge: "\(localSend.localIP):\(String(localSend.listeningPort))") {
+                WallPullSectionCard(title: i18n.t.localReceiver, icon: "dot.radiowaves.left.and.right", badge: "\(localSend.localIP):\(String(localSend.listeningPort))") {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text(vault.deviceAlias).font(.system(size: 16, weight: .semibold)).lineLimit(1)
                             Spacer()
-                            HStack(spacing: 6) { Circle().fill(Color.green).frame(width: 8, height: 8); Text("待命中").font(.system(size: 12.5, weight: .semibold)) }
+                            HStack(spacing: 6) { Circle().fill(Color.green).frame(width: 8, height: 8); Text(i18n.t.standby).font(.system(size: 12.5, weight: .semibold)) }
                                 .wallPullPill(foreground: .green, fill: Color.green.opacity(0.12), hPad: 10, vPad: 5)
                         }
                         Divider()
                         HStack(spacing: 10) {
-                            Text("配对码").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
+                            Text(i18n.t.pairPin).font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
                             Text(localSend.pairPin).font(.system(size: 14, weight: .bold, design: .monospaced))
                                 .wallPullPill(foreground: vault.accentColor, fill: vault.accentColor.opacity(0.12), hPad: 10, vPad: 4)
-                            WallPullPillButton(title: "换码", fontSize: 12.5, fill: WallPullPalette.track(colorScheme), hPad: 10, vPad: 4) { localSend.rotatePairPin() }
+                            WallPullPillButton(title: i18n.t.rotatePin, fontSize: 12.5, fill: WallPullPalette.track(colorScheme), hPad: 10, vPad: 4) { localSend.rotatePairPin() }
                             Spacer(minLength: 4)
                             if !localSend.trustedPeers.isEmpty {
-                                WallPullPillButton(title: "解除配对 (\(localSend.trustedPeers.count))", fontSize: 12, foreground: .red, fill: Color.red.opacity(0.10), hPad: 10, vPad: 4) { localSend.clearTrustedPeers() }
+                                WallPullPillButton(title: i18n.t.unpairAll(localSend.trustedPeers.count), fontSize: 12, foreground: .red, fill: Color.red.opacity(0.10), hPad: 10, vPad: 4) { localSend.clearTrustedPeers() }
                             }
                         }
                     }
                 }
 
-                WallPullSectionCard(title: "同网段在线设备（\(localSend.peers.count)）", icon: "desktopcomputer") {
+                WallPullSectionCard(title: i18n.t.onlineDevices(localSend.peers.count), icon: "desktopcomputer") {
                     if localSend.peers.isEmpty {
-                        Text("暂未发现电脑端设备，请确认电脑与平板处于同一局域网。").font(.system(size: 13)).foregroundStyle(.secondary)
+                        Text(i18n.t.noPeers).font(.system(size: 13)).foregroundStyle(.secondary)
                     } else {
                         VStack(spacing: 10) {
                             ForEach(localSend.peers) { peer in
@@ -244,12 +263,15 @@ struct LocalSendSheetView: View {
                     }
                 }
 
-                WallPullSectionCard(title: "手动输入 IP 直连", icon: "link") {
+                WallPullSectionCard(title: i18n.t.manualIPTitle, icon: "link") {
                     HStack(spacing: 10) {
                         TextField("如 192.168.1.8", text: $manualIP).keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
                             .padding(.horizontal, 12).padding(.vertical, 9).wallPullCard(colorScheme, radius: 11, elevated: true)
-                        WallPullPillButton(title: "连接", fill: WallPullPalette.track(colorScheme), border: WallPullPalette.hairline(colorScheme), hPad: 16) {
+                        WallPullPillButton(title: i18n.t.connectBtn, fill: WallPullPalette.track(colorScheme), border: WallPullPalette.hairline(colorScheme), hPad: 16) {
                             Task { if await localSend.connectManualIP(manualIP) { manualIP = "" } }
+                        }
+                        WallPullPillButton(title: i18n.t.scanBtn, systemImage: "qrcode.viewfinder", foreground: .white, fill: vault.accentColor, hPad: 14) {
+                            showQRScanner = true
                         }
                     }
                 }

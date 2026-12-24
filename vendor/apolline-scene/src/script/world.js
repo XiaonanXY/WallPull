@@ -356,6 +356,11 @@ function schedule(callback, delay, repeat) {
     if (typeof callback !== 'function') {
         throw new TypeError('a timer needs a function');
     }
+    if (timers.length >= 1024) {
+        const dead = timers.findIndex((t) => t.stopped);
+        if (dead >= 0) timers.splice(dead, 1);
+        else return { id: -1, stop() {} };
+    }
     const timer = { id: nextTimer++, callback, every: Math.max(finite(delay, 0), 1) / 1000, repeat, due: engine.runtime + Math.max(finite(delay, 0), 0) / 1000 };
     timers.push(timer);
     const handle = { id: timer.id, stop() { timer.stopped = true; } };
@@ -382,6 +387,10 @@ const engine = watched({
     get screenResolution() { return screen.copy(); },
     registerAudioBuffers(resolution) {
         const size = [16, 32, 64].includes(resolution) ? resolution : 16;
+        if (buffers.length >= 64) {
+            const existing = buffers.find((b) => b.left.length === size);
+            if (existing) return existing;
+        }
         const buffer = { left: new Float32Array(size), right: new Float32Array(size), average: new Float32Array(size) };
         buffers.push(buffer);
         return buffer;
@@ -398,11 +407,18 @@ const engine = watched({
 }, 'engine');
 
 const thisScene = watched({
-    getLayer(name) {
-        return layers.find((layer) => layer.name === name) ?? null;
+    getLayer(which) {
+        if (typeof which === 'number') {
+            return Number.isInteger(which) && which >= 0 && which < layers.length ? layers[which] : null;
+        }
+        return layers.find((layer) => layer.name === which) ?? null;
     },
     getLayerCount: () => layers.length,
-    getLayerIndex: (layer) => layers.indexOf(layer),
+    getLayerIndex(which) {
+        if (typeof which === 'string') return layers.findIndex((layer) => layer.name === which);
+        if (typeof which === 'number') return Number.isInteger(which) && which >= 0 && which < layers.length ? which : -1;
+        return layers.indexOf(which);
+    },
 }, 'thisScene');
 
 const input = watched({
@@ -414,7 +430,10 @@ const input = watched({
 const stored = new Map();
 const localStorage = {
     get: (key) => (stored.has(key) ? stored.get(key) : undefined),
-    set: (key, value) => { stored.set(key, value); },
+    set: (key, value) => {
+        if (!stored.has(key) && stored.size >= 256) return;
+        stored.set(key, value);
+    },
     remove: (key) => { stored.delete(key); },
     delete: (key) => { stored.delete(key); },
     clear: () => { stored.clear(); },

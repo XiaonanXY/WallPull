@@ -3,12 +3,11 @@ import { CaretDown, Check } from '@phosphor-icons/react'
 import useEscapeLayer from '../../hooks/useEscapeLayer.js'
 
 const STEP = 31
-const PAD = 4
 
 export default function GlideSelect({
   options = [], value, onChange, placeholder = 'Select…',
-  accentColor = 'var(--color-primary)', surfaceColor = '#27272a', highlightColor = '#3f3f46', textColor = '#f5f5f5',
-  radius = 10, menuWidth = 176, placement = 'bottom', align = 'left', disabled = false, ariaLabel = 'Select', className = '',
+  accentColor = 'var(--color-primary)', surfaceColor = 'var(--color-base-100)', highlightColor = 'color-mix(in oklch, var(--color-base-content) 8%, var(--color-base-200))', textColor = 'var(--color-base-content)',
+  radius = 14, menuWidth = 176, placement = 'bottom', align = 'left', disabled = false, ariaLabel = 'Select', className = '',
 }) {
   const items = options.map(o => (typeof o === 'string' ? { value: o, label: o } : o))
   const selected = items.findIndex(it => it.value === value)
@@ -33,13 +32,22 @@ export default function GlideSelect({
   useEscapeLayer(phase === 'open', 90, () => { close('instant') })
 
   useLayoutEffect(() => {
-    if (phase !== 'open' || !menuRef.current || !rootRef.current) return
+    if (phase !== 'open' || !menuRef.current || !rootRef.current) return undefined
     const el = menuRef.current, r = rootRef.current.getBoundingClientRect(), need = el.offsetHeight + 6
     setSide(placement === 'bottom' && r.bottom + need > window.innerHeight ? 'top' : placement === 'top' && r.top - need < 0 ? 'bottom' : placement)
     el.style.transitionDuration = instant.current ? '0ms' : ''
-    el.dataset.state = 'closed'; void el.offsetHeight; el.dataset.state = 'open'
+    el.dataset.state = 'closed'
     const p = pillRef.current
-    if (p) { p.style.transition = 'none'; p.style.transform = `translateY(${Math.max(0, selected) * STEP}px)`; p.style.opacity = '0'; void p.offsetHeight; p.style.transition = '' }
+    if (p) {
+      p.style.transition = 'none'
+      p.style.transform = `translateY(${Math.max(0, selected) * STEP}px)`
+      p.style.opacity = '0'
+    }
+    const raf = globalThis.requestAnimationFrame(() => {
+      if (el.isConnected) el.dataset.state = 'open'
+      if (p && p.isConnected) p.style.transition = ''
+    })
+    return () => globalThis.cancelAnimationFrame(raf)
   }, [phase, placement, selected])
 
   useLayoutEffect(() => {
@@ -73,16 +81,17 @@ export default function GlideSelect({
     const it = items[i]
     if (it && it.value !== value) {
       onChange?.(it.value, it)
-      if (!viaKey && rootRef.current) rootRef.current.dataset.swap = ''
+      if (rootRef.current) rootRef.current.dataset.swap = ''
     }
-    close('instant')
-    triggerRef.current?.focus({ preventScroll: true })
+    close('pop')
+    if (viaKey) triggerRef.current?.focus({ preventScroll: true })
+    else triggerRef.current?.blur()
   }
 
   const rowAt = y => {
     const s = scrub.current
     if (!s) return null
-    const i = Math.floor((y - s.top - PAD) / STEP)
+    const i = Math.floor((y - s.top) / STEP)
     return i >= 0 && i < items.length ? i : null
   }
 
@@ -100,7 +109,8 @@ export default function GlideSelect({
         ref={triggerRef} type="button" role="combobox" aria-haspopup="listbox" aria-expanded={phase === 'open'}
         aria-controls={`${id}-list`} aria-activedescendant={active !== null ? `${id}-${active}` : undefined}
         aria-label={ariaLabel} disabled={disabled} className="glide-select__trigger"
-        onPointerDown={e => { if (e.button !== 0 || disabled) return; e.currentTarget.focus({ preventScroll: true }); if (phase === 'open') close('pop'); else openMenu(false) }}
+        onPointerDown={e => { if (e.button !== 0 || disabled) return; if (phase === 'open') { close('pop'); e.currentTarget.blur() } else { e.currentTarget.focus({ preventScroll: true }); openMenu(false) } }}
+        onClick={e => { if (e.detail === 0 && !disabled) { if (phase === 'open') close('pop'); else openMenu(true) } }}
         onKeyDown={e => {
           const n = items.length, cur = active ?? Math.max(0, selected)
           if (phase !== 'open') { if (['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(e.key)) { e.preventDefault(); openMenu(true) } return }
@@ -118,7 +128,7 @@ export default function GlideSelect({
           <div
             id={`${id}-list`} role="listbox" aria-label={ariaLabel} className="glide-select__list" data-live={active !== null ? '' : undefined}
             onPointerOver={e => { if (e.pointerType !== 'touch' && !scrub.current) { const row = e.target.closest('[data-index]'); if (row) setActive(Number(row.dataset.index)) } }}
-            onPointerDown={e => { if (scrub.current) return; try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* ignore */ } scrub.current = { id: e.pointerId, top: e.currentTarget.getBoundingClientRect().top }; instant.current = true; setActive(rowAt(e.clientY)) }}
+            onPointerDown={e => { if (e.button !== 0 || scrub.current) return; try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* ignore */ } scrub.current = { id: e.pointerId, top: e.currentTarget.getBoundingClientRect().top }; instant.current = true; setActive(rowAt(e.clientY)) }}
             onPointerMove={e => { if (scrub.current?.id === e.pointerId) { const i = rowAt(e.clientY); if (i !== active) setActive(i) } }}
             onPointerUp={e => { if (scrub.current?.id === e.pointerId) { const i = rowAt(e.clientY); scrub.current = null; if (i !== null) pick(i, false) } }}
             onPointerCancel={() => { scrub.current = null }} onLostPointerCapture={() => { scrub.current = null }}

@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 import { animate, useMotionValue, useMotionValueEvent, useReducedMotion } from 'motion/react'
+
 const TICK_PATH = 'M5 14L8.5 17.5L19 6.5'
 const clamp01 = v => Math.min(1, Math.max(0, v))
 const zetaOf = b => (b <= 0 ? 1 : -Math.log(b) / Math.sqrt(Math.PI ** 2 + Math.log(b) ** 2))
@@ -26,17 +27,17 @@ export default function SpringCheck({
   const fillRef = useRef(null)
   const tickRef = useRef(null)
 
-  const write = value => {
+  const write = useCallback(value => {
     const held = clamp01(value)
     if (fillRef.current) fillRef.current.style.transform = `scale(${Math.max(value, 0)})`
     if (boxRef.current) boxRef.current.style.transform = `scale(${1 + 0.35 * Math.max(0, value - 1)})`
     if (tickRef.current) tickRef.current.style.strokeDashoffset = 1 - held
-  }
+  }, [])
 
   useMotionValueEvent(t, 'change', write)
   useLayoutEffect(() => {
     write(t.get())
-  })
+  }, [checked, t, write])
 
   useEffect(() => {
     const target = checked ? 1 : 0

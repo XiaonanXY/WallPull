@@ -22,6 +22,8 @@ pub const NO_INTERPOLATION: u32 = 1;
 pub const CLAMP_UVS: u32 = 2;
 /// The images are an animation's frames.
 pub const ANIMATED: u32 = 4;
+/// The payload is an embedded MP4 video stream (`PKGV0023+` `TEXV0005`).
+pub const VIDEO_MP4: u32 = 0x20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -156,7 +158,9 @@ impl Texture {
         // From the third version on, a FreeImage format says when mipmaps are whole image
         // files; the fourth adds whether the texture is a video.
         let file = if version >= 3 { reader.i32()? } else { -1 };
-        if version >= 4 && reader.u32()? != 0 {
+        let video_flag = (flags & VIDEO_MP4) != 0;
+        let video_field = version >= 4 && reader.u32()? != 0;
+        if video_flag || video_field {
             return Err(Error::Format("video textures aren't read yet".into()));
         }
         let mut images = Vec::with_capacity(count);
@@ -300,6 +304,9 @@ fn mip(
                 .map_err(|err| Error::Format(format!("an LZ4 mipmap doesn't unpack: {err}")))?,
         )
     } else {
+        if stored.get(4..8) == Some(b"ftyp") {
+            return Err(Error::Format("video textures aren't read yet".into()));
+        }
         Cow::Borrowed(stored)
     };
     if file != -1 {

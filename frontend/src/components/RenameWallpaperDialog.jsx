@@ -28,6 +28,7 @@ export default function RenameWallpaperDialog({
       const host = hostRef.current
       if (!input || !host) return
       cleanup = attachSmoothCaret(input, host)
+      input.focus({ preventScroll: true })
       const len = input.value.length
       try { input.setSelectionRange(len, len) } catch { /* ignore */ }
       input.dispatchEvent(new Event('wp-caret-sync'))
@@ -56,7 +57,6 @@ export default function RenameWallpaperDialog({
       priority={68}
       variant="compact"
       ariaLabelledBy={titleId}
-      initialFocusRef={inputRef}
       asForm
       onSubmit={e => {
         e.preventDefault()
@@ -65,7 +65,7 @@ export default function RenameWallpaperDialog({
         onSave?.(item.id, trimmed === originalTitle ? '' : trimmed)
         onClose?.()
       }}
-      backdropClassName="z-68 bg-black/52 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-68 bg-black/56 p-4"
       panelClassName="w-full max-w-sm overflow-hidden rounded-[22px] border border-base-300 bg-base-100 p-5 text-base-content shadow-2xl"
     >
       <div className="flex items-center justify-between gap-2">

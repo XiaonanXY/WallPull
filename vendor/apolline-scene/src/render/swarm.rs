@@ -10,10 +10,10 @@ use crate::Error;
 use crate::particles::{Renderer, Sheet, Simulation, System};
 use crate::tex::Frame;
 
-/// Floats per particle: centre x and y, size and turn; colour and alpha; the corners of its
-/// frame and the next in the texture; their top and left sides; how far it is on to the next;
-/// and how many times its width it is tall.
-const FLOATS: usize = 18;
+/// Floats per particle: centre x and y, transformed right vector x and y; colour and alpha;
+/// the corners of its frame and the next in the texture; their top and left sides; how far
+/// it is on to the next; and transformed up vector x and y.
+const FLOATS: usize = 19;
 
 pub(super) const VERTEX: &str = "
 uniform vec3 row0;
@@ -23,17 +23,15 @@ layout(location = 0) in vec4 particle;
 layout(location = 1) in vec4 particle_color;
 layout(location = 2) in vec4 frames;
 layout(location = 3) in vec4 sides;
-layout(location = 4) in vec2 onward;
+layout(location = 4) in vec3 onward;
 out vec2 uv;
 out vec2 next_uv;
 out float blend;
 out vec4 shade;
 void main() {
     vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
-    vec2 offset = (corner - 0.5) * particle.z * vec2(1.0, onward.y);
-    float c = cos(particle.w);
-    float s = sin(particle.w);
-    vec2 at = particle.xy + vec2(c * offset.x - s * offset.y, s * offset.x + c * offset.y);
+    vec2 offset = corner - 0.5;
+    vec2 at = particle.xy + offset.x * particle.zw + offset.y * onward.yz;
     vec3 local = vec3(at / apolline_layer_size - 0.5, 1.0);
     gl_Position = vec4(dot(row0, local), dot(row1, local), 0.0, 1.0);
     vec2 across = vec2(corner.x, 1.0 - corner.y);
@@ -113,7 +111,7 @@ impl Swarm {
             );
             let stride = (FLOATS * 4) as i32;
             for (location, size, offset) in
-                [(0, 4, 0), (1, 4, 16), (2, 4, 32), (3, 4, 48), (4, 2, 64)]
+                [(0, 4, 0), (1, 4, 16), (2, 4, 32), (3, 4, 48), (4, 3, 64)]
             {
                 gl.enable_vertex_attrib_array(location);
                 gl.vertex_attrib_pointer_f32(location, size, glow::FLOAT, false, stride, offset);
@@ -245,26 +243,39 @@ impl Swarm {
             let (at, near) = seen(at, depth, middle, distance);
             let ([now, next], onward) =
                 frames(self.corners.len(), particle.sheet(sheet), sheet, crisp);
-            let width = particle.size * scale[0].abs() * near;
-            let (turn, stretch) = match renderer {
-                Renderer::Sprite => (particle.rotation + angle, self.ratio),
+            let model_vec = |v: [f32; 3]| {
+                let [mx, my, _] = turned(&turn, [v[0] * scale[0], v[1] * scale[1], v[2] * scale[2]]);
+                [mx * near, my * near]
+            };
+            let (right, up) = match renderer {
+                Renderer::Sprite => {
+                    let (sr, cr) = particle.rotation.sin_cos();
+                    let w = particle.size;
+                    let h = w * self.ratio;
+                    (model_vec([cr * w, sr * w, 0.0]), model_vec([-sr * h, cr * h, 0.0]))
+                }
                 Renderer::Trail { length, min, max } => {
-                    let (heading, long) = trail([vx, vy], 0.0, [length, min, max]);
-                    (heading, long * self.ratio)
+                    let (heading, long) = trail([velocity[0], velocity[1]], 0.0, [length, min, max]);
+                    let (sh, ch) = heading.sin_cos();
+                    let w = particle.size;
+                    let h = w * long * self.ratio;
+                    (model_vec([ch * w, sh * w, 0.0]), model_vec([-sh * h, ch * h, 0.0]))
                 }
                 // Its picture runs from end to end, a width past each.
                 Renderer::Rope { .. } => {
                     let (heading, _) = trail([vx, vy], 0.0, [0.0, 0.0, 0.0]);
-                    let reach = vx.hypot(vy) * back * near;
-                    (heading, (reach + width) / width.max(1e-6))
+                    let (sh, ch) = heading.sin_cos();
+                    let width = particle.size * scale[0].abs() * near;
+                    let span = vx.hypot(vy) * back * near + width;
+                    ([ch * width, sh * width], [-sh * span, ch * span])
                 }
             };
             let (now, next) = (self.corners[now], self.corners[next]);
             for value in [
                 at[0],
                 at[1],
-                width,
-                turn,
+                right[0],
+                right[1],
                 particle.color[0],
                 particle.color[1],
                 particle.color[2],
@@ -278,7 +289,8 @@ impl Swarm {
                 self.sides[2],
                 self.sides[3],
                 onward,
-                stretch,
+                up[0],
+                up[1],
             ] {
                 bytes.extend_from_slice(&value.to_ne_bytes());
             }

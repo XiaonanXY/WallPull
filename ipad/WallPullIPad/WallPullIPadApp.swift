@@ -7,6 +7,7 @@ struct WallPullIPadApp: App {
     @StateObject private var vault: LocalVaultStore
     @StateObject private var localSend: LocalSendService
     @StateObject private var musicPlayer: MusicPlayerManager
+    @StateObject private var i18n = WallPullI18n()
 
     init() {
         let store = LocalVaultStore()
@@ -18,6 +19,7 @@ struct WallPullIPadApp: App {
     var body: some Scene {
         WindowGroup {
             VaultGalleryView(vault: vault, localSend: localSend, musicPlayer: musicPlayer)
+                .environmentObject(i18n)
                 .environment(\.colorScheme, vault.appearanceMode.colorScheme ?? systemColorScheme)
                 .tint(vault.accentColor)
                 .preferredColorScheme(vault.statusBarAppearanceMode.colorScheme)
@@ -34,7 +36,6 @@ struct WallPullIPadApp: App {
                         localSend.handleAppDidBecomeActive()
                     } else {
                         ThemeRippleController.shared.cancelAllImmediately()
-                        SpringCardDragController.shared.cancelAllImmediately()
                         vault.flushCatalogSaveNow()
                     }
                 }

@@ -2,15 +2,25 @@ import { startTransition, useCallback, useEffect, useRef, useState } from 'react
 import { APP_INFO, DEFAULT_SETTINGS, MOCK_WALLPAPERS, createRequestId, sameValue } from '../appConfig.js'
 import { resetColorCache } from '../utils/colorSniffer.js'
 import { resetRevealedMedia } from '../utils/mediaRevealState.js'
-import { clearSceneFrameCache } from '../utils/sceneFrameCache.js'
+import {
+  clearDetailVideoPool,
+  clearGalleryVideoPool,
+  releaseVideosForItems,
+  restoreSuspendedVideos,
+  suspendVideosForItems,
+} from '../utils/videoElementPool.js'
+import { pauseGlobalAudio } from './useGlobalAudio.js'
+import { getT } from '../i18n/store.js'
 import {
   clearCompletedTask,
   resetToolboxTask,
   setCloudUpdateState,
+  setFfmpegDownloadState,
   setLibraryStatus,
   setLocalsendProgress,
   setScanProgress,
   setToolboxTask,
+  setUpscalerDownloadProgress,
   showToast,
 } from './useActivityStore.js'
 
@@ -24,39 +34,27 @@ const TASK_KIND_BY_TYPE = {
   'upscaler.run.request': 'upscale',
 }
 
-const MOCK_UPSCALER_STATUS = {
-  toolsDir: 'C:\\Users\\Public\\AppData\\Local\\WallPull\\Tools\\upscaler',
-  vulkanRealcuganReady: false,
-  vulkanUpscaylReady: false,
-  onnxRuntimeReady: false,
-  models: [
-    { id: 'vulkan:realcugan-pro', engine: 'vulkan', name: 'Real-CUGAN Pro', specialty: '二次元 / 动漫线稿', description: 'B 站开源二次元专精模型，线条锐利干净不发油，几秒出图', sizeMb: 44, nativeScale: 2, installed: false, custom: false },
-    { id: 'vulkan:ultrasharp', engine: 'vulkan', name: '4x-UltraSharp', specialty: 'CG / 3D / 极致锐利', description: '社区封神超分模型，游戏 CG 与厚涂细节拉满', sizeMb: 34, nativeScale: 4, installed: false, custom: false },
-    { id: 'vulkan:nomos8k', engine: 'vulkan', name: '4xNomos8kSC', specialty: '真实风景 / 摄影写真', description: '保留树叶、光影与自然纹理，真实照片放大不发塑', sizeMb: 34, nativeScale: 4, installed: false, custom: false },
-    { id: 'onnx:ultrasharp-v2-lite', engine: 'onnx', name: '4x-UltraSharpV2 Lite', specialty: '新代 CG / 极速高清', description: 'RealPLKSR 新代架构，画质远超旧模型且显存占用友好', sizeMb: 30, nativeScale: 4, installed: false, custom: false },
-    { id: 'onnx:animesharp', engine: 'onnx', name: '4x-AnimeSharp', specialty: '二次元厚涂 / 插画', description: '专攻现代高清二次元插画与厚涂光影，细节饱满', sizeMb: 70, nativeScale: 4, installed: false, custom: false },
-    { id: 'onnx:ultrasharp-v2', engine: 'onnx', name: '4x-UltraSharpV2 满血版', specialty: 'DAT2 画质天花板', description: 'Kim2091 最新 DAT2 架构，微细节与纹理重建拉满（较慢）', sizeMb: 51, nativeScale: 4, installed: false, custom: false },
-    { id: 'onnx:nomos2-hq', engine: 'onnx', name: '4xNomos2 HQ', specialty: 'DAT2 写实摄影天花板', description: 'DAT2 架构真实风景/人像旗舰模型，极致自然质感（较慢）', sizeMb: 52, nativeScale: 4, installed: false, custom: false },
-  ],
-}
-
 const INITIAL_META = {
   detectedWorkshopRoots: [],
+  cpuInfo: null,
   gpuAdapters: [],
   activeHardwareAccelerationMode: 'gpu',
   cacheSizeBytes: 0,
   defaultCacheDirectory: '',
   skippedScanEntries: [],
   isMaximized: false,
+  windowHidden: false,
   customCaptionButtons: false,
   appVersion: APP_INFO.version,
   ffmpegStatus: null,
+  bossKeyStatus: null,
   localsendStatus: { enabled: true, alias: 'WallPull PC', port: 53417, localIps: [], peers: [] },
   migrationStatus: null,
 }
 
 const APP_STATE_META_FIELDS = [
   ['detectedWorkshopRoots', 'detectedWorkshopRoots', Array.isArray],
+  ['cpuInfo', 'cpuInfo', v => Boolean(v && typeof v === 'object')],
   ['gpuAdapters', 'gpuAdapters', Array.isArray],
   ['activeHardwareAccelerationMode', 'activeHardwareAccelerationMode', v => typeof v === 'string'],
   ['cacheSizeBytes', 'cacheSizeBytes', v => typeof v === 'number'],
@@ -65,38 +63,40 @@ const APP_STATE_META_FIELDS = [
   ['customCaptionButtons', 'customCaptionButtons', v => typeof v === 'boolean'],
   ['appVersion', 'appVersion', v => typeof v === 'string' && v.trim(), v => v.trim()],
   ['ffmpegStatus', 'ffmpegStatus', Boolean],
+  ['bossKeyStatus', 'bossKeyStatus', Boolean],
 ]
 
-function sameWallpaperItem(a, b) {
-  if (a === b) return true
-  if (!a || !b) return false
-  return (
-    a.id === b.id &&
-    a.workshopId === b.workshopId &&
-    a.title === b.title &&
-    a.type === b.type &&
-    a.originalType === b.originalType &&
-    a.previewUrl === b.previewUrl &&
-    a.mediaUrl === b.mediaUrl &&
-    a.resolution === b.resolution &&
-    a.duration === b.duration &&
-    a.fileSize === b.fileSize &&
-    a.folderSize === b.folderSize &&
-    a.hasAudio === b.hasAudio &&
-    a.isArchivedOffline === b.isArchivedOffline &&
-    a.contentRating === b.contentRating &&
-    a.customizableCount === b.customizableCount &&
-    a.sceneHasLayers === b.sceneHasLayers &&
-    a.sceneLayerCount === b.sceneLayerCount &&
-    a.assetCount === b.assetCount &&
-    a.activeAssetIndex === b.activeAssetIndex &&
-    (a.audioTracks?.length ?? 0) === (b.audioTracks?.length ?? 0) &&
-    (a.tags?.length ?? 0) === (b.tags?.length ?? 0)
-  )
+const SCALAR_ITEM_KEYS = [
+  'id', 'workshopId', 'title', 'type', 'originalType', 'previewUrl', 'cardPreviewUrl', 'previewVideoUrl', 'sceneCardClipUrl', 'mediaUrl',
+  'resolution', 'duration', 'fileSize', 'folderSize', 'hasAudio', 'hasPreview', 'hasSceneLayers',
+  'canRunOriginal', 'isArchivedOffline', 'isVaultOnly', 'isWeLocalProject', 'isSlimmableMp4',
+  'colorBucket', 'subscribedAt', 'contentRating', 'customizableCount', 'assetCount', 'activeAssetIndex',
+]
+const sameStringArray = (x, y) => {
+  const ax = Array.isArray(x) ? x : [], ay = Array.isArray(y) ? y : []
+  return ax.length === ay.length && ax.every((v, i) => v === ay[i])
+}
+const sameAudioTracks = (x, y) => {
+  const ax = Array.isArray(x) ? x : [], ay = Array.isArray(y) ? y : []
+  return ax.length === ay.length && ax.every((t, i) => t?.url === ay[i]?.url && t?.name === ay[i]?.name)
+}
+
+const sameWallpaperItem = (a, b) => a === b || Boolean(a && b
+  && SCALAR_ITEM_KEYS.every(k => a[k] === b[k])
+  && sameStringArray(a.assetUrls, b.assetUrls)
+  && sameStringArray(a.tags, b.tags)
+  && sameAudioTracks(a.audioTracks, b.audioTracks))
+
+function pauseAllDocumentMedia() {
+  pauseGlobalAudio()
+  globalThis.dispatchEvent?.(new CustomEvent('wallpull:pause-all-media'))
+  for (const el of globalThis.document?.querySelectorAll?.('video, audio') ?? []) {
+    try { el.pause() } catch { /* ignore */ }
+  }
 }
 
 /** Applies either a full `items` list or an incremental `{ upserted, removedIds, orderedIds }` diff, preserving object identity for unchanged cards. */
-function applyWallpaperPayload(previous, payload) {
+function applyWallpaperPayload(previous, payload, seedMap = null) {
   if (Array.isArray(payload?.items)) {
     if (!previous.length) return payload.items
     const prevById = new Map(previous.map(it => [it.id, it]))
@@ -110,7 +110,14 @@ function applyWallpaperPayload(previous, payload) {
     return changed ? next : previous
   }
   if (!Array.isArray(payload?.orderedIds)) return previous
-  const byId = new Map(previous.map(it => [it.id, it]))
+  const byId = new Map()
+  if (seedMap && seedMap.size) {
+    for (const [id, it] of seedMap) byId.set(id, it)
+  }
+  for (const it of previous) {
+    const seeded = byId.get(it.id)
+    byId.set(it.id, seeded && !sameWallpaperItem(it, seeded) ? seeded : it)
+  }
   if (Array.isArray(payload.removedIds)) {
     for (const id of payload.removedIds) byId.delete(id)
   }
@@ -124,6 +131,9 @@ function applyWallpaperPayload(previous, payload) {
   for (const id of payload.orderedIds) {
     const found = byId.get(id)
     if (found) next.push(found)
+  }
+  if (next.length === previous.length && next.every((it, idx) => it === previous[idx])) {
+    return previous
   }
   return next
 }
@@ -140,10 +150,12 @@ export default function useNativeBridge({
   setSelectedIds,
   setCurrentPage,
   onHydrateFilters,
-  onUpscaleCompleted,
-  onSceneRecordCompleted,
-  handleProjectPreviewMessage,
-  resetProjectPreviews,
+  onUpscaleCompleted = null,
+  onSceneRecordCompleted = null,
+  handleProjectPreviewMessage = null,
+  resetProjectPreviews = null,
+  onEvictSceneCache = null,
+  onClearSceneCache = null,
 }) {
   const [wallpapers, setWallpapers] = useState([])
   const [settings, setSettings] = useState(DEFAULT_SETTINGS)
@@ -160,29 +172,42 @@ export default function useNativeBridge({
   const [dupState, setDupState] = useState({ open: false, loading: false, result: null, error: '' })
   const [pairingPromptState, setPairingPromptState] = useState(null)
   const [localImportState, setLocalImportState] = useState({ open: false, importing: false, progress: null, items: [], error: '', seq: 0 })
-  const [upscalerState, setUpscalerState] = useState({ status: null, downloading: false, downloadProgress: null, downloadError: '', result: null, error: '' })
+  const [upscalerState, setUpscalerState] = useState({ status: null, downloading: false, downloadProgress: null, downloadError: '', result: null, error: '', savingMode: null, appliedInPlace: false })
   const [sceneRecordResult, setSceneRecordResult] = useState(null)
   const [healthState, setHealthState] = useState({ open: false, loading: false, report: null, error: '' })
 
-  const savedSettingsRef = useRef(savedSettings)
-  savedSettingsRef.current = savedSettings
-  const settingsRef = useRef(settings)
-  settingsRef.current = settings
-  const detailItemRef = useRef(detailItem)
-  detailItemRef.current = detailItem
-  const pairingPromptRef = useRef(pairingPromptState)
-  pairingPromptRef.current = pairingPromptState
-  const callbacksRef = useRef({ onHydrateFilters, onUpscaleCompleted, onSceneRecordCompleted, handleProjectPreviewMessage, setDetailItem, setDetailOriginRect, setSelectedIds, setCurrentPage })
-  callbacksRef.current = { onHydrateFilters, onUpscaleCompleted, onSceneRecordCompleted, handleProjectPreviewMessage, setDetailItem, setDetailOriginRect, setSelectedIds, setCurrentPage }
+  const savedSettingsRef = useRef(savedSettings); savedSettingsRef.current = savedSettings
+  const settingsRef = useRef(settings); settingsRef.current = settings
+  const detailItemRef = useRef(detailItem); detailItemRef.current = detailItem
+  const wallpapersRef = useRef(wallpapers); wallpapersRef.current = wallpapers
+  const pairingPromptRef = useRef(pairingPromptState); pairingPromptRef.current = pairingPromptState
+  const callbacksRef = useRef(null)
+  callbacksRef.current = {
+    onHydrateFilters, onUpscaleCompleted, onSceneRecordCompleted, handleProjectPreviewMessage,
+    resetProjectPreviews, onEvictSceneCache, onClearSceneCache,
+    setDetailItem, setDetailOriginRect, setSelectedIds, setCurrentPage,
+  }
 
   const reqRefs = useRef({
     scan: null, scanInFlight: false, toolbox: null, update: null,
-    weProps: null, studio: null, dup: null, health: null, upscaler: null, settingsSave: null, localImport: null, hydratedFilters: false,
+    weProps: null, studio: null, dup: null, health: null, upscaler: null, upscalerAssetIndex: null, upscalerSave: null,
+    settingsSaveIds: new Set(), latestSettingsSave: null, localImport: null, hydratedFilters: false,
   })
+  const streamedScanMapRef = useRef(new Map())
   const pendingPatchRef = useRef({})
   const patchTimerRef = useRef(null)
   const pendingPreviewsRef = useRef(new Map())
   const previewFlushRafRef = useRef(0)
+  const timersRef = useRef(new Set())
+
+  const scheduleManagedTimeout = useCallback((fn, delayMs) => {
+    const id = globalThis.setTimeout(() => {
+      timersRef.current.delete(id)
+      fn()
+    }, delayMs)
+    timersRef.current.add(id)
+    return id
+  }, [])
 
   const patchMeta = useCallback(patch => setMeta(prev => ({ ...prev, ...patch })), [])
 
@@ -215,7 +240,41 @@ export default function useNativeBridge({
   useEffect(() => () => {
     if (patchTimerRef.current) globalThis.clearTimeout(patchTimerRef.current)
     if (previewFlushRafRef.current) globalThis.cancelAnimationFrame(previewFlushRafRef.current)
+    timersRef.current.forEach(id => globalThis.clearTimeout(id))
+    timersRef.current.clear()
   }, [])
+
+  const collectMediaUrlsForIds = useCallback(rawIds => {
+    const ids = Array.isArray(rawIds) ? rawIds.filter(Boolean) : rawIds ? [rawIds] : []
+    if (!ids.length) return { ids: [], urls: [] }
+    const idSet = new Set(ids)
+    const urls = []
+    for (const w of wallpapersRef.current) {
+      if (w && idSet.has(w.id)) {
+        if (w.mediaUrl) urls.push(w.mediaUrl)
+        if (w.previewVideoUrl) urls.push(w.previewVideoUrl)
+      }
+    }
+    const curDetail = detailItemRef.current
+    if (curDetail && idSet.has(curDetail.id)) {
+      if (curDetail.mediaUrl) urls.push(curDetail.mediaUrl)
+      if (curDetail.previewVideoUrl) urls.push(curDetail.previewVideoUrl)
+    }
+    return { ids, urls }
+  }, [])
+
+  const releaseMediaHandlesForIds = useCallback(rawIds => {
+    const { ids, urls } = collectMediaUrlsForIds(rawIds)
+    if (!ids.length) return
+    releaseVideosForItems({ ids, urls })
+    callbacksRef.current?.onEvictSceneCache?.(ids)
+  }, [collectMediaUrlsForIds])
+
+  const suspendMediaHandlesForIds = useCallback(rawIds => {
+    const { ids, urls } = collectMediaUrlsForIds(rawIds)
+    if (!ids.length) return
+    suspendVideosForItems({ ids, urls })
+  }, [collectMediaUrlsForIds])
 
   const sendNativeMessage = useCallback(
     (type, payload = {}) => {
@@ -226,8 +285,13 @@ export default function useNativeBridge({
         r.weProps = requestId
         setWePropertiesState({ id: payload?.id ?? null, loading: true, properties: [], error: '' })
       } else if (type === 'app.check-update.request') r.update = requestId
-      else if (type === 'settings.update.request') r.settingsSave = requestId
-      else if (type === 'wallpapers.scene-studio.open' || type === 'wallpapers.scene-studio.preview') r.studio = requestId
+      else if (type === 'settings.update.request') {
+        if (r.settingsSaveIds.size >= 64) r.settingsSaveIds.clear()
+        r.settingsSaveIds.add(requestId)
+        r.latestSettingsSave = requestId
+      } else if (type === 'wallpapers.recycle-workshop.request' || type === 'wallpapers.slim-videos.request') {
+        suspendMediaHandlesForIds(payload?.ids)
+      } else if (type === 'wallpapers.scene-studio.open' || type === 'wallpapers.scene-studio.preview') r.studio = requestId
       else if (type === 'wallpapers.duplicates.scan') {
         r.dup = requestId
         setDupState(prev => ({ ...prev, loading: true, error: '' }))
@@ -237,53 +301,57 @@ export default function useNativeBridge({
       } else if (type === 'wallpapers.import-local.drop') {
         r.localImport = requestId
         setLocalImportState(prev => ({ ...prev, importing: true, error: '' }))
-      }
-      else if (type === 'settings.clear-cache.request') {
-        resetRevealedMedia()
-        resetColorCache()
-        clearSceneFrameCache()
-        setWallpapers([])
-        setScanProgress(null)
-        setLoading(true)
-        r.scanInFlight = true
-        r.scan = requestId
       } else if (type === 'wallpapers.health.scan') {
         r.health = requestId
         setHealthState(prev => ({ ...prev, loading: true, error: '' }))
       } else if (type === 'upscaler.download.request') {
         setUpscalerState(prev => ({ ...prev, downloading: true, downloadError: '', downloadProgress: { stage: 'connecting', currentItem: '正在连接下载源…', completedItems: 0, totalItems: 1, downloadedBytes: 0, totalBytes: 0, percent: 2 } }))
+      } else if (type === 'ffmpeg.download.request') {
+        setFfmpegDownloadState({ downloading: true, error: '', progress: { stage: 'connecting', currentItem: '正在连接 FFmpeg 9.0.2 下载源…', downloadedBytes: 0, totalBytes: 0, percent: 2 } })
       } else if (type === 'upscaler.run.request') {
-        r.upscaler = requestId
-        clearCompletedTask('upscale')
-        setUpscalerState(prev => ({ ...prev, error: '', downloadError: '', result: null }))
+        if (!r.toolbox) {
+          r.upscaler = requestId
+          r.upscalerAssetIndex = payload?.assetIndex ?? null
+          clearCompletedTask('upscale')
+          setUpscalerState(prev => ({ ...prev, error: '', downloadError: '', result: null, savingMode: null, appliedInPlace: false }))
+        }
+      } else if (type === 'upscaler.restore-scene.request') {
+        r.upscalerSave = requestId
+        setUpscalerState(prev => ({ ...prev, error: '', savingMode: 'restore', appliedInPlace: false }))
+      } else if (type === 'upscaler.save-result.request' && payload?.mode && payload.mode !== 'open-folder' && payload.mode !== 'save-as') {
+        r.upscalerSave = requestId
+        setUpscalerState(prev => ({ ...prev, error: '', savingMode: payload.mode }))
       } else if (type === 'wallpapers.scene.record-video') {
-        clearCompletedTask('scene-record')
-        setSceneRecordResult(null)
+        if (!r.toolbox) {
+          clearCompletedTask('scene-record')
+          setSceneRecordResult(null)
+        }
       }
-      if (type in TASK_KIND_BY_TYPE) {
+      if (type in TASK_KIND_BY_TYPE && !r.toolbox) {
         r.toolbox = requestId
         const opensPickerFirst =
           type === 'toolbox.packages.unpack' ||
+          type === 'toolbox.migration.execute' ||
           (type === 'wallpapers.scene.record-video' && payload?.destination === 'save-as')
-        if (!opensPickerFirst) {
-          setToolboxTask({
-            busy: true,
-            cancelling: false,
-            progress: {
-              taskKind: TASK_KIND_BY_TYPE[type],
-              message: '正在准备任务…',
-              currentIndex: 0,
-              totalCount: 0,
-              overallPercent: null,
-              cancellable: type !== 'toolbox.migration.execute',
-            },
-          })
-        }
+        setToolboxTask({
+          busy: true,
+          cancelling: false,
+          progress: opensPickerFirst
+            ? null
+            : {
+                taskKind: TASK_KIND_BY_TYPE[type],
+                message: '正在准备任务…',
+                currentIndex: 0,
+                totalCount: 0,
+                overallPercent: null,
+                cancellable: type !== 'toolbox.migration.execute',
+              },
+        })
       }
       globalThis.chrome.webview.postMessage({ version: 1, type, requestId, payload })
       return requestId
     },
-    [isNative],
+    [isNative, suspendMediaHandlesForIds],
   )
 
   const persistSettings = useCallback(
@@ -329,30 +397,25 @@ export default function useNativeBridge({
 
   const requestScan = useCallback(
     (force = false) => {
-      resetProjectPreviews()
-      resetRevealedMedia()
-      if (force) {
-        resetColorCache()
-        clearSceneFrameCache()
-      }
-      setWallpapers([])
+      // Keep existing cards, video elements, and live scene caches mounted during rescan so
+      // clicking "重新扫描" performs a smooth in-place diff instead of blanking/tearing out <video> nodes.
+      streamedScanMapRef.current.clear()
       setErrorMessage(null)
       setScanProgress(null)
-      callbacksRef.current.setCurrentPage(1)
       setLoading(true)
-      setLibraryStatus(force ? '正在强制重新扫描创意工坊…' : '正在解析创意工坊中的原图与原视频…')
+      setLibraryStatus(force ? '正在后台重新扫描创意工坊…' : '正在解析创意工坊中的原图与原视频…')
       const requestId = sendNativeMessage('wallpapers.scan.request', { force: Boolean(force) })
       reqRefs.current.scan = requestId
       reqRefs.current.scanInFlight = Boolean(requestId)
       if (!requestId) {
-        globalThis.setTimeout(() => {
+        scheduleManagedTimeout(() => {
           setWallpapers(MOCK_WALLPAPERS)
           setLoading(false)
           setLibraryStatus('浏览器预览模式')
         }, 250)
       }
     },
-    [resetProjectPreviews, sendNativeMessage],
+    [scheduleManagedTimeout, sendNativeMessage],
   )
 
   useEffect(() => {
@@ -366,7 +429,6 @@ export default function useNativeBridge({
       settingsRef.current = savedSettingsRef.current = demo
       setSettings(demo)
       setSavedSettings(demo)
-      setUpscalerState(prev => ({ ...prev, status: MOCK_UPSCALER_STATUS }))
       setLoading(false)
       setLibraryStatus('浏览器预览模式')
       return undefined
@@ -394,24 +456,35 @@ export default function useNativeBridge({
       }
     }
 
-    const reconcileDetailItem = nextList => {
+    const reconcileDetailItem = (nextList, allowEvict = true) => {
       const cur = detailItemRef.current
       if (!cur) return
       const found = nextList.find(it => it.id === cur.id)
       if (!found) {
-        callbacksRef.current.setDetailOriginRect(null)
-        callbacksRef.current.setDetailItem(null)
+        if (allowEvict) {
+          callbacksRef.current.setDetailOriginRect(null)
+          callbacksRef.current.setDetailItem(null)
+        }
       } else if (found !== cur) {
-        callbacksRef.current.setDetailItem(prev => (prev && prev.id === found.id ? found : prev))
+        callbacksRef.current.setDetailItem(prev =>
+          prev && prev.id === found.id
+            ? (prev.originalTitle ? { ...found, title: prev.title, originalTitle: prev.originalTitle } : found)
+            : prev,
+        )
       }
     }
 
-    const applyLibraryPayload = (payload, resetPage) => {
+    const applyLibraryPayload = (payload, resetPage, seedMap = null) => {
       const validIds = Array.isArray(payload?.orderedIds)
         ? new Set(payload.orderedIds)
         : new Set((payload?.items ?? []).map(e => e.id))
+      const explicitRemoved = Array.isArray(payload?.removedIds) ? payload.removedIds : []
+      const diffRemoved = explicitRemoved.length
+        ? explicitRemoved
+        : wallpapersRef.current.filter(w => w?.id && !validIds.has(w.id)).map(w => w.id)
+      if (diffRemoved.length) releaseMediaHandlesForIds(diffRemoved)
       setWallpapers(prev => {
-        const next = applyWallpaperPayload(prev, payload)
+        const next = applyWallpaperPayload(prev, payload, seedMap)
         reconcileDetailItem(next)
         return next
       })
@@ -459,7 +532,47 @@ export default function useNativeBridge({
           sendNativeMessage('localsend.status.request', {})
           break
         }
+        case 'cache.dir.updated':
+          if (typeof payload?.defaultCacheDirectory === 'string') patchMeta({ defaultCacheDirectory: payload.defaultCacheDirectory })
+          break
         case 'ffmpeg.status': if (payload) patchMeta({ ffmpegStatus: payload }); break
+        case 'ffmpeg.download.progress':
+          setFfmpegDownloadState({ downloading: true, error: '', progress: payload ?? null })
+          break
+        case 'ffmpeg.download.result':
+          if (payload?.status) patchMeta({ ffmpegStatus: payload.status })
+          setFfmpegDownloadState({ downloading: false, progress: null, error: '' })
+          showToast(getT().toastFfmpegReady)
+          break
+        case 'ffmpeg.download.cancelled':
+          setFfmpegDownloadState({ downloading: false, progress: null, error: '' })
+          showToast(payload?.message || getT().toastFfmpegCancel)
+          break
+        case 'ffmpeg.download.error': {
+          const msg = payload?.message || getT().toastFfmpegFail
+          setFfmpegDownloadState({ downloading: false, progress: null, error: msg })
+          showToast(msg, { status: 'error' })
+          break
+        }
+        case 'boss-key.pause-media': pauseAllDocumentMedia(); break
+        case 'boss-key.status':
+          if (payload) {
+            patchMeta({ bossKeyStatus: payload })
+            if (payload.justActivated) {
+              pauseAllDocumentMedia()
+              if (!payload.hiddenWindow && payload.message) showToast(payload.message)
+            } else if (payload.justRestored) {
+              globalThis.dispatchEvent?.(new CustomEvent('wallpull:resume-all-media'))
+              if (!payload.silent && payload.message) showToast(payload.message)
+            }
+          }
+          break
+        case 'window.visibility': {
+          const hidden = Boolean(payload?.hidden)
+          patchMeta({ windowHidden: hidden })
+          if (hidden) pauseAllDocumentMedia()
+          break
+        }
         case 'window.state': if (typeof payload?.maximized === 'boolean') patchMeta({ isMaximized: payload.maximized }); break
         case 'localsend.status': if (payload) patchMeta({ localsendStatus: payload }); break
         case 'toolbox.migration.status': patchMeta({ migrationStatus: payload ?? null }); break
@@ -471,42 +584,89 @@ export default function useNativeBridge({
           if (payload) setUpscalerState(prev => ({ ...prev, status: payload }))
           break
         case 'upscaler.download.progress':
-          setUpscalerState(prev => ({ ...prev, downloading: true, downloadError: '', downloadProgress: payload ?? prev.downloadProgress }))
+          setUpscalerDownloadProgress(payload ?? null)
+          setUpscalerState(prev => (prev.downloading && !prev.downloadError ? prev : { ...prev, downloading: true, downloadError: '' }))
           break
         case 'upscaler.download.result':
+          setUpscalerDownloadProgress(null)
           setUpscalerState(prev => ({ ...prev, downloading: false, downloadProgress: null, downloadError: '', status: payload?.status ?? prev.status }))
-          showToast('AI 超分模型与引擎已下载就绪')
+          showToast(getT().toastModelsReady)
           break
         case 'upscaler.download.cancelled':
+          setUpscalerDownloadProgress(null)
           setUpscalerState(prev => ({ ...prev, downloading: false, downloadProgress: null }))
-          showToast(payload?.message || '已取消模型下载')
+          showToast(payload?.message || getT().toastModelsCancel)
           break
         case 'upscaler.download.error': {
-          const msg = payload?.message || '模型下载失败，请稍后重试'
+          const msg = payload?.message || getT().toastModelsFail
+          setUpscalerDownloadProgress(null)
           setUpscalerState(prev => ({ ...prev, downloading: false, downloadProgress: null, downloadError: msg }))
           showToast(msg, { status: 'error' })
           break
         }
-        case 'upscaler.run.result':
+        case 'settings.cache-clearing':
+          resetRevealedMedia()
+          resetColorCache()
+          callbacksRef.current?.onClearSceneCache?.()
+          clearGalleryVideoPool()
+          clearDetailVideoPool()
+          streamedScanMapRef.current.clear()
+          setWallpapers([])
+          setScanProgress(null)
+          setLoading(true)
+          r.scanInFlight = true
+          if (requestId) r.scan = requestId
+          break
+        case 'upscaler.run.result': {
           if (!requestId || requestId === r.toolbox) { r.toolbox = null; resetToolboxTask() }
           if (!requestId || requestId === r.upscaler) r.upscaler = null
-          setUpscalerState(prev => ({ ...prev, error: '', downloadError: '', runningMeta: null, result: payload ?? null }))
+          const runAssetIdx = r.upscalerAssetIndex ?? null
+          r.upscalerAssetIndex = null
+          const enriched = payload ? { assetIndex: runAssetIdx, ...payload } : null
+          setUpscalerState(prev => ({
+            ...prev,
+            error: '',
+            downloadError: '',
+            runningMeta: null,
+            savingMode: null,
+            appliedInPlace: false,
+            result: payload ? { assetIndex: prev.runningMeta?.assetIndex ?? runAssetIdx, ...payload } : null,
+          }))
           if (callbacksRef.current.onUpscaleCompleted) {
-            callbacksRef.current.onUpscaleCompleted(payload)
+            callbacksRef.current.onUpscaleCompleted(enriched)
           } else {
             showToast(
-              `AI ${payload?.isVideo ? '视频处理' : '超分'}完成：${payload?.width || ''}×${payload?.height || ''}`,
+              `AI ${payload?.isVideo ? '视频处理' : payload?.isScene ? '2D 逐层超分' : '超分'}完成：${payload?.width || ''}×${payload?.height || ''}`,
               { actionLabel: payload?.isVideo ? '查看视频' : '查看对比', actionKind: 'open-upscale-result' },
             )
           }
           break
+        }
         case 'wallpapers.scene.record-video.result':
+          if (!requestId || requestId === r.toolbox) { r.toolbox = null; resetToolboxTask() }
           setSceneRecordResult(payload ?? null)
           callbacksRef.current.onSceneRecordCompleted?.(payload)
           break
         case 'wallpapers.health.result':
           if (r.health && requestId && requestId !== r.health) return
-          setHealthState(prev => ({ ...prev, loading: false, error: '', report: payload ?? null }))
+          setHealthState(prev => {
+            if (!payload) return { ...prev, loading: false, error: '', report: null }
+            const keepDelisted = payload.onlineChecked === false && prev.report?.onlineChecked && Array.isArray(prev.report?.delisted)
+            const liveWsIds = keepDelisted ? new Set(wallpapersRef.current.map(w => w.workshopId)) : null
+            return {
+              ...prev,
+              loading: false,
+              error: '',
+              report: keepDelisted
+                ? {
+                    ...payload,
+                    onlineChecked: true,
+                    onlineNote: prev.report.onlineNote,
+                    delisted: prev.report.delisted.filter(d => !d?.workshopId || liveWsIds.has(d.workshopId)),
+                  }
+                : payload,
+            }
+          })
           break
         case 'wallpapers.import-local.progress':
           setLocalImportState(prev => ({ ...prev, importing: true, error: '', progress: payload ?? null }))
@@ -521,18 +681,36 @@ export default function useNativeBridge({
           if (!requestId || requestId === r.localImport) r.localImport = null
           const imported = Array.isArray(payload?.items) ? payload.items : []
           setLocalImportState(prev => ({ ...prev, importing: false, progress: null, items: imported, error: '', seq: prev.seq + 1 }))
-          if (imported.length === 1) showToast(`已导入壁纸：${imported[0].title}`)
-          else if (imported.length > 1) showToast(`已导入 ${imported.length} 项本地壁纸`)
+          if (imported.length === 1) showToast(getT().toastImportedOne(imported[0].title))
+          else if (imported.length > 1) showToast(getT().toastImportedMany(imported.length))
           break
         }
         case 'settings.value':
-          if (r.settingsSave && requestId && requestId !== r.settingsSave) return
+          if (requestId && r.settingsSaveIds.has(requestId)) {
+            const isLatest = requestId === r.latestSettingsSave
+            r.settingsSaveIds.delete(requestId)
+            if (!isLatest) return
+          }
           mergeIncoming(payload)
           break
         case 'wallpapers.preview-updated':
           if (payload?.id && payload?.previewUrl) {
             pendingPreviewsRef.current.set(payload.id, payload.previewUrl)
             if (!previewFlushRafRef.current) previewFlushRafRef.current = globalThis.requestAnimationFrame(flushPreviews)
+          }
+          break
+        case 'wallpapers.scene-clip-ready':
+          if (payload?.id && payload?.clipUrl) {
+            const { id: clipId, clipUrl } = payload
+            setWallpapers(prev => {
+              let changed = false
+              const next = prev.map(w => {
+                if (w.id !== clipId || w.sceneCardClipUrl === clipUrl) return w
+                changed = true
+                return { ...w, sceneCardClipUrl: clipUrl }
+              })
+              return changed ? next : prev
+            })
           }
           break
         case 'wallpapers.scan.status': {
@@ -544,31 +722,49 @@ export default function useNativeBridge({
         case 'wallpapers.item': {
           const incoming = payload?.items ?? []
           if (incoming.length) {
+            for (const it of incoming) {
+              if (it?.id) streamedScanMapRef.current.set(it.id, it)
+            }
             startTransition(() => {
               setWallpapers(prev => {
+                let changed = false
+                let next
                 if (payload?.prepend) {
                   const ids = new Set(incoming.map(it => it.id))
-                  return [...incoming, ...prev.filter(it => !ids.has(it.id))]
+                  next = [...incoming, ...prev.filter(it => !ids.has(it.id))]
+                  changed = true
+                } else {
+                  const byId = new Map(prev.map(it => [it.id, it]))
+                  for (const it of incoming) {
+                    const old = byId.get(it.id)
+                    if (old && sameWallpaperItem(old, it)) continue
+                    byId.set(it.id, it)
+                    changed = true
+                  }
+                  if (!changed) return prev
+                  next = [...byId.values()]
                 }
-                const byId = new Map(prev.map(it => [it.id, it]))
-                incoming.forEach(it => byId.set(it.id, it))
-                return [...byId.values()]
+                reconcileDetailItem(next, !r.scanInFlight)
+                return next
               })
             })
           }
           break
         }
-        case 'wallpapers.list':
+        case 'wallpapers.list': {
           r.scanInFlight = false
-          applyLibraryPayload(payload, true)
+          const seedSnapshot = streamedScanMapRef.current.size ? new Map(streamedScanMapRef.current) : null
+          streamedScanMapRef.current.clear()
+          applyLibraryPayload(payload, true, seedSnapshot)
           break
+        }
         case 'wallpapers.sync': {
           if (r.scanInFlight) return
           applyLibraryPayload(payload, false)
           const added = Number(payload?.addedCount) || 0
           const removed = Number(payload?.removedCount) || 0
-          if (added > 0) showToast(added === 1 && payload?.firstAddedTitle ? `已自动同步新订阅：${payload.firstAddedTitle}` : `已自动同步 ${added} 个新订阅壁纸`)
-          else if (removed > 0) showToast(`已同步移除 ${removed} 个已退订壁纸`)
+          if (added > 0) showToast(added === 1 && payload?.firstAddedTitle ? getT().toastSyncedOne(payload.firstAddedTitle) : getT().toastSyncedMany(added))
+          else if (removed > 0) showToast(getT().toastRemovedMany(removed))
           break
         }
         case 'localsend.pairing.required':
@@ -585,10 +781,10 @@ export default function useNativeBridge({
           break
         case 'localsend.pair.result':
           if (payload?.ok) {
-            showToast(payload.message || '配对成功')
+            showToast(payload.message || getT().toastPaired)
             const p = pairingPromptRef.current?.pendingAction
             setPairingPromptState(prev => (prev ? { ...prev, submitting: false, verified: true, error: '' } : null))
-            globalThis.setTimeout(() => {
+            scheduleManagedTimeout(() => {
               setPairingPromptState(prev => (prev?.verified ? null : prev))
             }, 1900)
             if (p) {
@@ -605,6 +801,7 @@ export default function useNativeBridge({
           break
         case 'app.toast':
           if (r.update && requestId === r.update) { r.update = null; setCheckingUpdate(false) }
+          if (r.upscalerSave && requestId === r.upscalerSave) { r.upscalerSave = null; setUpscalerState(prev => ({ ...prev, savingMode: null })) }
           if (payload?.message) showToast(payload.message, { status: payload.status || 'done', actionLabel: payload.actionLabel || null, actionUrl: payload.actionUrl || null })
           break
         case 'app.update.info': {
@@ -637,7 +834,16 @@ export default function useNativeBridge({
         }
         case 'wallpapers.action.result': {
           setCropActionSeq(s => s + 1)
+          restoreSuspendedVideos()
           if (r.toolbox && requestId === r.toolbox) { r.toolbox = null; resetToolboxTask() }
+          if (r.upscalerSave && (!requestId || requestId === r.upscalerSave)) {
+            r.upscalerSave = null
+            setUpscalerState(prev => ({
+              ...prev,
+              savingMode: null,
+              appliedInPlace: payload?.restoredScene ? false : payload?.inPlaceScene ? true : prev.appliedInPlace,
+            }))
+          }
           const msg = payload?.message ?? '操作完成'
           setLibraryStatus(msg)
           showToast(msg, { destination: payload?.destination || null })
@@ -653,11 +859,14 @@ export default function useNativeBridge({
           break
         }
         case 'toolbox.idle':
+          restoreSuspendedVideos()
           if (r.toolbox && requestId === r.toolbox) { r.toolbox = null; resetToolboxTask() }
           break
         case 'toolbox.cancelled':
+          restoreSuspendedVideos()
           r.toolbox = null
           r.upscaler = null
+          r.upscalerAssetIndex = null
           resetToolboxTask()
           setUpscalerState(prev => (prev.runningMeta ? { ...prev, runningMeta: null } : prev))
           showToast(payload?.message ?? '任务已安全停止')
@@ -677,6 +886,17 @@ export default function useNativeBridge({
           if (archived.size) {
             setWallpapers(prev => prev.map(w => (archived.has(w.id) ? { ...w, isArchivedOffline: true } : w)))
             callbacksRef.current.setDetailItem(prev => (prev && archived.has(prev.id) ? { ...prev, isArchivedOffline: true } : prev))
+            setHealthState(prev => (
+              prev.report?.delisted?.length
+                ? {
+                    ...prev,
+                    report: {
+                      ...prev.report,
+                      delisted: prev.report.delisted.map(d => (archived.has(d.id) || archived.has(d.workshopId) ? { ...d, isArchived: true } : d)),
+                    },
+                  }
+                : prev
+            ))
           }
           break
         }
@@ -717,9 +937,21 @@ export default function useNativeBridge({
           setDupState(prev => ({ ...prev, loading: false, error: '', result: payload ?? { groups: [], totalReclaimableBytes: 0, scannedCount: 0 } }))
           break
         case 'wallpapers.deleted': {
-          const deletedSet = new Set(payload?.deletedIds ?? [])
+          const deletedIds = payload?.deletedIds ?? []
+          const deletedSet = new Set(deletedIds)
+          if (deletedIds.length) releaseMediaHandlesForIds(deletedIds)
+          restoreSuspendedVideos({ excludeIds: deletedIds })
           setWallpapers(prev => applyWallpaperPayload(prev, payload ?? { items: [] }))
           callbacksRef.current.setSelectedIds(prev => prev.filter(id => !deletedSet.has(id)))
+          if (deletedSet.size > 0) {
+            setDupState(prev => {
+              if (!prev.result?.groups?.length) return prev
+              const nextGroups = prev.result.groups
+                .map(g => ({ ...g, members: (g.members || []).filter(m => !m?.item?.id || !deletedSet.has(m.item.id)) }))
+                .filter(g => g.members.length >= 2)
+              return { ...prev, result: { ...prev.result, groups: nextGroups } }
+            })
+          }
           if (detailItemRef.current && deletedSet.has(detailItemRef.current.id)) {
             callbacksRef.current.setDetailOriginRect(null)
             callbacksRef.current.setDetailItem(null)
@@ -731,6 +963,7 @@ export default function useNativeBridge({
         }
         case 'error': {
           setCropActionSeq(s => s + 1)
+          restoreSuspendedVideos()
           if (r.update && requestId === r.update) { r.update = null; setCheckingUpdate(false) }
           if (r.toolbox && requestId === r.toolbox) { r.toolbox = null; resetToolboxTask() }
           const msg = payload?.message ?? '操作失败'
@@ -743,14 +976,19 @@ export default function useNativeBridge({
           }
           showToast(msg, { status: 'error' })
           const reqId = requestId || null
-          if (!reqId || reqId === r.studio) {
-            if (reqId) r.studio = null
+          if (reqId && r.settingsSaveIds.has(reqId)) {
+            r.settingsSaveIds.delete(reqId)
+            if (r.latestSettingsSave === reqId) r.latestSettingsSave = null
+          }
+          if (reqId && reqId === r.studio) {
+            r.studio = null
             setStudioState(prev => (prev.loading && !prev.manifest ? { open: false, loading: false, rendering: false } : { ...prev, loading: false, rendering: false }))
           }
-          if (!reqId || reqId === r.dup) { if (reqId) r.dup = null; setDupState(prev => ({ ...prev, loading: false, error: msg })) }
-          if (!reqId || reqId === r.health) { if (reqId) r.health = null; setHealthState(prev => ({ ...prev, loading: false, error: msg })) }
-          if (!reqId || reqId === r.upscaler) { if (reqId) r.upscaler = null; setUpscalerState(prev => ({ ...prev, runningMeta: null, error: msg })) }
-          if (!reqId || reqId === r.weProps) { if (reqId) r.weProps = null; setWePropertiesState(prev => ({ ...prev, loading: false, error: msg })) }
+          if (reqId && reqId === r.dup) { r.dup = null; setDupState(prev => ({ ...prev, loading: false, error: msg })) }
+          if (reqId && reqId === r.health) { r.health = null; setHealthState(prev => ({ ...prev, loading: false, error: msg })) }
+          if (reqId && reqId === r.upscaler) { r.upscaler = null; r.upscalerAssetIndex = null; setUpscalerState(prev => ({ ...prev, runningMeta: null, error: msg })) }
+          if (r.upscalerSave && reqId === r.upscalerSave) { r.upscalerSave = null; setUpscalerState(prev => ({ ...prev, savingMode: null, error: msg })) }
+          if (reqId && reqId === r.weProps) { r.weProps = null; setWePropertiesState(prev => ({ ...prev, loading: false, error: msg })) }
           if (reqId && reqId === r.localImport) { r.localImport = null; setLocalImportState(prev => ({ ...prev, importing: false, progress: null, error: msg })) }
           break
         }
@@ -762,7 +1000,7 @@ export default function useNativeBridge({
     sendNativeMessage('app.ready')
     requestScan(false)
     return () => globalThis.chrome.webview.removeEventListener('message', handleNativeMessage)
-  }, [isNative, mergeIncoming, patchMeta, requestScan, sendNativeMessage])
+  }, [isNative, mergeIncoming, patchMeta, releaseMediaHandlesForIds, requestScan, scheduleManagedTimeout, sendNativeMessage])
 
   return {
     wallpapers, settings, setSettings, savedSettings, savedSettingsRef, sparkSizeText, setSparkSizeText,

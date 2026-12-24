@@ -67,4 +67,9 @@ fn combos_macros_unsigned_and_true_or_false_are_numbers_too() {
 fn hex_numbers_are_whole_even_with_an_f_in_them() {
     let source = "void main() {\n int n = 3;\n if (n == 0x1F) { n = 0xAF; }\n uint m = 0xFFu;\n}";
     assert_eq!(converted(source), source);
+
+    let mixed = "uniform float x;\nvoid main() {\n float y = x / 0xFF;\n}";
+    let out = converted(mixed);
+    assert!(out.contains("float y = x / float(0xFF);"), "{out}");
+    assert!(!out.contains("0xFF.0"), "{out}");
 }

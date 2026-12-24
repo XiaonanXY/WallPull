@@ -70,7 +70,7 @@ jobs:
 
   build-ipad:
     name: Build iPadOS Unsigned IPA (15.4+)
-    runs-on: macos-15
+    runs-on: macos-26
     defaults:
       run:
         working-directory: ipad
@@ -79,15 +79,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode 16
+      - name: Select latest Xcode 26/27
         run: |
           ls -d /Applications/Xcode*.app
-          for app in /Applications/Xcode_16.4.app /Applications/Xcode_16.3.app /Applications/Xcode_16.2.app /Applications/Xcode_16.1.app /Applications/Xcode.app; do
-            if [ -d "$app" ]; then
-              sudo xcode-select -s "$app/Contents/Developer"
-              break
-            fi
-          done
+          PICK=$( (ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null || true) | sort -V | tail -n 1 )
+          if [ -n "$PICK" ]; then
+            sudo xcode-select -s "$PICK/Contents/Developer"
+          fi
           xcodebuild -version
 
       - name: Install XcodeGen

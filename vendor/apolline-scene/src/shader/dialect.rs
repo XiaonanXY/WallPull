@@ -1076,7 +1076,9 @@ impl<'a> Pass<'a, '_> {
                     Ty::Int
                 };
                 Node {
-                    literal: ty == Ty::Int,
+                    literal: ty == Ty::Int
+                        && !token.text.starts_with("0x")
+                        && !token.text.starts_with("0X"),
                     ..plain(ty, true)
                 }
             }

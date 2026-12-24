@@ -8,11 +8,14 @@ struct SettingsSheetView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    @EnvironmentObject private var i18n: WallPullI18n
+
+    private final class AnchorBox { weak var view: UIView? }
 
     @State private var isCheckingUpdate = false
     @State private var updatePrompt: (tag: String, url: URL)?
-    @State private var appearanceAnchorView: UIView?
-    @State private var accentAnchorView: UIView?
+    @State private var appearanceAnchor = AnchorBox()
+    @State private var accentAnchor = AnchorBox()
 
     private var isCompact: Bool { hSizeClass == .compact }
 
@@ -20,7 +23,7 @@ struct SettingsSheetView: View {
         let hPad: CGFloat = isCompact ? 16 : 24
         VStack(spacing: 0) {
             HStack {
-                Text("设置").font(.system(size: 22, weight: .bold, design: .rounded))
+                Text(i18n.t.settingsTitle).font(.system(size: 22, weight: .bold, design: .rounded))
                 Spacer()
                 WallPullCircleButton(systemName: "xmark", fill: WallPullPalette.track(colorScheme), action: onClose)
             }
@@ -53,35 +56,35 @@ struct SettingsSheetView: View {
 
     private var sectionsBody: some View {
         let pillFill = WallPullPalette.elevatedPill(colorScheme), hairline = WallPullPalette.hairline(colorScheme)
-        let appearanceBinding = Binding(get: { vault.appearanceMode }, set: { ThemeRippleController.shared.switchAppearance(vault: vault, to: $0, from: appearanceAnchorView) })
-        let accentBinding = Binding(get: { vault.accentHex }, set: { ThemeRippleController.shared.switchAccentHex(vault: vault, to: $0, from: accentAnchorView) })
+        let appearanceBinding = Binding(get: { vault.appearanceMode }, set: { ThemeRippleController.shared.switchAppearance(vault: vault, to: $0, from: appearanceAnchor.view) })
+        let accentBinding = Binding(get: { vault.accentHex }, set: { ThemeRippleController.shared.switchAccentHex(vault: vault, to: $0, from: accentAnchor.view) })
 
         return VStack(spacing: 8) {
-            WallPullSectionCard(title: "外观与画廊", contentPadding: 12, contentSpacing: 8) {
+            WallPullSectionCard(title: i18n.t.appearanceGroup, contentPadding: 12, contentSpacing: 8) {
                 VStack(alignment: .leading, spacing: 8) {
-                    adaptiveRow("外观模式") {
-                        let pill = WallPullSegmentedPill(options: AppearanceMode.allCases, selection: appearanceBinding, label: \.rawValue, height: 32)
-                            .background(UIViewAnchor { if appearanceAnchorView !== $0 { appearanceAnchorView = $0 } })
+                    adaptiveRow(i18n.t.appearanceMode) {
+                        let pill = WallPullSegmentedPill(options: AppearanceMode.allCases, selection: appearanceBinding, label: { i18n.t.appearanceLabels($0) }, height: 32)
+                            .background(UIViewAnchor { appearanceAnchor.view = $0 })
                         if isCompact { ScrollView(.horizontal, showsIndicators: false) { pill } } else { pill }
                     }
-                    adaptiveRow("画廊卡片比例") {
-                        let pill = WallPullSegmentedPill(options: CardAspectMode.allCases, selection: Binding(get: { vault.cardAspectMode }, set: { vault.cardAspectMode = $0 }), label: \.displayTitle, height: 32)
+                    adaptiveRow(i18n.t.cardAspect) {
+                        let pill = WallPullSegmentedPill(options: CardAspectMode.allCases, selection: Binding(get: { vault.cardAspectMode }, set: { vault.cardAspectMode = $0 }), label: { i18n.t.aspectLabels($0) }, height: 32)
                         if isCompact { ScrollView(.horizontal, showsIndicators: false) { pill } } else { pill }
                     }
-                    adaptiveRow("界面主题色") {
+                    adaptiveRow(i18n.t.accentColor) {
                         WallPullColorSwatchRow(selectedHex: accentBinding, palette: AppInfoConstants.themePalette)
-                            .background(UIViewAnchor { if accentAnchorView !== $0 { accentAnchorView = $0 } })
+                            .background(UIViewAnchor { accentAnchor.view = $0 })
                     }
                     Divider()
-                    WallPullSwitchRow(title: "画廊卡片自动静音循环播放视频", isOn: $vault.autoPlayGalleryVideos, accentColor: vault.accentColor)
+                    WallPullSwitchRow(title: i18n.t.autoPlayVideos, isOn: $vault.autoPlayGalleryVideos, accentColor: vault.accentColor)
                     Divider()
-                    WallPullSwitchRow(title: "显示壁纸标题与分辨率", isOn: $vault.showCardCaptions, accentColor: vault.accentColor)
+                    WallPullSwitchRow(title: i18n.t.showCaptions, isOn: $vault.showCardCaptions, accentColor: vault.accentColor)
                 }
             }
 
-            WallPullSectionCard(title: "跨端互联", icon: "dot.radiowaves.left.and.right", contentPadding: 12, contentSpacing: 8) {
+            WallPullSectionCard(title: i18n.t.lanGroup, icon: "dot.radiowaves.left.and.right", contentPadding: 12, contentSpacing: 8) {
                 VStack(alignment: .leading, spacing: 8) {
-                    adaptiveRow("本机显示名称") {
+                    adaptiveRow(i18n.t.deviceAlias) {
                         TextField("WallPull iPad", text: $vault.deviceAlias).submitLabel(.done)
                             .frame(maxWidth: isCompact ? .infinity : 240).padding(.horizontal, 12).padding(.vertical, 7)
                             .wallPullCard(colorScheme, radius: 10, elevated: true)
@@ -89,21 +92,21 @@ struct SettingsSheetView: View {
                     Divider()
                     disconnectedBadgeRow(pillFill: pillFill, hairline: hairline)
                     Divider()
-                    WallPullSwitchRow(title: "收到电脑剪贴板推送时震动提示", isOn: $vault.clipboardHapticEnabled, accentColor: vault.accentColor)
+                    WallPullSwitchRow(title: i18n.t.clipHaptic, isOn: $vault.clipboardHapticEnabled, accentColor: vault.accentColor)
                 }
             }
 
-            WallPullSectionCard(title: "关于与反馈", icon: "info.circle", badge: "WallPull iPad v\(AppInfoConstants.version) · \(AppInfoConstants.license)", contentPadding: 12, contentSpacing: 8) {
+            WallPullSectionCard(title: i18n.t.aboutGroup, icon: "info.circle", badge: "WallPull iPad v\(AppInfoConstants.version) · \(AppInfoConstants.license)", contentPadding: 12, contentSpacing: 8) {
                 adaptiveBar {
-                    Text("作者：\(AppInfoConstants.author)").font(.system(size: 13.5, weight: .semibold))
+                    Text(i18n.t.author(AppInfoConstants.author)).font(.system(size: 13.5, weight: .semibold))
                 } right: {
                     HStack(spacing: 8) {
-                        WallPullPillButton(title: "GitHub 链接", systemImage: "chevron.left.forwardslash.chevron.right", fontSize: 13, fill: pillFill, border: hairline, hPad: 13, vPad: 7) { openURL(AppInfoConstants.repoURL) }
-                        WallPullPillButton(title: "交流反馈", systemImage: "bubble.left.and.bubble.right.fill", fontSize: 13, foreground: .white, fill: vault.accentColor, hPad: 15, vPad: 7) {
+                        WallPullPillButton(title: i18n.t.githubLink, systemImage: "chevron.left.forwardslash.chevron.right", fontSize: 13, fill: pillFill, border: hairline, hPad: 13, vPad: 7) { openURL(AppInfoConstants.repoURL) }
+                        WallPullPillButton(title: i18n.t.feedback, systemImage: "bubble.left.and.bubble.right.fill", fontSize: 13, foreground: .white, fill: vault.accentColor, hPad: 15, vPad: 7) {
                             UIPasteboard.general.string = AppInfoConstants.feedbackGroupNumber; Haptics.notify(.success)
                             vault.showToast("已复制交流群号：\(AppInfoConstants.feedbackGroupNumber)"); openURL(AppInfoConstants.feedbackURL)
                         }
-                        WallPullPillButton(title: isCheckingUpdate ? "检查中…" : "检查更新", systemImage: "arrow.triangle.2.circlepath", fontSize: 13, fill: pillFill, border: hairline, hPad: 13, vPad: 7, isBusy: isCheckingUpdate) {
+                        WallPullPillButton(title: isCheckingUpdate ? i18n.t.checkingUpdate : i18n.t.checkUpdate, systemImage: "arrow.triangle.2.circlepath", fontSize: 13, fill: pillFill, border: hairline, hPad: 13, vPad: 7, isBusy: isCheckingUpdate) {
                             guard !isCheckingUpdate else { return }
                             isCheckingUpdate = true
                             Task {

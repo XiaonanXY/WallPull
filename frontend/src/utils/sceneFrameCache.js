@@ -5,6 +5,15 @@ const lastFrameCache = new Map()
 const posterUrlCache = new Map()
 let scratchCanvas = null
 let tempSourceCanvas = null
+let workerCacheSync = null
+
+export function setSceneWorkerCacheSync(fn) {
+  workerCacheSync = fn
+}
+
+function closeEntryBitmap(entry) {
+  if (entry?.bitmap) try { entry.bitmap.close?.() } catch { /* ignore */ }
+}
 
 function getScratchCanvas(w, h) {
   if (typeof document === 'undefined') return null
@@ -23,21 +32,31 @@ function getTempSourceCanvas(w, h) {
 }
 
 function putCachedEntry(id, entry) {
-  if (lastFrameCache.has(id)) lastFrameCache.delete(id)
+  const prev = lastFrameCache.get(id)
+  if (prev && prev.bitmap !== entry.bitmap) closeEntryBitmap(prev)
+  lastFrameCache.delete(id)
   lastFrameCache.set(id, entry)
   if (lastFrameCache.size > MAX_CACHED_FRAMES) {
     const oldest = lastFrameCache.keys().next().value
     if (oldest !== undefined) {
+      closeEntryBitmap(lastFrameCache.get(oldest))
       lastFrameCache.delete(oldest)
       posterUrlCache.delete(oldest)
     }
   }
 }
 
-/** Zero-GPU-readback snapshot directly from an already-decoded RGBA frame in JS memory (bounded to <=960px edge). */
+export function rememberSceneFrameBitmap(id, bitmap, width, height) {
+  if (!id || !bitmap || width <= 0 || height <= 0 || Math.max(width, height) > 960) {
+    try { bitmap?.close?.() } catch { /* ignore */ }
+    return
+  }
+  putCachedEntry(id, { width, height, bitmap, rgba: null, at: performance.now() })
+}
+
 export function rememberSceneFrameRaw(id, frame) {
   if (!id || !frame || frame.width <= 0 || frame.height <= 0 || !frame.rgba || Math.max(frame.width, frame.height) > 960) return
-  putCachedEntry(id, { width: frame.width, height: frame.height, rgba: frame.rgba, at: performance.now() })
+  putCachedEntry(id, { width: frame.width, height: frame.height, rgba: frame.rgba, bitmap: null, at: performance.now() })
 }
 
 export function getCachedSceneFrame(id) {
@@ -62,7 +81,9 @@ export function getCachedScenePosterUrl(id) {
     const offscreen = getScratchCanvas(outW, outH)
     const ctx = offscreen?.getContext('2d', { alpha: false })
     if (!ctx) return cached?.url ?? ''
-    if (outW === frame.width && outH === frame.height) {
+    if (frame.bitmap) {
+      ctx.drawImage(frame.bitmap, 0, 0, outW, outH)
+    } else if (outW === frame.width && outH === frame.height) {
       ctx.putImageData(new ImageData(frame.rgba, frame.width, frame.height), 0, 0)
     } else {
       const srcCanvas = getTempSourceCanvas(frame.width, frame.height)
@@ -79,7 +100,20 @@ export function getCachedScenePosterUrl(id) {
   }
 }
 
+export function evictSceneFrameCache(ids) {
+  if (!ids) return
+  const list = [...ids]
+  for (const id of list) {
+    closeEntryBitmap(lastFrameCache.get(id))
+    lastFrameCache.delete(id)
+    posterUrlCache.delete(id)
+  }
+  workerCacheSync?.({ type: 'evictCache', ids: list })
+}
+
 export function clearSceneFrameCache() {
+  for (const entry of lastFrameCache.values()) closeEntryBitmap(entry)
   lastFrameCache.clear()
   posterUrlCache.clear()
+  workerCacheSync?.({ type: 'clearCache' })
 }

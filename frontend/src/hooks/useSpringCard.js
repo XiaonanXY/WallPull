@@ -4,6 +4,7 @@
  */
 import { useEffect } from 'react'
 import { clamp } from '../appConfig.js'
+import { isThemeRippleActive, syncThemeRippleSpringSlots } from '../utils/themeTransition.js'
 
 const LONG_PRESS_MS = 160
 const INTERACTIVE_SELECTOR = 'button, input, a, .fusion-select-wrap, .fusion-fav-wrap'
@@ -55,6 +56,7 @@ function resetCardVisuals(card) {
   if (card.shadowEl) { card.shadowEl.style.opacity = '0'; card.shadowEl.style.transform = 'translate3d(0px, 0px, 0px)' }
   if (card.badgesEl) card.badgesEl.style.transform = 'translate3d(0px, 0px, 0px)'
   card.slotEl?.classList.remove('is-spring-active', 'is-spring-dragging-slot')
+  if (isThemeRippleActive()) syncThemeRippleSpringSlots()
 }
 
 function updateCardBounds(ctrl, card) {
@@ -76,7 +78,7 @@ function updateCardBounds(ctrl, card) {
 }
 
 function getEffectiveBounds(card) {
-  const t = card.mode === 'SLING_FLY' || card.mode === 'SLING_PAUSE'
+  const t = card.mode === 'SLING_FLY' || card.mode === 'SLING_PAUSE' || (card.mode === 'RETURNING' && card.dragMode === 'slingshot')
   return {
     minX: t && card.railLeftActive ? card.tableMinX : card.winMinX,
     maxX: t && card.railRightActive ? card.tableMaxX : card.winMaxX,
@@ -112,6 +114,7 @@ function promoteStationaryCard(ctrl, entry) {
   updateCardBounds(ctrl, card)
   card.slotEl.classList.add('is-spring-active')
   ctrl.cards.set(card.moverEl, card); ctrl.tableCards.delete(card.moverEl)
+  if (isThemeRippleActive()) syncThemeRippleSpringSlots()
   return card
 }
 
@@ -163,6 +166,7 @@ function activateDraggedCard(ctrl, card, rawX, rawY, pointerId) {
   if (pointerId != null) try { card.moverEl.setPointerCapture(pointerId) } catch { /* ignore */ }
   ctrl.draggingCard = card
   syncSpringDataset(ctrl); ensureLoop(ctrl)
+  if (isThemeRippleActive()) syncThemeRippleSpringSlots()
 }
 
 function startNewDrag(ctrl, els, grabX, grabY, curX, curY, pointerId) {
@@ -194,7 +198,7 @@ function clampCardToActiveRails(card, bounce = true) {
   else if (card.x > b.maxX) { card.x = b.maxX; if (card.vx > 0) card.vx = -Math.abs(card.vx) * rest }
   if (card.y < b.minY) { card.y = b.minY; if (card.vy < 0) card.vy = Math.abs(card.vy) * rest }
   else if (card.y > b.maxY) { card.y = b.maxY; if (card.vy > 0) card.vy = -Math.abs(card.vy) * rest }
-  if (card.mode === 'SLING_FLY' || card.mode === 'SLING_PAUSE') {
+  if (card.mode === 'SLING_FLY' || card.mode === 'SLING_PAUSE' || (card.mode === 'RETURNING' && card.dragMode === 'slingshot')) {
     if (!card.railLeftActive && card.x >= card.tableMinX) card.railLeftActive = true
     if (!card.railRightActive && card.x <= card.tableMaxX) card.railRightActive = true
     if (!card.railTopActive && card.y >= card.tableMinY) card.railTopActive = true
@@ -308,7 +312,7 @@ function stepCardSubstep(card, dt) {
     card.vx += (-sk * card.x - sc * card.vx) * dt; card.vy += (-sk * card.y - sc * card.vy) * dt
     card.x += card.vx * dt; card.y += card.vy * dt
     if (card.dragMode === 'slingshot') clampCardToActiveRails(card, false)
-    if (Math.hypot(card.x, card.y) < 0.35 && Math.hypot(card.vx, card.vy) < 2.5 && card.lift < 0.04) {
+    if (Math.hypot(card.x, card.y) < 1.2 && Math.hypot(card.vx, card.vy) < 12 && card.lift < 0.08) {
       card.x = card.y = card.vx = card.vy = card.lift = card.liftVel = card.ix = card.iy = card.ivx = card.ivy = 0
       card.mode = 'IDLE'; return
     }

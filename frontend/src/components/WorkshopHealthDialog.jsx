@@ -4,6 +4,7 @@ import {
   Trash, Vault, WarningCircle, X,
 } from '@phosphor-icons/react'
 import { formatBytes } from '../appConfig.js'
+import { useToolboxTask } from '../hooks/useActivityStore.js'
 import HoldToConfirmButton from './ui/HoldToConfirmButton.jsx'
 import ModalShell from './ui/ModalShell.jsx'
 
@@ -21,6 +22,8 @@ export default function WorkshopHealthDialog({
   onClose,
 }) {
   const titleId = useId()
+  const { busy: taskBusy } = useToolboxTask()
+  const isBusy = busy || taskBusy
   const [selectedDirs, setSelectedDirs] = useState([])
 
   const zombies = useMemo(() => report?.zombies ?? [], [report?.zombies])
@@ -47,9 +50,9 @@ export default function WorkshopHealthDialog({
       open={open}
       onClose={onClose}
       priority={60}
-      variant="wide"
+      variant="large"
       ariaLabelledBy={titleId}
-      backdropClassName="z-60 bg-black/55 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-60 bg-black/58 p-4"
       panelClassName="flex max-h-[85vh] w-full max-w-[780px] flex-col overflow-hidden rounded-[24px] border border-base-300 bg-base-100 text-base-content shadow-2xl"
     >
       <div className="flex shrink-0 items-center justify-between gap-3 border-b border-base-300/75 px-6 py-4">
@@ -58,7 +61,7 @@ export default function WorkshopHealthDialog({
             <ShieldWarning size={18} weight="fill" />
           </span>
           <div>
-            <h2 id={titleId} className="text-base font-semibold tracking-tight">Steam 工坊体检与绝版保护</h2>
+            <h2 id={titleId} className="text-base font-semibold">Steam 工坊体检与绝版保护</h2>
             <p className="text-xs text-base-content/64">清理 Steam 退订残留僵尸目录，核验已被作者删库的绝版壁纸</p>
           </div>
         </div>
@@ -93,14 +96,13 @@ export default function WorkshopHealthDialog({
           </div>
         ) : (
           <>
-            {/* Section 1: Zombie Folders */}
             <section className="space-y-3 rounded-2xl border border-base-300/80 bg-base-200/40 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Trash size={16} weight="fill" className="text-error" />
                   <h3 className="text-sm font-semibold">Steam 退订僵尸残留</h3>
                   <span className="rounded-full bg-base-300/70 px-2 py-0.5 tabular-nums text-[11px] font-medium text-base-content/75">
-                    {zombies.length} 个目录 · {formatBytes(report?.zombieTotalBytes || 0)}
+                    {zombies.length} 个目录 · {report?.zombieTotalBytes > 0 ? formatBytes(report.zombieTotalBytes) : '0 B'}
                   </span>
                 </div>
                 {zombies.length > 0 ? (
@@ -115,7 +117,7 @@ export default function WorkshopHealthDialog({
               </div>
 
               {!report?.acfFound ? (
-                <p className="text-xs text-base-content/65">未检测到 `appworkshop_431960.acf` 订阅清单，暂无法识别 Steam 残留目录。</p>
+                <p className="text-xs text-base-content/65">未找到 Steam 订阅记录，暂时无法检测残留目录。</p>
               ) : zombies.length === 0 ? (
                 <div className="flex items-center gap-2 rounded-xl bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
                   <ShieldCheck size={15} weight="fill" />
@@ -171,7 +173,6 @@ export default function WorkshopHealthDialog({
               )}
             </section>
 
-            {/* Section 2: Delisted / Rare Wallpaper Protection Radar */}
             <section className="space-y-3 rounded-2xl border border-base-300/80 bg-base-200/40 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -186,7 +187,7 @@ export default function WorkshopHealthDialog({
                 {unarchivedDelisted.length > 0 ? (
                   <button
                     type="button"
-                    disabled={!isNative || busy}
+                    disabled={!isNative || isBusy}
                     onClick={() => onArchiveDelisted?.(unarchivedDelisted.map(d => d.id))}
                     className="btn btn-primary btn-xs h-7 gap-1 rounded-full px-3 text-xs"
                   >
@@ -214,7 +215,7 @@ export default function WorkshopHealthDialog({
                         ) : (
                           <button
                             type="button"
-                            disabled={!isNative || busy}
+                            disabled={!isNative || isBusy}
                             onClick={() => onArchiveDelisted?.([item.id])}
                             className="btn btn-xs btn-primary h-6 rounded-full px-2.5 text-[10.5px]"
                           >

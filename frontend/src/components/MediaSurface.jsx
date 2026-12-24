@@ -3,9 +3,10 @@ import { useIsPresent } from 'motion/react'
 import { Camera, Pause, Play, SpeakerHigh, SpeakerLow, SpeakerSlash } from '@phosphor-icons/react'
 import useVideoPlaybackBudget from '../hooks/useVideoPlaybackBudget.js'
 import SceneLiveSurface from './SceneLiveSurface.jsx'
-import { clamp, formatClock, parseResolutionRatio } from '../appConfig.js'
+import { clamp, corsMode, formatClock, parseResolutionRatio } from '../appConfig.js'
 import {
   getSavedVideoTime,
+  isImageDecodedWarm,
   isLegacySquarePreviewUrl,
   isMediaRevealed,
   markMediaRevealed,
@@ -17,9 +18,10 @@ import {
   releaseDetailVideo,
   releaseGalleryVideo,
 } from '../utils/videoElementPool.js'
+
 const SPEED_OPTIONS = [1, 1.5, 2, 0.5]
-const PLAY_BASE_MS = 140
-const PLAY_STAGGER_MS = 38
+const PLAY_BASE_MS = 16
+const PLAY_STAGGER_MS = 14
 let nextGalleryVideoPlayAt = 0
 
 function scheduleGalleryVideoPlayDelay() {
@@ -42,6 +44,7 @@ function cancelGalleryVideoPlaySchedule(scheduledEnd) {
 function makeDragSliderHandlers(active, setActive, onPoint, bumpHud) {
   return {
     onPointerDown: e => {
+      if (e.button !== 0) return
       e.stopPropagation(); e.preventDefault()
       setActive(true); bumpHud()
       try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* ignore */ }
@@ -64,17 +67,20 @@ export default function MediaSurface({
   className = '',
   fit = 'cover',
   interactive = false,
+  defaultMuted = false,
   paused = false,
   resumeSavedTime = true,
   overrideImageSrc = '',
   livePreviewEnabled = false,
+  ffmpegAvailable = false,
+  liveOpenDelayMs = 0,
   liveRevision = 0,
   liveScene = null,
-  liveCanvasRef = null,
   onLiveSceneState = null,
   videoElementRef = null,
   onIntrinsicSize = null,
   onCaptureFrame = null,
+  targetSize = null,
 }) {
   const surfaceRootRef = useRef(null)
   const poolHostRef = useRef(null)
@@ -83,6 +89,12 @@ export default function MediaSurface({
   const videoRef = useRef(null)
   const imgRef = useRef(null)
   const scrubberRef = useRef(null)
+  const scrubberWrapRef = useRef(null)
+  const fillBarRef = useRef(null)
+  const thumbDotRef = useRef(null)
+  const clockCurRef = useRef(null)
+  const curTimeRef = useRef(0)
+  const lastSecRef = useRef(0)
   const volGroupRef = useRef(null)
   const volTrackRef = useRef(null)
   const lastNonZeroVolRef = useRef(1)
@@ -91,19 +103,52 @@ export default function MediaSurface({
   const onIntrinsicSizeRef = useRef(onIntrinsicSize)
   onIntrinsicSizeRef.current = onIntrinsicSize
 
-  const [liveStatus, setLiveStatus] = useState('idle')
+  const [_liveStatus, setLiveStatus] = useState('idle')
   const [imgFallbackActive, setImgFallbackActive] = useState(false)
   const isPresent = useIsPresent()
   const validPreviewUrl = item.previewUrl && !isLegacySquarePreviewUrl(item.previewUrl) ? item.previewUrl : ''
+  const validCardPreviewUrl = item.cardPreviewUrl && !isLegacySquarePreviewUrl(item.cardPreviewUrl) ? item.cardPreviewUrl : ''
   const validPreviewVideoUrl = item.previewVideoUrl && !isLegacySquarePreviewUrl(item.previewVideoUrl) ? item.previewVideoUrl : ''
-  const liveEligible = Boolean(livePreviewEnabled && liveScene && item.originalType === 'scene' && item.canRunOriginal && item.type !== 'video')
-  const preferLivePosterInDetail = liveEligible && Boolean(item.hasSceneLayers) && liveStatus !== 'static' && liveStatus !== 'error' && Boolean(validPreviewUrl)
-  const primaryImageSrc = overrideImageSrc || (interactive ? (preferLivePosterInDetail ? validPreviewUrl : item.mediaUrl || validPreviewUrl) : validPreviewUrl || item.mediaUrl)
+  const isSceneCard = !interactive && item.originalType === 'scene' && item.canRunOriginal && item.type !== 'video'
+  const sceneClipUrl = isSceneCard ? (item.sceneCardClipUrl || '') : ''
+  const isSceneCardClip = Boolean(sceneClipUrl && livePreviewEnabled)
+  const isVideoRender = item.type === 'video' || isSceneCardClip
+  const liveEligible = Boolean(
+    livePreviewEnabled && liveScene && item.originalType === 'scene' && item.canRunOriginal && item.type !== 'video'
+    && (interactive || (!sceneClipUrl && !ffmpegAvailable))
+  )
+  // Never fall back to raw unpacked scene.pkg sprite atlases/displacement textures when live GL is off;
+  // always show the composed cover (-v4.jpg poster or Workshop preview.jpg) for 2D scene wallpapers.
+  const isSceneItem = item.originalType === 'scene' && item.type !== 'video'
+  const hasMatchedLivePoster = Boolean(validPreviewUrl && /-v[234]\.jpg(?:[?#]|$)/i.test(validPreviewUrl))
+  const preferPreviewInDetail = Boolean(isSceneItem && validPreviewUrl && (!liveEligible || hasMatchedLivePoster))
+  const primaryImageSrc = overrideImageSrc || (interactive ? (preferPreviewInDetail ? validPreviewUrl : item.mediaUrl || validPreviewUrl) : validCardPreviewUrl || validPreviewUrl || item.mediaUrl)
   const imageSrc = imgFallbackActive && item.mediaUrl && primaryImageSrc !== item.mediaUrl ? item.mediaUrl : primaryImageSrc
-  const videoSrc = interactive ? item.mediaUrl : validPreviewVideoUrl || item.mediaUrl
-  const revealKey = `${item.id}:${item.type === 'video' ? videoSrc : imageSrc}`
+  const videoSrc = interactive ? item.mediaUrl : (isSceneCardClip ? sceneClipUrl : (validPreviewVideoUrl || item.mediaUrl))
+  const revealKey = `${item.id}:${isVideoRender ? videoSrc : imageSrc}`
   const [ready, setReady] = useState(() => interactive || isMediaRevealed(revealKey))
-  const [fullLoaded, setFullLoaded] = useState(false)
+  const [videoFrameReady, setVideoFrameReady] = useState(false)
+  const [fullLoaded, setFullLoaded] = useState(() => isMediaRevealed(revealKey) || isImageDecodedWarm(imageSrc))
+  const needsOffThreadDecode = Boolean(
+    interactive && item.type !== 'video' && imageSrc && validPreviewUrl && imageSrc !== validPreviewUrl && !isMediaRevealed(revealKey) && !isImageDecodedWarm(imageSrc),
+  )
+  const [decodedSrc, setDecodedSrc] = useState('')
+  const displayImageSrc = needsOffThreadDecode && decodedSrc !== imageSrc ? validPreviewUrl : imageSrc
+
+  useEffect(() => {
+    if (!needsOffThreadDecode || decodedSrc === imageSrc) return undefined
+    let cancelled = false
+    const pre = new Image()
+    const cm = corsMode(imageSrc)
+    if (cm) pre.crossOrigin = cm
+    pre.decoding = 'async'
+    const commit = () => { if (!cancelled) setDecodedSrc(imageSrc) }
+    pre.onload = commit
+    pre.onerror = commit
+    pre.src = imageSrc
+    if (typeof pre.decode === 'function') pre.decode().then(commit, commit)
+    return () => { cancelled = true }
+  }, [decodedSrc, imageSrc, needsOffThreadDecode])
 
   useEffect(() => { setLiveStatus('idle'); setImgFallbackActive(false) }, [item.id, validPreviewUrl])
 
@@ -115,7 +160,23 @@ export default function MediaSurface({
   const [isPlaying, setIsPlaying] = useState(!paused)
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
-  const [isMuted, setIsMuted] = useState(() => !interactive)
+  const durationRef = useRef(0)
+  durationRef.current = duration
+
+  const paintScrubberDom = useCallback((t, dur = durationRef.current) => {
+    curTimeRef.current = t
+    const pct = `${(dur > 0 ? clamp(t / dur, 0, 1) * 100 : 0).toFixed(2)}%`
+    if (fillBarRef.current) fillBarRef.current.style.width = pct
+    if (thumbDotRef.current) thumbDotRef.current.style.left = pct
+    if (clockCurRef.current) clockCurRef.current.textContent = formatClock(t)
+    if (scrubberWrapRef.current) scrubberWrapRef.current.setAttribute('aria-valuenow', String(Math.round(t)))
+    const sec = Math.floor(t)
+    if (sec !== lastSecRef.current) {
+      lastSecRef.current = sec
+      setCurrentTime(t)
+    }
+  }, [])
+  const [isMuted, setIsMuted] = useState(() => !interactive || defaultMuted)
   const [volume, setVolume] = useState(1)
   const [playbackRate, setPlaybackRate] = useState(1)
   const [isScrubbing, setIsScrubbing] = useState(false)
@@ -128,7 +189,7 @@ export default function MediaSurface({
   const mayPlay = useVideoPlaybackBudget(
     surfaceRootRef,
     interactive ? 100 : priority,
-    !paused && isPresent && (liveEligible || item.type === 'video') ? item.id : '',
+    !paused && isPresent && (liveEligible || isVideoRender) ? item.id : '',
     liveEligible && !interactive,
   )
 
@@ -147,31 +208,48 @@ export default function MediaSurface({
   useEffect(() => {
     if (!interactive || item.type !== 'video') return
     lastNonZeroVolRef.current = 1
-    setIsMuted(false); setVolume(1); setVolHovered(false); setIsDraggingVol(false)
-    setPlaybackRate(1); setCurrentTime(0); setDuration(0); setHudVisible(true)
+    setIsMuted(Boolean(defaultMuted)); setVolume(1); setVolHovered(false); setIsDraggingVol(false)
+    setPlaybackRate(1)
+    const v = videoRef.current
+    const dur = Number.isFinite(v?.duration) && v.duration > 0 ? v.duration : 0
+    const cur = Number.isFinite(v?.currentTime) ? v.currentTime : 0
+    curTimeRef.current = cur; lastSecRef.current = Math.floor(cur)
+    setCurrentTime(cur); setDuration(dur); paintScrubberDom(cur, dur); setHudVisible(true)
     clearHideHudTimer()
     hideHudTimerRef.current = globalThis.setTimeout(() => setHudVisible(false), 2600)
-  }, [clearHideHudTimer, interactive, item.id, item.type, videoSrc])
+  }, [clearHideHudTimer, defaultMuted, interactive, item.id, item.type, paintScrubberDom, videoSrc])
 
-  useEffect(() => { setFullLoaded(false) }, [imageSrc])
+  const prevDisplaySrcRef = useRef(displayImageSrc)
+  useEffect(() => {
+    if (prevDisplaySrcRef.current === displayImageSrc) return
+    prevDisplaySrcRef.current = displayImageSrc
+    setFullLoaded(isMediaRevealed(revealKey) || isImageDecodedWarm(displayImageSrc))
+  }, [displayImageSrc, revealKey])
 
   useEffect(() => {
     const img = imgRef.current
     if (img && img.complete && img.naturalWidth > 0) {
-      if (img.naturalHeight > 0) onIntrinsicSizeRef.current?.({ width: img.naturalWidth, height: img.naturalHeight })
-      setFullLoaded(true)
-      if (!ready) { markMediaRevealed(revealKey); setReady(true) }
+      if (img.naturalHeight > 0 && displayImageSrc === imageSrc) onIntrinsicSizeRef.current?.({ width: img.naturalWidth, height: img.naturalHeight })
+      if (displayImageSrc === imageSrc) setFullLoaded(true)
+      if (!ready) { if (displayImageSrc === imageSrc) markMediaRevealed(revealKey); setReady(true) }
     }
-  }, [imageSrc, ready, revealKey])
+  }, [displayImageSrc, imageSrc, ready, revealKey])
 
-  const markReady = () => { markMediaRevealed(revealKey); if (!ready) setReady(true) }
-  const showPlaceholder = interactive && item.type !== 'video' && !fullLoaded && Boolean(validPreviewUrl) && validPreviewUrl !== imageSrc
+  const markReady = () => { if (displayImageSrc === imageSrc) markMediaRevealed(revealKey); if (!ready) setReady(true) }
+  const showPlaceholder = interactive && item.type !== 'video' && !fullLoaded && Boolean(validPreviewUrl) && validPreviewUrl !== displayImageSrc
 
   const tryRestoreSavedTime = useCallback(
     video => {
       if (!resumeSavedTime) { restoredRef.current = true; return true }
       const saved = getSavedVideoTime(item.id)
-      if (saved <= 0.18) { restoredRef.current = true; return true }
+      if (saved <= 0.18) {
+        if (video.readyState >= 1 && video.currentTime > 0.25) {
+          try { video.currentTime = 0 } catch { return false }
+        }
+        const ok = !Number.isFinite(video.currentTime) || video.currentTime <= 0.45
+        if (ok) restoredRef.current = true
+        return ok
+      }
       if (!Number.isFinite(video.duration) || video.duration <= 0) return false
       const target = saved % video.duration
       if (Math.abs(video.currentTime - target) <= 0.25) { restoredRef.current = true; return true }
@@ -185,7 +263,6 @@ export default function MediaSurface({
     [item.id, resumeSavedTime],
   )
 
-  // Pooled warm <video> for gallery cards (!interactive) — keyed ONLY on video source so poster/title updates never pause or rewind playback.
   const latestPosterRef = useRef(validPreviewUrl)
   const latestFitRef = useRef(fit)
   const latestTitleRef = useRef(item.title)
@@ -195,9 +272,9 @@ export default function MediaSurface({
   useEffect(() => { if (videoRef.current) videoRef.current.style.objectFit = fit }, [fit])
 
   useLayoutEffect(() => {
-    if (interactive || item.type !== 'video' || !videoSrc || !poolHostRef.current) return undefined
+    if (interactive || !isVideoRender || !videoSrc || !poolHostRef.current) return undefined
     const poolKey = `${item.id}:${videoSrc}`
-    const { entry, wasWarm } = acquireGalleryVideo({ key: poolKey, itemId: item.id, src: videoSrc, poster: latestPosterRef.current, fit: latestFitRef.current, title: latestTitleRef.current })
+    const { entry, wasWarm, ownerToken } = acquireGalleryVideo({ key: poolKey, itemId: item.id, src: videoSrc, poster: latestPosterRef.current, fit: latestFitRef.current, title: latestTitleRef.current })
     poolEntryRef.current = entry
     videoRef.current = entry.video
     restoredRef.current = entry.restored
@@ -219,23 +296,31 @@ export default function MediaSurface({
     pairs.forEach(([ev, fn]) => entry.video.addEventListener(ev, fn))
     return () => {
       pairs.forEach(([ev, fn]) => entry.video.removeEventListener(ev, fn))
-      releaseGalleryVideo(poolKey)
+      releaseGalleryVideo(poolKey, ownerToken)
       poolEntryRef.current = null
       if (videoRef.current === entry.video) videoRef.current = null
     }
-  }, [interactive, item.id, item.type, revealKey, tryRestoreSavedTime, videoSrc])
+  }, [interactive, isVideoRender, item.id, revealKey, tryRestoreSavedTime, videoSrc])
 
-  // Prewarmed interactive detail dialog <video>
   const togglePlayPauseRef = useRef(null)
   const isScrubbingRef = useRef(isScrubbing)
   isScrubbingRef.current = isScrubbing
+  const pausedRef = useRef(paused)
+  pausedRef.current = paused
 
   useLayoutEffect(() => {
-    if (!interactive || item.type !== 'video' || !videoSrc || !detailHostRef.current) return undefined
-    const { entry, wasWarm } = acquireDetailVideo({ src: videoSrc, poster: latestPosterRef.current, fit: latestFitRef.current, title: latestTitleRef.current, cursor: 'pointer' })
+    if (!interactive || !isPresent || item.type !== 'video' || !videoSrc || !detailHostRef.current) return undefined
+    const { entry, wasWarm } = acquireDetailVideo({ src: videoSrc, poster: latestPosterRef.current, fit: latestFitRef.current, title: latestTitleRef.current, cursor: 'pointer', itemId: item.id })
     const video = entry.video
     videoRef.current = video
-    restoredRef.current = !resumeSavedTime || getSavedVideoTime(item.id) <= 0.18
+    const savedTime = resumeSavedTime ? getSavedVideoTime(item.id) : 0
+    if (video.readyState >= 1 && (!resumeSavedTime || savedTime <= 0.18) && video.currentTime > 0.25) {
+      try { video.currentTime = 0 } catch { /* ignore */ }
+    }
+    const alreadyAligned = resumeSavedTime && Number.isFinite(video.currentTime) && (
+      savedTime <= 0.18 ? video.currentTime <= 0.25 : Math.abs(video.currentTime - savedTime) <= 0.35
+    )
+    restoredRef.current = !resumeSavedTime || alreadyAligned
     if (video.parentNode !== detailHostRef.current) detailHostRef.current.replaceChildren(video)
 
     const syncMeta = () => {
@@ -245,21 +330,28 @@ export default function MediaSurface({
     const onReady = () => {
       syncMeta()
       if (!restoredRef.current) tryRestoreSavedTime(video)
-      markMediaRevealed(revealKey); setReady(true)
+      markMediaRevealed(revealKey); setReady(true); setVideoFrameReady(true)
     }
     const onTimeUpdateEvt = () => {
-      if (!isScrubbingRef.current && Number.isFinite(video.currentTime)) setCurrentTime(video.currentTime)
-      if (Number.isFinite(video.duration) && video.duration > 0) setDuration(prev => (Math.abs(video.duration - prev) > 0.2 ? video.duration : prev))
+      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : durationRef.current
+      if (dur > 0 && Math.abs(dur - durationRef.current) > 0.2) {
+        durationRef.current = dur
+        setDuration(dur)
+      }
+      if (!isScrubbingRef.current && Number.isFinite(video.currentTime)) paintScrubberDom(video.currentTime, dur)
       if (restoredRef.current && video.currentTime > 0.08) saveVideoTime(item.id, video.currentTime)
     }
     if (wasWarm || video.readyState >= 2) {
       syncMeta()
-      if (!restoredRef.current && video.readyState >= 3) tryRestoreSavedTime(video)
-      markMediaRevealed(revealKey); setReady(true)
-    } else if (video.readyState >= 1) syncMeta()
+      if (!restoredRef.current && video.readyState >= 2) tryRestoreSavedTime(video)
+      markMediaRevealed(revealKey); setReady(true); setVideoFrameReady(true)
+    } else {
+      setVideoFrameReady(false)
+      if (video.readyState >= 1) syncMeta()
+    }
 
     const pairs = [
-      ['loadedmetadata', syncMeta], ['loadeddata', onReady], ['canplay', onReady], ['error', onReady],
+      ['loadedmetadata', syncMeta], ['loadeddata', onReady], ['canplay', onReady], ['playing', onReady], ['error', onReady],
       ['play', () => setIsPlaying(true)], ['pause', () => setIsPlaying(false)],
       ['timeupdate', onTimeUpdateEvt],
       ['seeked', () => { if (restoredRef.current) saveVideoTime(item.id, video.currentTime) }],
@@ -272,19 +364,17 @@ export default function MediaSurface({
       releaseDetailVideo(videoSrc, entry)
       if (videoRef.current === video) videoRef.current = null
     }
-  }, [interactive, item.id, item.type, resumeSavedTime, revealKey, tryRestoreSavedTime, videoSrc])
+  }, [interactive, isPresent, item.id, item.type, paintScrubberDom, resumeSavedTime, revealKey, tryRestoreSavedTime, videoSrc])
 
-  // Sync poster / objectFit / aria-label in-place without releasing or rewinding the pooled <video>.
   useEffect(() => {
     const video = videoRef.current
-    if (!video || item.type !== 'video') return
+    if (!video || !isVideoRender) return
     if (validPreviewUrl && video.poster !== validPreviewUrl) video.poster = validPreviewUrl
     else if (!validPreviewUrl && video.hasAttribute('poster')) video.removeAttribute('poster')
     if (video.style.objectFit !== fit) video.style.objectFit = fit
     if (item.title && video.getAttribute('aria-label') !== item.title) video.setAttribute('aria-label', item.title)
-  }, [fit, item.title, item.type, validPreviewUrl, videoSrc])
+  }, [fit, isVideoRender, item.title, validPreviewUrl, videoSrc])
 
-  // Mirror our local <video> into caller's videoElementRef ONLY while present so exiting popLayout slides never clobber it.
   useEffect(() => {
     if (!videoElementRef || !isPresent) return undefined
     const v = videoRef.current
@@ -294,49 +384,114 @@ export default function MediaSurface({
 
   useEffect(() => {
     const video = videoRef.current
-    if (!video || item.type !== 'video') return
+    if (!video || !isVideoRender) return
     video.muted = interactive && isPresent ? isMuted : true
     const targetVolume = interactive ? volume : 0
     if (Number.isFinite(targetVolume)) video.volume = clamp(targetVolume, 0, 1)
     const targetRate = interactive ? playbackRate : 1
     if (Number.isFinite(targetRate) && video.playbackRate !== targetRate) video.playbackRate = targetRate
-  }, [interactive, isMuted, isPresent, item.type, playbackRate, volume])
+  }, [interactive, isMuted, isPresent, isVideoRender, item.id, playbackRate, videoSrc, volume])
 
   useEffect(() => {
     const video = videoRef.current
-    if (!video || item.type !== 'video') return undefined
+    if (!video || !isVideoRender) return undefined
     if (paused || !isPresent || (!interactive && !mayPlay)) {
       if (restoredRef.current && video.currentTime > 0.08) saveVideoTime(item.id, video.currentTime)
       video.pause()
       if (interactive) setIsPlaying(false)
       return undefined
     }
-    let cancelled = false, started = false
+    let cancelled = false, started = false, timerId = 0, scheduledSlot = null, retryBound = false
+    const poolEntry = poolEntryRef.current
+    const unbindRetry = () => {
+      if (!retryBound) return
+      retryBound = false
+      video.removeEventListener('canplay', retryGalleryPlay)
+      video.removeEventListener('loadeddata', retryGalleryPlay)
+    }
+    const retryGalleryPlay = () => {
+      unbindRetry()
+      if (cancelled || pausedRef.current || interactive) return
+      video.play()?.catch(() => {})
+    }
     const startPlayback = () => {
-      if (cancelled) return
+      if (cancelled || pausedRef.current) return
+      if (!interactive && poolEntry && !poolEntry.srcAssigned) {
+        poolEntry.onSrcAssigned = startPlayback
+        return
+      }
       started = true
+      unbindRetry()
       if (!restoredRef.current && tryRestoreSavedTime(video) && poolEntryRef.current) poolEntryRef.current.restored = true
       const p = video.play()
       if (p && typeof p.then === 'function') {
         p.then(() => { if (interactive && !cancelled) setIsPlaying(true) }).catch(() => {
-          if (!interactive || cancelled) return
+          if (cancelled || pausedRef.current) return
+          if (!interactive) {
+            if (!retryBound) {
+              retryBound = true
+              video.addEventListener('canplay', retryGalleryPlay, { once: true })
+              if (video.readyState < 2) video.addEventListener('loadeddata', retryGalleryPlay, { once: true })
+            }
+            return
+          }
           video.muted = true; setIsMuted(true)
           video.play()?.then(() => { if (!cancelled) setIsPlaying(true) }).catch(() => { if (!cancelled) setIsPlaying(false) })
         })
       }
     }
-    if (interactive && video.readyState < 3) {
+    const handleForcePause = () => {
+      cancelled = true
+      unbindRetry()
+      if (timerId) { globalThis.clearTimeout(timerId); timerId = 0 }
+      if (!started && scheduledSlot !== null) { cancelGalleryVideoPlaySchedule(scheduledSlot); scheduledSlot = null }
+      if (poolEntry && poolEntry.onSrcAssigned === startPlayback) poolEntry.onSrcAssigned = null
+      video.removeEventListener('loadeddata', startPlayback)
+      video.removeEventListener('canplay', startPlayback)
+      try { video.pause() } catch { /* ignore */ }
+      if (interactive) setIsPlaying(false)
+    }
+    const handleForceResume = () => {
+      if (pausedRef.current) return
+      cancelled = false
+      startPlayback()
+    }
+    globalThis.addEventListener?.('wallpull:pause-all-media', handleForcePause)
+    globalThis.addEventListener?.('wallpull:resume-all-media', handleForceResume)
+    const cleanupForcePause = () => {
+      unbindRetry()
+      globalThis.removeEventListener?.('wallpull:pause-all-media', handleForcePause)
+      globalThis.removeEventListener?.('wallpull:resume-all-media', handleForceResume)
+    }
+    if (interactive && video.readyState < 2) {
+      video.addEventListener('loadeddata', startPlayback, { once: true })
       video.addEventListener('canplay', startPlayback, { once: true })
-      return () => { cancelled = true; video.removeEventListener('canplay', startPlayback) }
+      return () => {
+        cancelled = true
+        cleanupForcePause()
+        video.removeEventListener('loadeddata', startPlayback)
+        video.removeEventListener('canplay', startPlayback)
+      }
     }
     if (!interactive) {
+      if (poolEntry?.srcAssigned && video.readyState >= 2) {
+        startPlayback()
+        return () => { cancelled = true; cleanupForcePause() }
+      }
       const { delayMs, scheduledEnd } = scheduleGalleryVideoPlayDelay()
-      const timerId = globalThis.setTimeout(startPlayback, delayMs)
-      return () => { cancelled = true; globalThis.clearTimeout(timerId); if (!started) cancelGalleryVideoPlaySchedule(scheduledEnd) }
+      scheduledSlot = scheduledEnd
+      timerId = globalThis.setTimeout(startPlayback, delayMs)
+      return () => {
+        cancelled = true
+        cleanupForcePause()
+        if (poolEntry && poolEntry.onSrcAssigned === startPlayback) poolEntry.onSrcAssigned = null
+        if (timerId) globalThis.clearTimeout(timerId)
+        if (!started && scheduledSlot !== null) cancelGalleryVideoPlaySchedule(scheduledSlot)
+      }
     }
     startPlayback()
-    return () => { cancelled = true }
-  }, [interactive, isPresent, item.id, item.type, mayPlay, paused, tryRestoreSavedTime, videoSrc])
+    return () => { cancelled = true; cleanupForcePause() }
+  }, [interactive, isPresent, isVideoRender, item.id, mayPlay, paused, tryRestoreSavedTime, videoSrc])
 
   const togglePlayPause = useCallback(
     event => {
@@ -347,7 +502,7 @@ export default function MediaSurface({
       if (video.paused) { video.muted = interactive ? isMuted : true; video.play()?.then(() => setIsPlaying(true)).catch(() => {}) }
       else { video.pause(); setIsPlaying(false) }
     },
-    [bumpHudVisibility, interactive, isMuted, item.type, videoRef],
+    [bumpHudVisibility, interactive, isMuted, item.type],
   )
   togglePlayPauseRef.current = togglePlayPause
 
@@ -355,10 +510,11 @@ export default function MediaSurface({
     nextTime => {
       const video = videoRef.current
       if (!video) return
-      setCurrentTime(nextTime)
+      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : durationRef.current
+      paintScrubberDom(nextTime, dur)
       try { video.currentTime = nextTime; saveVideoTime(item.id, nextTime) } catch { /* ignore */ }
     },
-    [item.id, videoRef],
+    [item.id, paintScrubberDom],
   )
 
   const seekToClientX = useCallback(
@@ -370,19 +526,16 @@ export default function MediaSurface({
       const rect = bar.getBoundingClientRect()
       seekToTime(clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1) * total)
     },
-    [duration, seekToTime, videoRef],
+    [duration, seekToTime],
   )
 
-  const applyVolumeLevel = useCallback(
-    rawLevel => {
-      const nextVol = clamp(Number.isFinite(rawLevel) ? rawLevel : 0, 0, 1)
-      const mutedNow = nextVol <= 0.005
-      if (nextVol > 0.02) lastNonZeroVolRef.current = nextVol
-      setVolume(mutedNow ? 0 : nextVol); setIsMuted(mutedNow)
-      if (videoRef.current) { videoRef.current.volume = mutedNow ? 0 : nextVol; videoRef.current.muted = mutedNow }
-    },
-    [videoRef],
-  )
+  const applyVolumeLevel = useCallback(rawLevel => {
+    const nextVol = clamp(Number.isFinite(rawLevel) ? rawLevel : 0, 0, 1)
+    const mutedNow = nextVol <= 0.005
+    if (nextVol > 0.02) lastNonZeroVolRef.current = nextVol
+    setVolume(mutedNow ? 0 : nextVol); setIsMuted(mutedNow)
+    if (videoRef.current) { videoRef.current.volume = mutedNow ? 0 : nextVol; videoRef.current.muted = mutedNow }
+  }, [])
 
   const applyVolumeFromClientY = useCallback(
     clientY => {
@@ -421,14 +574,14 @@ export default function MediaSurface({
       onMouseEnter={showFloatingHud ? bumpHudVisibility : undefined}
       onContextMenu={showFloatingHud ? event => event.preventDefault() : undefined}
     >
-      <div className={`media-content-layer ${ready || item.type === 'video' ? 'is-ready' : ''}`}>
-        {item.type === 'video' ? (
+      <div className={`media-content-layer ${ready || isVideoRender ? 'is-ready' : ''}`}>
+        {isVideoRender ? (
           interactive ? (
             <>
-              {!ready && validPreviewUrl ? (
-                <img src={validPreviewUrl} alt="" aria-hidden="true" data-lens-ignore="true" className="fusion-image fusion-still absolute inset-0" style={{ objectFit: fit }} draggable="false" decoding="async" />
+              {(!videoFrameReady || !isPresent) && validPreviewUrl ? (
+                <img src={validPreviewUrl} crossOrigin={corsMode(validPreviewUrl)} alt="" aria-hidden="true" data-lens-ignore="true" className="fusion-image fusion-still absolute inset-0" style={{ objectFit: fit }} draggable="false" decoding="async" />
               ) : null}
-              <div ref={detailHostRef} className="relative z-[1] h-full w-full" />
+              <div ref={detailHostRef} className={`relative z-[1] h-full w-full transition-opacity duration-150 ${!validPreviewUrl || videoFrameReady ? 'opacity-100' : 'opacity-0'}`} />
             </>
           ) : (
             <div ref={poolHostRef} className="h-full w-full" />
@@ -436,18 +589,20 @@ export default function MediaSurface({
         ) : (
           <>
             {showPlaceholder ? (
-              <img src={validPreviewUrl} alt="" aria-hidden="true" className="fusion-image fusion-still absolute inset-0" style={{ objectFit: fit }} draggable="false" decoding="async" />
+              <img src={validPreviewUrl} crossOrigin={corsMode(validPreviewUrl)} alt="" aria-hidden="true" className="fusion-image fusion-still absolute inset-0" style={{ objectFit: fit }} draggable="false" decoding="async" />
             ) : null}
             <img
               ref={imgRef}
-              src={imageSrc}
+              src={displayImageSrc}
+              crossOrigin={corsMode(displayImageSrc)}
               alt={interactive ? item.title : ''}
               className="fusion-image fusion-still relative z-[1]"
               style={{ objectFit: fit }}
               onLoad={event => {
                 const { naturalWidth, naturalHeight } = event.currentTarget
-                if (naturalWidth > 0 && naturalHeight > 0) onIntrinsicSizeRef.current?.({ width: naturalWidth, height: naturalHeight })
-                setFullLoaded(true); markReady()
+                if (naturalWidth > 0 && naturalHeight > 0 && displayImageSrc === imageSrc) onIntrinsicSizeRef.current?.({ width: naturalWidth, height: naturalHeight })
+                if (displayImageSrc === imageSrc) setFullLoaded(true)
+                markReady()
               }}
               onError={() => {
                 if (!imgFallbackActive && item.mediaUrl && imageSrc !== item.mediaUrl) setImgFallbackActive(true)
@@ -468,12 +623,13 @@ export default function MediaSurface({
           active={interactive ? !paused : mayPlay}
           suspended={paused}
           highPriority={Boolean(item.hasSceneLayers)}
+          openDelayMs={interactive ? liveOpenDelayMs : 0}
           revision={liveRevision}
           fit={fit}
           ratio={sceneRatio}
+          targetSize={targetSize}
           interactive={interactive}
           transport={liveScene}
-          canvasRef={liveCanvasRef}
           onState={handleLiveSceneStateInternal}
         />
       ) : null}
@@ -489,9 +645,10 @@ export default function MediaSurface({
             {isPlaying ? <Pause size={15} weight="fill" aria-hidden="true" /> : <Play size={15} weight="fill" aria-hidden="true" style={{ transform: 'translateX(0.5px)' }} />}
           </button>
 
-          <span className="wp-video-hud__clock wp-video-hud__clock--current">{formatClock(currentTime)}</span>
+          <span ref={clockCurRef} className="wp-video-hud__clock wp-video-hud__clock--current">{formatClock(currentTime)}</span>
 
           <div
+            ref={scrubberWrapRef}
             role="slider"
             tabIndex={0}
             aria-label="视频播放进度"
@@ -509,8 +666,8 @@ export default function MediaSurface({
             {...makeDragSliderHandlers(isScrubbing, setIsScrubbing, e => seekToClientX(e.clientX), bumpHudVisibility)}
           >
             <div ref={scrubberRef} className="wp-video-hud__track">
-              <div className="wp-video-hud__fill" style={{ width: `${(progressRatio * 100).toFixed(2)}%` }} />
-              <div className="wp-video-hud__thumb" style={{ left: `${(progressRatio * 100).toFixed(2)}%` }} />
+              <div ref={fillBarRef} className="wp-video-hud__fill" style={{ width: `${(progressRatio * 100).toFixed(2)}%` }} />
+              <div ref={thumbDotRef} className="wp-video-hud__thumb" style={{ left: `${(progressRatio * 100).toFixed(2)}%` }} />
             </div>
           </div>
 

@@ -21,7 +21,25 @@ mod words;
 
 use geometry::toward;
 pub use geometry::{Affine, Fit, place, place_fitted};
-use upload::{reserve, upload};
+use upload::reserve;
+
+/// GPU texture, effect-target, and total VRAM caps for one `Renderer` instance.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub max_texture_side: u32,
+    pub max_effect_side: u32,
+    pub vram_budget_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_texture_side: 4096,
+            max_effect_side: 2560,
+            vram_budget_bytes: 1024 * 1024 * 1024,
+        }
+    }
+}
 
 use glow::HasContext;
 
@@ -105,6 +123,7 @@ struct Drawn {
     swarm: Option<swarm::Swarm>,
     origin: [f32; 2],
     size: (f32, f32),
+    scale_z: f32,
     angle: f32,
     tint: [f32; 4],
     tint_before_effects: bool,
@@ -152,7 +171,7 @@ enum Base {
 #[derive(Clone, Copy)]
 struct Offset {
     origin: [f32; 2],
-    scale: [f32; 2],
+    scale: [f32; 3],
     angle: f32,
 }
 
@@ -195,6 +214,7 @@ impl Drawn {
             Base::Particles { shade, child } => {
                 self.origin = [pose.origin[0], pose.origin[1]];
                 self.size = (pose.scale[0], pose.scale[1]);
+                self.scale_z = pose.scale[2];
                 self.tint = [shade[0], shade[0], shade[0], 1.0];
                 // A child sits its own way from its parent's place, at its parent's scale.
                 if let Some(Offset {
@@ -208,6 +228,7 @@ impl Drawn {
                     self.origin[0] += cos * x - sin * y;
                     self.origin[1] += sin * x + cos * y;
                     self.size = (self.size.0 * scale[0], self.size.1 * scale[1]);
+                    self.scale_z *= scale[2];
                     self.angle += angle;
                 }
             }
@@ -285,6 +306,19 @@ impl Renderer {
     /// # Safety
     /// `gl` has to be current on this thread.
     pub unsafe fn new(gl: &glow::Context, scene: &Scene, layers: &[Layer]) -> Result<Self, Error> {
+        unsafe { Self::new_with_limits(gl, scene, layers, Limits::default()) }
+    }
+
+    /// Uploads textures and builds the material programs under explicit VRAM & resolution caps.
+    ///
+    /// # Safety
+    /// `gl` has to be current on this thread.
+    pub unsafe fn new_with_limits(
+        gl: &glow::Context,
+        scene: &Scene,
+        layers: &[Layer],
+        limits: Limits,
+    ) -> Result<Self, Error> {
         let program = unsafe { program(gl, VERTEX, FRAGMENT)? };
         let bloom = match scene
             .bloom
@@ -320,7 +354,7 @@ impl Renderer {
             bloom,
             screen: std::cell::Cell::new((scene.size.0 as u32, scene.size.1 as u32)),
         };
-        let mut builder = build::Builder::new(gl);
+        let mut builder = build::Builder::new(gl, limits);
         builder.composited = scene.composited();
         renderer.composited = builder.composited.clone();
         // Making effect targets binds framebuffers; the host gets its own back.
@@ -433,6 +467,9 @@ impl Renderer {
     /// pointer: cursor-proximity shaders see the off-canvas position while camera parallax
     /// smoothly returns to centre. Returns whether it moved.
     pub fn follow(&mut self, pointer: [f32; 2], seconds: f32) -> bool {
+        if !seconds.is_finite() || !pointer.iter().all(|coord| coord.is_finite()) {
+            return false;
+        }
         let across = |at: [f32; 2]| [(at[0] + 1.0) / 2.0, (1.0 - at[1]) / 2.0];
         let inside = pointer.iter().all(|coord| (-1.5..=1.5).contains(coord));
         let pointed = across(pointer);
@@ -546,42 +583,48 @@ impl Renderer {
             gl.disable(glow::STENCIL_TEST);
             gl.color_mask(true, true, true, true);
             gl.blend_equation(glow::FUNC_ADD);
-            // Layers whose pictures others read go first, shown or not, so theirs are ready.
+            // Layers whose pictures others read go first (ordered topologically so multi-level
+            // composites render their upstream composite targets before downstream readers).
             let mut pictures: Vec<(usize, glow::Texture, (u32, u32))> = Vec::new();
-            for read in [true, false] {
-                for layer in &self.layers {
-                    let wanted = self.composited.contains(&layer.object);
-                    // A composition layer's chain waits for what's drawn under it.
-                    let Some(chain) = layer
-                        .chain
-                        .as_ref()
-                        .filter(|_| wanted == read && !layer.compose)
-                    else {
-                        continue;
-                    };
-                    if !layer.visible && !wanted {
-                        continue;
-                    }
-                    let (placed, _) = self.placed(layer, shift, target, fit);
-                    let [red, green, blue, _] = layer.tint;
-                    let base_tint = if layer.tint_before_effects {
-                        [red, green, blue, 1.0]
-                    } else {
-                        [1.0; 4]
-                    };
-                    let at = chain::Moment {
-                        screen: target,
-                        base_tint,
-                        time,
-                        delta,
-                        placed,
-                        own: None,
-                    };
-                    chain.run(gl, &self.programs, at, &self.inputs, &pictures);
-                    if wanted {
-                        pictures.push((layer.object, chain.result(), chain.size()));
-                    }
+            let mut wanted_indices: Vec<usize> = self
+                .layers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    (self.composited.contains(&l.object) && !l.compose && l.chain.is_some()).then_some(i)
+                })
+                .collect();
+            let mut ordered_wanted: Vec<usize> = Vec::with_capacity(wanted_indices.len());
+            while !wanted_indices.is_empty() {
+                if let Some(pos) = wanted_indices.iter().position(|&idx| {
+                    let Some(c) = self.layers[idx].chain.as_ref() else { return true };
+                    !wanted_indices.iter().any(|&other| other != idx && c.depends_on(self.layers[other].object))
+                }) {
+                    ordered_wanted.push(wanted_indices.remove(pos));
+                } else {
+                    ordered_wanted.append(&mut wanted_indices);
                 }
+            }
+            for &idx in &ordered_wanted {
+                let layer = &self.layers[idx];
+                let Some(chain) = layer.chain.as_ref() else { continue };
+                let (placed, _) = self.placed(layer, shift, target, fit);
+                let [red, green, blue, _] = layer.tint;
+                let base_tint = if layer.tint_before_effects { [red, green, blue, 1.0] } else { [1.0; 4] };
+                let at = chain::Moment { screen: target, base_tint, time, delta, placed, own: None };
+                chain.run(gl, &self.programs, at, &self.inputs, &pictures);
+                pictures.push((layer.object, chain.result(), chain.size()));
+            }
+            for layer in &self.layers {
+                if self.composited.contains(&layer.object) || !layer.visible || layer.compose {
+                    continue;
+                }
+                let Some(chain) = layer.chain.as_ref() else { continue };
+                let (placed, _) = self.placed(layer, shift, target, fit);
+                let [red, green, blue, _] = layer.tint;
+                let base_tint = if layer.tint_before_effects { [red, green, blue, 1.0] } else { [1.0; 4] };
+                let at = chain::Moment { screen: target, base_tint, time, delta, placed, own: None };
+                chain.run(gl, &self.programs, at, &self.inputs, &pictures);
             }
             host.bind(gl);
             gl.viewport(0, 0, target.0 as i32, target.1 as i32);
@@ -682,7 +725,7 @@ impl Renderer {
                 }
                 match &layer.swarm {
                     Some(swarm) => {
-                        let scale = [layer.size.0, layer.size.1, layer.size.0];
+                        let scale = [layer.size.0, layer.size.1, layer.scale_z];
                         let middle = [self.size.0 / 2.0, self.size.1 / 2.0];
                         let camera = (middle, self.camera);
                         let pointer = geometry::pointed(&affine, self.size, self.inputs.pointer);

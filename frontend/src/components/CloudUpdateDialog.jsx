@@ -11,17 +11,14 @@ function formatDate(iso) {
 }
 
 export default function CloudUpdateDialog({
-  open: openProp,
-  state: stateProp,
   isNative,
   onStartDownload,
   onCancelDownload,
   onOpenReleasePage,
   onClose,
 }) {
-  const storeState = useCloudUpdateState()
-  const state = stateProp ?? storeState
-  const open = openProp ?? state?.open
+  const state = useCloudUpdateState()
+  const open = state?.open
   const info = state?.info ?? null
   const downloading = Boolean(state?.downloading)
   const progress = state?.progress ?? null
@@ -36,10 +33,10 @@ export default function CloudUpdateDialog({
     <ModalShell
       open={Boolean(open && info)}
       onClose={() => { if (!applying) onClose?.() }}
-      priority={65}
+      priority={85}
       variant="compact"
       ariaLabel="GitHub 云更新"
-      backdropClassName="z-65 bg-black/58 p-4 backdrop-blur-[4px]"
+      backdropClassName="z-85 bg-black/62 p-4"
       panelClassName="flex w-full max-w-lg flex-col overflow-hidden rounded-[22px] border border-base-300 bg-base-100 text-base-content shadow-2xl"
     >
       <header className="flex items-center justify-between gap-3 border-b border-base-300/70 px-5 py-4">
@@ -48,7 +45,7 @@ export default function CloudUpdateDialog({
             <CloudArrowDown size={21} weight="bold" />
           </div>
           <div className="min-w-0">
-            <h2 className="truncate text-base font-semibold tracking-tight">发现新版本 · 云更新</h2>
+            <h2 className="truncate text-base font-semibold">发现新版本 · 云更新</h2>
             <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-base-content/68">
               <span className="tabular-nums">v{info?.currentVersion || APP_INFO.version}</span>
               <ArrowRight size={11} weight="bold" />
@@ -79,7 +76,7 @@ export default function CloudUpdateDialog({
         {info?.sha256Url ? (
           <div className="flex items-center gap-2 rounded-xl bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
             <ShieldCheck size={16} weight="fill" className="shrink-0" />
-            <span>本次发布附带官方 SHA-256 校验文件，下载完成后将自动核验完整性再替换。</span>
+            <span>下载后自动校验文件完整性，验证通过再替换。</span>
           </div>
         ) : null}
 

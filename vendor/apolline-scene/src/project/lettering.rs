@@ -32,7 +32,7 @@ impl Project {
             .flatten()
             .into_iter()
             .collect();
-        let (effects, undrawn) =
+        let (effects, undrawn, _) =
             self.effects(&words.layer, resources, remaining, still, best_effort)?;
         let lettering = Lettering::new(font, others, words, !effects.is_empty());
         let raster = lettering.raster(&words.text);

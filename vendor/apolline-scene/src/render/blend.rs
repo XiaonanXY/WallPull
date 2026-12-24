@@ -17,12 +17,12 @@ fn body(mode: u8) -> &'static str {
         2 => "return mix(a, a * b, o);",
         3 => "return mix(a, each(a, b, 3), o);",
         4 | 20 => "return mix(a, max(a + b - 1.0, 0.0), o);",
-        5 => "return min(a, b);",
+        5 => "return mix(a, dot(b, vec3(0.299, 0.587, 0.114)) < dot(a, vec3(0.299, 0.587, 0.114)) ? b : a, o);",
         6 => "return mix(a, max(a, b), o);",
         7 => "return mix(a, 1.0 - (1.0 - a) * (1.0 - b), o);",
         8 => "return mix(a, each(a, b, 8), o);",
         9 => "return mix(a, min(a + b, 1.0), o);",
-        10 => "return max(a, b);",
+        10 => "return mix(a, dot(b, vec3(0.299, 0.587, 0.114)) > dot(a, vec3(0.299, 0.587, 0.114)) ? b : a, o);",
         11 => "return mix(a, each(a, b, 11), o);",
         12 => "return mix(a, each(a, b, 12), o);",
         13 => "return mix(a, each(b, a, 11), o);",
@@ -85,6 +85,7 @@ vec3 each(vec3 a, vec3 b, int mode) {
 
 // Hue, saturation and lightness, each 0 to 1.
 vec3 hsl(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
     float high = max(c.r, max(c.g, c.b));
     float low = min(c.r, min(c.g, c.b));
     float l = (high + low) * 0.5;
@@ -126,7 +127,7 @@ void main() {
         pixel.rgb = pow(max(pixel.rgb, 0.0), vec3(power));
     }
     vec3 below = texture(under, gl_FragCoord.xy / apolline_screen).rgb;
-    color = vec4(blended(below, pixel.rgb, pixel.a), 1.0);
+    color = vec4(blended(below, pixel.rgb, clamp(pixel.a, 0.0, 1.0)), 1.0);
 }";
 
 #[cfg(test)]
@@ -138,6 +139,7 @@ mod tests {
         let bodies: std::collections::HashSet<&str> = (1..=32).map(body).collect();
         // Subtract is listed twice.
         assert_eq!(bodies.len(), 31);
+        assert!((1..=32).all(|m| body(m).contains(", o)") || body(m).contains("* o;")));
         assert!(fragment(30).contains("max(a.r, max(a.g, a.b))"));
     }
 }

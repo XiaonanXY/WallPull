@@ -25,14 +25,13 @@ pub fn size(kind: Kind, width: usize, height: usize) -> Option<usize> {
         .checked_mul(kind.block_bytes())
 }
 
-/// Decodes a whole image; refuses empty, truncated or oversized images.
-pub fn decode(kind: Kind, data: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+/// Decodes a whole image directly into caller-provided `out` (must be at least `width * height * 4` bytes).
+pub fn decode_into(kind: Kind, data: &[u8], width: usize, height: usize, out: &mut [u8]) -> Option<()> {
     let stored = size(kind, width, height)?;
     let bytes = width.checked_mul(height)?.checked_mul(4)?;
-    if bytes == 0 || bytes > crate::MAX_TEXTURE_BYTES || data.len() < stored {
+    if bytes == 0 || bytes > crate::MAX_TEXTURE_BYTES || data.len() < stored || out.len() < bytes {
         return None;
     }
-    let mut out = vec![0u8; bytes];
     let blocks = data.chunks_exact(kind.block_bytes());
     let across = width.div_ceil(4);
     for (index, block) in blocks.take(stored / kind.block_bytes()).enumerate() {
@@ -42,14 +41,36 @@ pub fn decode(kind: Kind, data: &[u8], width: usize, height: usize) -> Option<Ve
             Kind::Dxt3 => with_alpha(colours(&block[8..], false), explicit_alpha(&block[..8])),
             Kind::Dxt5 => with_alpha(colours(&block[8..], false), interpolated_alpha(&block[..8])),
         };
-        for (at, pixel) in pixels.iter().enumerate() {
-            let (x, y) = (bx + at % 4, by + at / 4);
-            if x < width && y < height {
-                let start = (y * width + x) * 4;
-                out[start..start + 4].copy_from_slice(pixel);
+        if bx + 4 <= width && by + 4 <= height {
+            for row in 0..4 {
+                let start = ((by + row) * width + bx) * 4;
+                let p = row * 4;
+                out[start..start + 4].copy_from_slice(&pixels[p]);
+                out[start + 4..start + 8].copy_from_slice(&pixels[p + 1]);
+                out[start + 8..start + 12].copy_from_slice(&pixels[p + 2]);
+                out[start + 12..start + 16].copy_from_slice(&pixels[p + 3]);
+            }
+        } else {
+            for (at, pixel) in pixels.iter().enumerate() {
+                let (x, y) = (bx + at % 4, by + at / 4);
+                if x < width && y < height {
+                    let start = (y * width + x) * 4;
+                    out[start..start + 4].copy_from_slice(pixel);
+                }
             }
         }
     }
+    Some(())
+}
+
+/// Decodes a whole image; refuses empty, truncated or oversized images.
+pub fn decode(kind: Kind, data: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    let bytes = width.checked_mul(height)?.checked_mul(4)?;
+    if bytes == 0 || bytes > crate::MAX_TEXTURE_BYTES {
+        return None;
+    }
+    let mut out = vec![0u8; bytes];
+    decode_into(kind, data, width, height, &mut out)?;
     Some(out)
 }
 
@@ -68,22 +89,33 @@ fn colours(block: &[u8], dxt1: bool) -> [[u8; 4]; 16] {
     let c0 = u16::from_le_bytes([block[0], block[1]]);
     let c1 = u16::from_le_bytes([block[2], block[3]]);
     let (a, b) = (rgb565(c0), rgb565(c1));
-    let mix = |wa: u16, wb: u16, total: u16| -> [u8; 4] {
-        let channel = |i: usize| ((a[i] as u16 * wa + b[i] as u16 * wb) / total) as u8;
-        [channel(0), channel(1), channel(2), 255]
-    };
     let palette = if c0 > c1 || !dxt1 {
         [
             [a[0], a[1], a[2], 255],
             [b[0], b[1], b[2], 255],
-            mix(2, 1, 3),
-            mix(1, 2, 3),
+            [
+                ((u16::from(a[0]) * 2 + u16::from(b[0])) / 3) as u8,
+                ((u16::from(a[1]) * 2 + u16::from(b[1])) / 3) as u8,
+                ((u16::from(a[2]) * 2 + u16::from(b[2])) / 3) as u8,
+                255,
+            ],
+            [
+                ((u16::from(a[0]) + u16::from(b[0]) * 2) / 3) as u8,
+                ((u16::from(a[1]) + u16::from(b[1]) * 2) / 3) as u8,
+                ((u16::from(a[2]) + u16::from(b[2]) * 2) / 3) as u8,
+                255,
+            ],
         ]
     } else {
         [
             [a[0], a[1], a[2], 255],
             [b[0], b[1], b[2], 255],
-            mix(1, 1, 2),
+            [
+                ((u16::from(a[0]) + u16::from(b[0])) >> 1) as u8,
+                ((u16::from(a[1]) + u16::from(b[1])) >> 1) as u8,
+                ((u16::from(a[2]) + u16::from(b[2])) >> 1) as u8,
+                255,
+            ],
             [0, 0, 0, 0],
         ]
     };
@@ -97,21 +129,34 @@ fn explicit_alpha(block: &[u8]) -> [u8; 16] {
 }
 
 fn interpolated_alpha(block: &[u8]) -> [u8; 16] {
-    let (a0, a1) = (block[0] as u16, block[1] as u16);
-    let level = |i: u16| -> u8 {
-        match i {
-            0 => a0 as u8,
-            1 => a1 as u8,
-            i if a0 > a1 => (((8 - i) * a0 + (i - 1) * a1) / 7) as u8,
-            6 => 0,
-            7 => 255,
-            i => (((6 - i) * a0 + (i - 1) * a1) / 5) as u8,
-        }
+    let (a0, a1) = (u16::from(block[0]), u16::from(block[1]));
+    let lut: [u8; 8] = if a0 > a1 {
+        [
+            a0 as u8,
+            a1 as u8,
+            ((6 * a0 + a1) / 7) as u8,
+            ((5 * a0 + 2 * a1) / 7) as u8,
+            ((4 * a0 + 3 * a1) / 7) as u8,
+            ((3 * a0 + 4 * a1) / 7) as u8,
+            ((2 * a0 + 5 * a1) / 7) as u8,
+            ((a0 + 6 * a1) / 7) as u8,
+        ]
+    } else {
+        [
+            a0 as u8,
+            a1 as u8,
+            ((4 * a0 + a1) / 5) as u8,
+            ((3 * a0 + 2 * a1) / 5) as u8,
+            ((2 * a0 + 3 * a1) / 5) as u8,
+            ((a0 + 4 * a1) / 5) as u8,
+            0,
+            255,
+        ]
     };
     let mut bits = [0u8; 8];
     bits[..6].copy_from_slice(&block[2..8]);
     let bits = u64::from_le_bytes(bits);
-    std::array::from_fn(|at| level(((bits >> (at * 3)) & 7) as u16))
+    std::array::from_fn(|at| lut[((bits >> (at * 3)) & 7) as usize])
 }
 
 fn with_alpha(mut pixels: [[u8; 4]; 16], alpha: [u8; 16]) -> [[u8; 4]; 16] {

@@ -31,17 +31,16 @@ struct WallpaperCardView: View, Equatable {
             && l.showFileSizeInSubtitle == r.showFileSizeInSubtitle && l.autoPlayVideo == r.autoPlayVideo
             && l.isGalleryPaused == r.isGalleryPaused && l.thumbRevision == r.thumbRevision
             && l.isSelecting == r.isSelecting && l.isSelected == r.isSelected
-            && l.isSpringDragMode == r.isSpringDragMode && l.isNewlyLanded == r.isNewlyLanded && l.colorScheme == r.colorScheme
+            && l.isNewlyLanded == r.isNewlyLanded && l.colorScheme == r.colorScheme
     }
 
     let item: VaultItem; let thumbURL: URL?; let mediaURL, previewVideoURL: URL
     let accentColor: Color; let aspectMode: CardAspectMode
     let showCaption, showFileSizeInSubtitle, autoPlayVideo, isGalleryPaused: Bool
     let thumbRevision: Int; let frameTracker: CardFrameTracker
-    let isSelecting, isSelected: Bool; var isSpringDragMode = false; let isNewlyLanded: Bool; let colorScheme: ColorScheme
+    let isSelecting, isSelected: Bool; let isNewlyLanded: Bool; let colorScheme: ColorScheme
     let onSettledLanding, onTap, onToggleSelectItem, onCopyClipboard, onSavePhotos, onOpenStudio, onPlayMusic, onSendLocalSend, onToggleFavorite, onDelete: () -> Void
 
-    @State private var isSpringLifted = false
     private var cardShape: RoundedRectangle { RoundedRectangle(cornerRadius: 16, style: .continuous) }
     private var cardRatio: CGFloat { aspectMode == .widescreen ? 16 / 10 : (aspectMode == .square ? 1 : max(0.56, min(2.40, item.aspectRatio))) }
     private var subtitleLine: String {
@@ -50,36 +49,10 @@ struct WallpaperCardView: View, Equatable {
         return showFileSizeInSubtitle ? "\(kind) · \(res) · \(formatFileSize(item.fileSize))" : "\(kind) · \(res)"
     }
 
-    private var springVisualDescriptor: SpringCardVisualDescriptor {
-        var badges: [(text: String, accent: Bool)] = []
-        if item.allMediaFileNames.count > 1 { badges.append(("\(item.allMediaFileNames.count) 张", false)) }
-        if item.supportsLayerStudio { badges.append(("可拆图层", true)) }
-        if item.hasMusic { badges.append(("配乐", false)) }
-        return SpringCardVisualDescriptor(
-            itemID: item.id, imageURL: thumbURL ?? mediaURL, fallbackURL: mediaURL,
-            videoURL: item.mediaType == .video ? previewVideoURL : nil,
-            videoFallbackURL: item.mediaType == .video ? mediaURL : nil,
-            autoPlayVideo: item.mediaType == .video && autoPlayVideo && !isGalleryPaused,
-            thumbRevision: thumbRevision,
-            isTransparentCutout: item.isTransparentCutout, accentColor: UIColor(accentColor),
-            surfaceColor: UIColor(WallPullPalette.cardSurface(colorScheme)), badgeTexts: badges,
-            durationBadge: item.mediaType == .video ? (item.durationText ?? "视频") : nil
-        )
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ZStack {
-                coverInteractiveBody.opacity(isSpringLifted ? 0 : 1)
-                if isSpringDragMode && !isSelecting {
-                    SpringCardDragSurface(isEnabled: true, descriptor: springVisualDescriptor, tracker: frameTracker, onTap: onTap) { hidden in
-                        withoutAnimation { isSpringLifted = hidden }
-                    }
-                }
-            }
-            .background(CardAnchorView(id: item.id, tracker: frameTracker))
-            .onChange(of: isSpringDragMode) { active in if !active && isSpringLifted { withoutAnimation { isSpringLifted = false } } }
-            .onChange(of: isSelecting) { sel in if sel && isSpringLifted { withoutAnimation { isSpringLifted = false } } }
+            coverInteractiveBody
+                .background(CardAnchorView(id: item.id, tracker: frameTracker))
 
             if showCaption {
                 Button(action: onTap) {
@@ -87,7 +60,7 @@ struct WallpaperCardView: View, Equatable {
                         Text(item.title).font(.system(size: 14.5, weight: .semibold, design: .rounded)).foregroundStyle(.primary).lineLimit(1)
                         Text(subtitleLine).font(.system(size: 12, design: .rounded)).foregroundStyle(.secondary).lineLimit(1)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 2)
-                }.buttonStyle(.plain).opacity(isSpringLifted ? 0 : 1)
+                }.buttonStyle(.plain)
             }
         }
         .modifier(NewlyLandedFlipBounceModifier(isNewlyLanded: isNewlyLanded, accentColor: accentColor, onSettled: onSettledLanding))
@@ -116,8 +89,8 @@ struct WallpaperCardView: View, Equatable {
         .overlay(alignment: .topTrailing) {
             PulseHeartButton(isFavorite: item.isFavorite, onToggle: onToggleFavorite)
                 .padding(9)
-                .opacity((!isSelecting && !isSpringDragMode) ? 1 : 0)
-                .allowsHitTesting(!isSelecting && !isSpringDragMode)
+                .opacity(isSelecting ? 0 : 1)
+                .allowsHitTesting(!isSelecting)
         }
         .contentShape(.contextMenuPreview, cardShape)
         .contextMenu {

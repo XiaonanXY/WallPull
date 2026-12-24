@@ -1,13 +1,19 @@
 import { clearGalleryVideoPool } from './videoElementPool.js'
-import { clearSceneFrameCache } from './sceneFrameCache.js'
 
 const MAX_REVEALED = 400
 const MAX_PRELOADED = 300
+const MAX_WARM_DECODED = 6
 const MAX_SAVED_TIMES = 200
 
 const revealedMediaIds = new Set()
 const preloadedUrls = new Set()
+const warmDecodedImages = new Map()
 const savedVideoTimes = new Map()
+let extraResetHook = null
+
+export function setMediaResetHook(fn) {
+  extraResetHook = typeof fn === 'function' ? fn : null
+}
 
 function trimSet(set, limit) {
   if (set.size <= limit) return
@@ -31,26 +37,54 @@ export function markMediaRevealed(key) {
 export function resetRevealedMedia() {
   revealedMediaIds.clear()
   preloadedUrls.clear()
+  warmDecodedImages.clear()
   savedVideoTimes.clear()
   clearGalleryVideoPool()
-  clearSceneFrameCache()
+  extraResetHook?.()
 }
 
-export function preloadImageUrl(url, revealKey = '') {
+export function isImageDecodedWarm(url) {
+  if (!url) return false
+  const img = warmDecodedImages.get(url)
+  return Boolean(img && img.complete && img.naturalWidth > 0)
+}
+
+export function preloadImageUrl(url, revealKey = '', keepWarm = false) {
   if (!url) return
-  if (preloadedUrls.has(url)) {
+  const existingWarm = warmDecodedImages.get(url)
+  if (existingWarm) {
+    warmDecodedImages.delete(url)
+    warmDecodedImages.set(url, existingWarm)
+    if (revealKey && existingWarm.complete && existingWarm.naturalWidth > 0) markMediaRevealed(revealKey)
+    return
+  }
+  if (preloadedUrls.has(url) && !keepWarm) {
     if (revealKey) markMediaRevealed(revealKey)
     return
   }
   preloadedUrls.add(url)
   trimSet(preloadedUrls, MAX_PRELOADED)
   const img = new Image()
+  if (!url.startsWith('data:') && !url.startsWith('blob:')) img.crossOrigin = 'anonymous'
   img.decoding = 'async'
-  const onDone = () => { if (revealKey) markMediaRevealed(revealKey) }
-  img.onload = onDone
+  let settled = false
+  const onDone = () => {
+    if (settled) return
+    settled = true
+    if (keepWarm && img.naturalWidth > 0) {
+      warmDecodedImages.set(url, img)
+      if (warmDecodedImages.size > MAX_WARM_DECODED) {
+        const oldest = warmDecodedImages.keys().next().value
+        if (oldest !== undefined) warmDecodedImages.delete(oldest)
+      }
+    }
+    if (revealKey) markMediaRevealed(revealKey)
+  }
   img.src = url
   if (typeof img.decode === 'function') {
-    img.decode().then(onDone, () => {})
+    img.decode().then(onDone, () => { if (img.complete && img.naturalWidth > 0) onDone() })
+  } else {
+    img.onload = onDone
   }
 }
 

@@ -18,6 +18,7 @@ serde_json = "1"
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tga"] }
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode"] }
+rayon = "1.10"
 rquickjs = { version = "0.14", features = ["loader"] }
 ab_glyph = "0.2"
 

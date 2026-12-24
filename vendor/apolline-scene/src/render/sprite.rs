@@ -62,7 +62,9 @@ impl Drawn {
             return;
         }
         sprite.shown = Some(at);
-        let (texture, place, _) = sprite.frames[at];
+        let Some(&(texture, place, _)) = sprite.frames.get(at) else {
+            return;
+        };
         let own = match self.chain.as_mut() {
             Some(chain) => {
                 chain.touch();

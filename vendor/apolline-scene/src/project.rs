@@ -196,6 +196,24 @@ pub struct TextureInput {
     pub texture: Arc<Texture>,
 }
 
+/// Sendable decoded 2D scene assets ready to finish script staging + GPU upload on the GL thread.
+pub struct PreparedAssets {
+    pub scene: Scene,
+    pub layers: Vec<Layer>,
+    user: serde_json::Map<String, Value>,
+}
+
+impl PreparedAssets {
+    pub fn into_prepared(self) -> Prepared {
+        Prepared {
+            scene: self.scene,
+            layers: self.layers,
+            user: self.user,
+            staged: None,
+        }
+    }
+}
+
 /// A complete supported 2D scene. Unsupported features are refused before a host replaces its
 /// current wallpaper, rather than silently leaving parts of the scene out.
 pub struct Prepared {
@@ -203,6 +221,8 @@ pub struct Prepared {
     pub layers: Vec<Layer>,
     /// The project's property values, which the scene's scripts read.
     user: serde_json::Map<String, Value>,
+    /// Pre-validated Stage from `prepare_inner`, reused on first `stage_best_effort` to avoid double QuickJS VM boot.
+    staged: Option<Option<crate::Stage>>,
 }
 
 impl Prepared {
@@ -212,7 +232,10 @@ impl Prepared {
         crate::Stage::new(&self.scene, &self.user)
     }
 
-    pub fn stage_best_effort(&self) -> Result<Option<crate::Stage>, Error> {
+    pub fn stage_best_effort(&mut self) -> Result<Option<crate::Stage>, Error> {
+        if let Some(cached) = self.staged.take() {
+            return Ok(cached);
+        }
         crate::Stage::new_best_effort(&self.scene, &self.user)
     }
 }
@@ -229,6 +252,7 @@ struct Resolved {
     solid: bool,
     sprite: bool,
     compose: bool,
+    system_texture: bool,
     puppet: Option<Arc<crate::puppet::Puppet>>,
 }
 
@@ -370,6 +394,12 @@ impl Project {
         self.prepare_inner(true, true)
     }
 
+    /// Best-effort CPU-only scene/texture/shader preparation without constructing the thread-local
+    /// QuickJS `Stage`, allowing heavy disk/decode work to run off the shared GL thread.
+    pub fn prepare_pointed_assets_best_effort(&self) -> Result<PreparedAssets, Error> {
+        self.prepare_assets_inner(true, true)
+    }
+
     /// A complete deterministic frame; pointer parallax and shaders that read the pointer see
     /// it at the centre until the host moves it with `Renderer::follow`.
     pub fn prepare_snapshot(&self) -> Result<Prepared, Error> {
@@ -377,6 +407,23 @@ impl Project {
     }
 
     fn prepare_inner(&self, allow_parallax: bool, best_effort: bool) -> Result<Prepared, Error> {
+        let assets = self.prepare_assets_inner(allow_parallax, best_effort)?;
+        // Scripts that fail refuse the scene here in strict mode; best-effort mode keeps
+        // running working scripts and drops individual broken decorative scripts.
+        let staged = if best_effort {
+            crate::Stage::new_best_effort(&assets.scene, &assets.user)?
+        } else {
+            crate::Stage::new(&assets.scene, &assets.user)?
+        };
+        Ok(Prepared {
+            scene: assets.scene,
+            layers: assets.layers,
+            user: assets.user,
+            staged: Some(staged),
+        })
+    }
+
+    fn prepare_assets_inner(&self, allow_parallax: bool, best_effort: bool) -> Result<PreparedAssets, Error> {
         let root = self.json(&self.scene)?;
         let mut scene = Scene::from_value(&root)?;
         let mut missing = scene.missing();
@@ -409,7 +456,10 @@ impl Project {
         }
         let (layers, skipped) =
             self.prepare_layers(&scene, crate::files::DECODED_BYTES, true, best_effort);
-        if !skipped.is_empty() && (!best_effort || layers.is_empty()) {
+        let has_video_tex_skip = skipped
+            .iter()
+            .any(|s| s.contains("video textures aren't read yet"));
+        if !skipped.is_empty() && (!best_effort || layers.is_empty() || has_video_tex_skip) {
             return Err(Error::Format(skipped.join("; ")));
         }
         if needs_perspective {
@@ -439,17 +489,11 @@ impl Project {
                 scene.undrawn(layer.object, *effect, why);
             }
         }
-        // Scripts that fail refuse the scene here in strict mode; best-effort mode keeps
-        // running working scripts and drops individual broken decorative scripts.
-        if best_effort {
-            let _ = crate::Stage::new_best_effort(&scene, &self.user())?;
-        } else {
-            self.stage(&scene)?;
-        }
-        Ok(Prepared {
+        let user = self.user();
+        Ok(PreparedAssets {
             scene,
             layers,
-            user: self.user(),
+            user,
         })
     }
 
@@ -489,17 +533,36 @@ impl Project {
         // Scripts may show a hidden layer, so a scripted scene keeps them all unless running in
         // best-effort preview mode where unreferenced hidden user-variant layers would waste VRAM.
         let scripted = !scene.scripts.is_empty();
-        let hidden_referenced = |at: usize, name: &str| -> bool {
-            if !best_effort {
+        let dynamic_layer_lookup = scene.scripts.iter().any(|s| {
+            s.source.contains("getLayerCount") || has_dynamic_get_layer(&s.source)
+        });
+        let hidden_referenced = |at: usize, _name: &str| -> bool {
+            if !best_effort || dynamic_layer_lookup {
                 return scripted;
             }
-            scene.animations.iter().any(|anim| anim.object == at)
-                || scene.scripts.iter().any(|script| {
-                    script.object == at
-                        || (!name.is_empty()
-                            && script.source.contains("getLayer")
-                            && script.source.contains(name))
-                })
+            let mut lineage = vec![at];
+            while let Some(node) = scene.tree.get(*lineage.last().unwrap_or(&at)) {
+                if !node.inherits {
+                    break;
+                }
+                let Some(parent) = node.parent else {
+                    break;
+                };
+                if lineage.contains(&parent) || lineage.len() > 32 {
+                    break;
+                }
+                lineage.push(parent);
+            }
+            lineage.into_iter().any(|idx| {
+                let nm = scene.names.get(idx).map(String::as_str).unwrap_or("");
+                scene.animations.iter().any(|anim| anim.object == idx)
+                    || scene.scripts.iter().any(|script| {
+                        script.object == idx
+                            || (!nm.is_empty()
+                                && script.source.contains("getLayer")
+                                && script.source.contains(nm))
+                    })
+            })
         };
         if scripted
             && scene
@@ -532,6 +595,8 @@ impl Project {
             .collect();
         if shown.len() > 4096 {
             skipped.push("scene exceeds 4096 layers".into());
+        } else {
+            self.prewarm_package_textures(&shown, still, remaining, &mut textures);
         }
         for (at, object) in shown.into_iter().take(4096) {
             let (name, layer) = match object {
@@ -631,6 +696,7 @@ impl Project {
                 solid: false,
                 sprite: false,
                 compose: false,
+                system_texture: false,
                 puppet: None,
             }
         } else {
@@ -651,16 +717,18 @@ impl Project {
                 .map_err(|reason| Error::Format(reason.clone()))?
                 .clone()
         };
-        let (effects, undrawn) = self.effects(image, textures, remaining, still, best_effort)?;
-        if best_effort
-            && resolved.solid
-            && !resolved.compose
-            && resolved.fragment.is_none()
-            && !undrawn.is_empty()
-        {
-            return Err(Error::Format(
-                "solid effect carrier has unsupported effects".into(),
-            ));
+        let (effects, undrawn, shown_failed) =
+            self.effects(image, textures, remaining, still, best_effort)?;
+        if best_effort {
+            let carrier = resolved.compose
+                || image.light_shafts_quad
+                || (resolved.solid && resolved.fragment.is_none())
+                || resolved.system_texture;
+            if (carrier && shown_failed) || (resolved.compose && effects.is_empty()) {
+                return Err(Error::Format(
+                    "solid effect carrier has unsupported effects".into(),
+                ));
+            }
         }
         let image = image.clone();
         // A plain colour or a composition layer is as big as the layer says, which effects
@@ -812,9 +880,41 @@ impl Project {
             solid: material.solid,
             sprite: material.sprite,
             compose: material.compose,
+            system_texture: material.system_texture,
             puppet,
         })
     }
+}
+
+fn has_dynamic_get_layer(source: &str) -> bool {
+    let mut rest = source;
+    while let Some(pos) = rest.find("getLayer(") {
+        let after = rest[pos + "getLayer(".len()..].trim_start();
+        let Some(quote) = after.as_bytes().first().copied().filter(|&b| b == b'"' || b == b'\'') else {
+            return true;
+        };
+        let bytes = after.as_bytes();
+        let mut i = 1;
+        let mut escaped = false;
+        let mut closed = None;
+        while i < bytes.len() {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == quote {
+                closed = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(end) = closed else { return true };
+        if !after[end + 1..].trim_start().starts_with(')') {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+    false
 }
 
 fn scripted(value: &Value) -> bool {

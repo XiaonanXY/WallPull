@@ -1,4 +1,3 @@
-import { useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import useEscapeLayer from '../../hooks/useEscapeLayer.js'
@@ -17,7 +16,7 @@ export default function ModalShell({
   onClose,
   priority = 50,
   variant = 'compact',
-  backdropClassName = 'z-55 bg-black/52 p-4 backdrop-blur-[3px]',
+  backdropClassName = 'z-55 bg-black/56 p-4',
   panelClassName = '',
   role = 'dialog',
   ariaLabel,
@@ -25,7 +24,6 @@ export default function ModalShell({
   asForm = false,
   onSubmit,
   dismissible = true,
-  initialFocusRef = null,
   children,
 }) {
   const reduceMotion = useReducedMotion()
@@ -33,14 +31,6 @@ export default function ModalShell({
   useEscapeLayer(Boolean(open), priority, () => {
     if (dismissible) onClose?.()
   })
-
-  useEffect(() => {
-    if (!open || !initialFocusRef) return undefined
-    const frame = globalThis.requestAnimationFrame(() => {
-      initialFocusRef.current?.focus?.({ preventScroll: true })
-    })
-    return () => globalThis.cancelAnimationFrame(frame)
-  }, [initialFocusRef, open])
 
   if (typeof document === 'undefined') return null
 
@@ -52,7 +42,7 @@ export default function ModalShell({
     <AnimatePresence>
       {open ? (
         <motion.div
-          className={`fixed inset-0 flex items-center justify-center ${backdropClassName}`}
+          className={`fixed inset-0 flex items-center justify-center overscroll-contain ${backdropClassName}`}
           style={ANIMATED_MODAL_BACKDROP_STYLE}
           {...backdropMotion}
           onMouseDown={event => {

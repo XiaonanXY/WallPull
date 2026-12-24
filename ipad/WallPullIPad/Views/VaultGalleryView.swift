@@ -109,8 +109,10 @@ struct VaultGalleryView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    @EnvironmentObject private var i18n: WallPullI18n
 
     @State private var showFilterPopover = false
+    @State private var showLanguagePopover = false
     @State private var showLocalSendSheet = false
     @State private var showSettingsSheet = false
     @State private var showDuplicateModal = false
@@ -123,7 +125,6 @@ struct VaultGalleryView: View {
     @State private var frameTracker = CardFrameTracker()
     @State private var studioItem: VaultItem?
     @State private var isSelecting = false
-    @State private var isSpringDragMode = false
     @State private var selectedIDs: Set<String> = []
     @State private var pendingSendItems: [VaultItem]?
     @State private var showPeerActionSheet = false
@@ -277,7 +278,6 @@ struct VaultGalleryView: View {
     }
 
     private func openItemWithFlip(_ item: VaultItem) {
-        SpringCardDragController.shared.cancelAllImmediately()
         if item.mediaType == .video && musicPlayer.isPlaying { musicPlayer.pausePlayback() }
         detailCoverImage = thumbCover(for: item); detailOriginRect = frameTracker.rect(for: item.id)
         isClosingDetail = false; selectedItemForDetail = item
@@ -317,26 +317,33 @@ struct VaultGalleryView: View {
             .accessibilityLabel(vault.activeFilterCount > 0 ? "筛选与排序（已启用 \(vault.activeFilterCount) 项）" : "筛选与排序")
             .popover(isPresented: $showFilterPopover, arrowEdge: .top) { FilterSortPopoverView(vault: vault) }
 
-            WallPullPillButton(title: isSelecting ? "完成" : "选择", fontSize: 13, foreground: isSelecting ? .white : .primary, fill: isSelecting ? vault.accentColor : pillFill, hPad: 12, height: 30) {
+            WallPullPillButton(title: isSelecting ? i18n.t.done : i18n.t.select, fontSize: 13, foreground: isSelecting ? .white : .primary, fill: isSelecting ? vault.accentColor : pillFill, hPad: 12, height: 30) {
                 isSelecting.toggle()
-                if isSelecting { isSpringDragMode = false; SpringCardDragController.shared.cancelAllImmediately() } else { selectedIDs.removeAll() }
+                if !isSelecting { selectedIDs.removeAll() }
             }
+
+            WallPullIslandDivider()
+            HeaderPeerStatusPill(localSend: localSend, disconnectedLabel: vault.customDisconnectedLabel.isEmpty ? i18n.t.connectPC : vault.effectiveDisconnectedLabel, colorScheme: colorScheme) { showLocalSendSheet = true }
+
             Button {
-                withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
-                    isSpringDragMode.toggle()
-                    if isSpringDragMode { isSelecting = false; selectedIDs.removeAll() } else { SpringCardDragController.shared.cancelAllImmediately() }
-                }
                 Haptics.impact(.light)
+                showLanguagePopover.toggle()
             } label: {
-                SpringDragHandIcon(active: isSpringDragMode).foregroundStyle(isSpringDragMode ? Color.white : Color.primary)
-                    .frame(width: 30, height: 30).background(isSpringDragMode ? vault.accentColor : pillFill, in: Circle())
+                Image(systemName: "globe")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(showLanguagePopover ? vault.accentColor : .primary)
+                    .frame(width: 30, height: 30)
+                    .background(showLanguagePopover ? vault.accentColor.opacity(0.14) : pillFill, in: Circle())
                     .wallPullMinimumHitArea(30, horizontal: false)
             }
             .buttonStyle(StickerPressButtonStyle())
-            .accessibilityLabel(isSpringDragMode ? "关闭卡片拖拽把玩模式" : "开启卡片拖拽把玩模式")
-
-            WallPullIslandDivider()
-            HeaderPeerStatusPill(localSend: localSend, disconnectedLabel: vault.effectiveDisconnectedLabel, colorScheme: colorScheme) { showLocalSendSheet = true }
+            .accessibilityLabel(i18n.t.languageA11y)
+            .popover(isPresented: $showLanguagePopover, arrowEdge: .top) {
+                WallPullLanguagePopover(i18n: i18n, accentColor: vault.accentColor) {
+                    showLanguagePopover = false
+                }
+                .preferredColorScheme(vault.appearanceMode.colorScheme)
+            }
 
             Button { Haptics.impact(.light); ThemeRippleController.shared.toggleAppearance(vault: vault, from: themeToggleAnchorView) } label: {
                 ThemeToggleSpinIcon(isDark: effectiveScheme == .dark)
@@ -357,7 +364,7 @@ struct VaultGalleryView: View {
             WallPullCircleButton(systemName: "gearshape.fill", size: 30, iconSize: 14, weight: .semibold, fill: pillFill, expandHorizontalHitArea: false) { showSettingsSheet = true }
         }
 
-        let categoryPicker = WallPullSegmentedPill(options: VaultCategoryFilter.allCases, selection: $vault.categoryFilter, label: \.rawValue, height: 36).fixedSize(horizontal: true, vertical: false)
+        let categoryPicker = WallPullSegmentedPill(options: VaultCategoryFilter.allCases, selection: $vault.categoryFilter, label: { i18n.t.categoryLabel($0) }, height: 36).fixedSize(horizontal: true, vertical: false)
         return VStack(spacing: 10) {
             HStack(spacing: 10) {
                 HStack(spacing: 8) {
@@ -391,7 +398,7 @@ struct VaultGalleryView: View {
                                         showFileSizeInSubtitle: vault.sortMode == .size, autoPlayVideo: vault.autoPlayGalleryVideos,
                                         isGalleryPaused: isFullscreenModalOpen, thumbRevision: vault.thumbRevision,
                                         frameTracker: frameTracker, isSelecting: isSelecting, isSelected: selectedIDs.contains(item.id),
-                                        isSpringDragMode: isSpringDragMode, isNewlyLanded: vault.newlyLandedIDs.contains(item.id),
+                                        isNewlyLanded: vault.newlyLandedIDs.contains(item.id),
                                         colorScheme: colorScheme, onSettledLanding: { vault.markLandedCompleted(item.id) },
                                         onTap: { if isSelecting { toggleSelection(item.id) } else { openItemWithFlip(item) } },
                                         onToggleSelectItem: { toggleSelection(item.id, enterMode: true) },
@@ -441,20 +448,20 @@ struct VaultGalleryView: View {
 
         return HStack(spacing: 12) {
             HStack(spacing: 5) {
-                RollingCounterText(value: selectedIDs.count, prefix: "已选 ", suffix: " 项")
+                RollingCounterText(value: selectedIDs.count, prefix: i18n.t.selectedPrefix, suffix: i18n.t.selectedSuffix)
                 Text("· \(formatFileSize(selectedBytes))")
             }
             .font(.system(size: 13.5, weight: .bold)).foregroundStyle(vault.accentColor)
             Divider().frame(height: 18)
-            Button(allFilteredSelected ? "全不选" : "全选") {
+            Button(allFilteredSelected ? i18n.t.deselectAll : i18n.t.selectAll) {
                 if allFilteredSelected { selectedIDs.subtract(filteredIDs) } else { selectedIDs.formUnion(filteredIDs) }
             }.font(.system(size: 13.5, weight: .medium))
             Button { vault.setFavorite(ids: selectedIDs, favorite: !allFav) } label: {
-                Label(allFav ? "取消喜欢" : "批量喜欢", systemImage: allFav ? "heart.slash" : "heart.fill").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Color(hex: "#FF4D6D"))
+                Label(allFav ? i18n.t.batchUnfav : i18n.t.batchFav, systemImage: allFav ? "heart.slash" : "heart.fill").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Color(hex: "#FF4D6D"))
             }
-            Button { Task { await vault.saveToPhotos(items: chosen) } } label: { Label("存入相册", systemImage: "square.and.arrow.down").font(.system(size: 13.5, weight: .semibold)) }
-            Button { openSendDialog(for: chosen) } label: { Label("发到设备", systemImage: "paperplane").font(.system(size: 13.5, weight: .semibold)) }
-            HoldToConfirmCapsule(title: "按住删除", icon: "trash.fill", duration: 0.85, tint: .red) {
+            Button { Task { await vault.saveToPhotos(items: chosen) } } label: { Label(i18n.t.saveToPhotos, systemImage: "square.and.arrow.down").font(.system(size: 13.5, weight: .semibold)) }
+            Button { openSendDialog(for: chosen) } label: { Label(i18n.t.sendToDevice, systemImage: "paperplane").font(.system(size: 13.5, weight: .semibold)) }
+            HoldToConfirmCapsule(title: i18n.t.holdDelete, icon: "trash.fill", duration: 0.85, tint: .red) {
                 vault.deleteItems(ids: selectedIDs); selectedIDs.removeAll(); isSelecting = false
             }
         }
@@ -466,18 +473,16 @@ struct VaultGalleryView: View {
         VStack(spacing: 18) {
             Spacer()
             Image(systemName: vault.items.isEmpty ? "tray.and.arrow.down.fill" : "sparkle.magnifyingglass").font(.system(size: 46)).foregroundStyle(vault.accentColor)
-            Text(vault.items.isEmpty ? "你的 iPad 离线壁纸库还是空的" : "没有符合当前筛选的壁纸").font(.title3.weight(.bold))
-            Text(vault.items.isEmpty
-                 ? "这里只保存你真正收进平板的 2D 场景原画、动态视频与背景音乐——断掉电脑照样离线秒开。现在就可以从已连接的电脑端一键挑图入库，或在电脑端右键「发到平板」。"
-                 : "换个分类、清空搜索词或重置全部筛选试试。")
+            Text(vault.items.isEmpty ? i18n.t.emptyTitle : i18n.t.emptyFilteredTitle).font(.title3.weight(.bold))
+            Text(vault.items.isEmpty ? i18n.t.emptyBody : i18n.t.emptyFilteredBody)
                 .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 460)
             HStack(spacing: 12) {
                 if vault.activeFilterCount > 0 {
-                    Button { vault.resetAllFilters() } label: { Label("重置全部筛选", systemImage: "arrow.counterclockwise").font(.system(size: 14, weight: .semibold)) }
+                    Button { vault.resetAllFilters() } label: { Label(i18n.t.resetFilters, systemImage: "arrow.counterclockwise").font(.system(size: 14, weight: .semibold)) }
                         .buttonStyle(.borderedProminent).tint(vault.accentColor)
                 } else {
                     EmptyStatePeerConnectButton(localSend: localSend, accentColor: vault.accentColor) { showLocalSendSheet = true }
-                    Button { showPhotoLibrarySheet = true } label: { Label("从相册导入", systemImage: "photo.on.rectangle").font(.system(size: 14, weight: .semibold)) }.buttonStyle(.bordered)
+                    Button { showPhotoLibrarySheet = true } label: { Label(i18n.t.importFromPhotos, systemImage: "photo.on.rectangle").font(.system(size: 14, weight: .semibold)) }.buttonStyle(.bordered)
                 }
             }
             Spacer()

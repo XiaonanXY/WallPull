@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
 
 # WallPull
 
@@ -520,6 +520,7 @@ WallPull/
 - **2D 场景渲染引擎致谢**：Windows 端内置 2D 场景壁纸实时动态渲染与离线录屏基于开源项目 **[Apolline Scene](https://github.com/Pisosenie/apolline-scene)**（MIT / Apache-2.0）进行本地集成与适配改造，相关源码归属与许可声明已完整保留于 `vendor/apolline-scene/`。
 - **跨端传输协议致谢**：双端局域网发现与两阶段文件传输模型的设计灵感参考并致敬开源项目 **[LocalSend](https://github.com/localsend/localsend)**（Apache-2.0，[LocalSend Protocol v2](https://github.com/localsend/protocol)），由 Rust 与 Swift 原生独立实现并运行于 WallPull 专属隔离频段，与原版 LocalSend 互不干扰。
 - **本地 AI 超分与补帧引擎致谢**：图片与视频双引擎本地离线 AI 超分与补帧能力按需调用 **[Video2X](https://github.com/k4yt3x/video2x)**（LGPL-3.0）、**[realcugan-ncnn-vulkan](https://github.com/nihui/realcugan-ncnn-vulkan)**（MIT）、**[upscayl-ncnn](https://github.com/upscayl/upscayl-ncnn)**（AGPL-3.0）、**[ONNX Runtime](https://github.com/microsoft/onnxruntime)**（MIT）及社区公开模型（Anime4K、RIFE、Real-ESRGAN、UltraSharpV2、AnimeSharp、Nomos / ClearReality 等），由用户按需独立下载至本地引擎目录，未静态编入主程序本体。
+- **动态图标、二维码与鼠标指针致谢**：核心动态矢量图标采用 **[lucide-react-motion](https://lucide-react-motion-site.vercel.app/)**（MIT），局域网配对二维码采用 **[qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator)**（MIT）；浅暗双主题自定义鼠标指针素材致谢 **`Eldiaz7`**（来源：致美化）。
 
 ---
 

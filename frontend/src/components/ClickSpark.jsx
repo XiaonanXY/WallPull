@@ -13,21 +13,22 @@ export default function ClickSpark({
   const canvasRef = useRef(null)
   const sparksRef = useRef([])
   const animationRef = useRef(0)
+  const sizeDirtyRef = useRef(true)
   const sparkColorRef = useRef(sparkColor)
   sparkColorRef.current = sparkColor
   const scale = Math.max(0, Number(sizePercent) || 0) / 100
   const effectiveDuration = duration * Math.max(1, Math.min(5, Math.sqrt(scale)))
 
-  const resizeCanvas = useCallback(() => {
+  const ensureCanvasSize = useCallback(() => {
     const canvas = canvasRef.current
-    if (!canvas) return
+    if (!canvas || !sizeDirtyRef.current) return
+    sizeDirtyRef.current = false
     const ratio = Math.min(globalThis.devicePixelRatio || 1, 2)
     canvas.width = Math.max(1, Math.round(globalThis.innerWidth * ratio))
     canvas.height = Math.max(1, Math.round(globalThis.innerHeight * ratio))
     canvas.style.width = `${globalThis.innerWidth}px`
     canvas.style.height = `${globalThis.innerHeight}px`
-    const context = canvas.getContext('2d')
-    context.setTransform(ratio, 0, 0, ratio, 0, 0)
+    canvas.getContext('2d')?.setTransform(ratio, 0, 0, ratio, 0, 0)
   }, [])
 
   const draw = useCallback(timestamp => {
@@ -40,7 +41,7 @@ export default function ClickSpark({
 
     context.clearRect(0, 0, globalThis.innerWidth, globalThis.innerHeight)
     sparksRef.current = sparksRef.current.filter(spark => {
-      const elapsed = timestamp - spark.startTime
+      const elapsed = Math.max(0, timestamp - spark.startTime)
       if (elapsed >= effectiveDuration) return false
 
       const progress = elapsed / effectiveDuration
@@ -68,29 +69,30 @@ export default function ClickSpark({
       animationRef.current = requestAnimationFrame(draw)
     } else {
       animationRef.current = 0
+      canvas.style.display = 'none'
     }
   }, [effectiveDuration, scale])
 
   const emit = useCallback((x, y) => {
     if (scale <= 0 || prefersReducedMotion()) return
+    const canvas = canvasRef.current
+    if (canvas && canvas.style.display === 'none') canvas.style.display = 'block'
+    ensureCanvasSize()
     const now = performance.now()
-    const burst = Array.from({ length: sparkCount }, (_, index) => ({
-      x,
-      y,
-      angle: (Math.PI * 2 * index) / sparkCount,
-      startTime: now,
-    }))
-    sparksRef.current.push(...burst)
-    if (!animationRef.current) {
-      animationRef.current = requestAnimationFrame(draw)
+    for (let i = 0; i < sparkCount; i++) {
+      sparksRef.current.push({ x, y, angle: (Math.PI * 2 * i) / sparkCount, startTime: now })
     }
-  }, [draw, scale, sparkCount])
+    if (!animationRef.current) animationRef.current = requestAnimationFrame(draw)
+  }, [draw, ensureCanvasSize, scale, sparkCount])
 
   useEffect(() => {
-    resizeCanvas()
-    globalThis.addEventListener('resize', resizeCanvas)
-    return () => globalThis.removeEventListener('resize', resizeCanvas)
-  }, [resizeCanvas])
+    const onResize = () => {
+      sizeDirtyRef.current = true
+      if (sparksRef.current.length > 0) ensureCanvasSize()
+    }
+    globalThis.addEventListener('resize', onResize, { passive: true })
+    return () => globalThis.removeEventListener('resize', onResize)
+  }, [ensureCanvasSize])
 
   useEffect(() => {
     const handleExternalSpark = event => {
@@ -108,13 +110,13 @@ export default function ClickSpark({
   }, [])
 
   const handleClick = event => {
-    if (event.target.closest('[data-spark="off"]')) return
+    if (event.detail === 0 || !(event.target instanceof Element) || event.target.closest('[data-spark="off"]')) return
     emit(event.clientX, event.clientY)
   }
 
   return (
     <div className="spark-root" onClickCapture={handleClick}>
-      <canvas ref={canvasRef} className="spark-canvas" aria-hidden="true" />
+      <canvas ref={canvasRef} className="spark-canvas" style={{ display: 'none' }} width={1} height={1} aria-hidden="true" />
       {children}
     </div>
   )

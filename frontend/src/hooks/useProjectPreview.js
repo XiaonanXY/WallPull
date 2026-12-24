@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
+import { clearSceneFrameCache, evictSceneFrameCache } from '../utils/sceneFrameCache.js'
 
 export default function useProjectPreview(sendNativeMessage) {
   const sceneListeners = useRef(new Map())
@@ -9,6 +10,7 @@ export default function useProjectPreview(sendNativeMessage) {
   const reset = useCallback(() => {
     staticScenes.current.clear()
     sceneListeners.current.clear()
+    clearSceneFrameCache()
     setRevisionById(new Map())
     setRevision(value => value + 1)
   }, [])
@@ -16,6 +18,7 @@ export default function useProjectPreview(sendNativeMessage) {
   const invalidate = useCallback(ids => {
     if (ids.length === 0) return
     const affected = new Set(ids)
+    evictSceneFrameCache(affected)
     for (const id of affected) staticScenes.current.delete(id)
     for (const [lease, listener] of sceneListeners.current) {
       if (affected.has(listener.id)) sceneListeners.current.delete(lease)

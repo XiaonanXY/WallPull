@@ -219,13 +219,17 @@ export default function TechText({
       ctx.globalAlpha = 1
     }
 
+    let paintedAccent = ''
     const tick = (now, forceSync = false) => {
       raf = 0
       const s = settingsRef.current
       if (!s || !alive) return
       const reduced = prefersReducedMotion()
       const idleOnly = !pointer.inside && kicks.length === 0 && glyphs.every(g => Math.abs(g.offset.y) < 0.05 && Math.abs(g.velocity.y) < 0.5)
-      if (!forceSync && (document.hidden || s.paused) && idleOnly) return
+      const dirty = sizeDirty || !layoutKey || String(s.accentColor || '') !== paintedAccent
+      if (!forceSync && (document.hidden || (s.paused && !dirty && idleOnly))) return
+      // Full native display refresh rate (no 30fps cap) so the logo sweep stays silky on 120/180Hz screens.
+      paintedAccent = String(s.accentColor || '')
 
       if (sizeDirty) {
         sizeDirty = false
@@ -396,7 +400,7 @@ export default function TechText({
       wake()
     }
     const onVis = () => { if (!document.hidden) wake() }
-    const onSyncPaint = () => { if (alive && visible) { refreshStyles(); cancelAnimationFrame(raf); raf = 0; tick(performance.now(), true) } }
+    const onSyncPaint = () => { if (alive && visible) { refreshStyles(); cancelAnimationFrame(raf); raf = 0; tick(performance.now(), true); wake() } }
 
     const cListeners = [['pointermove', onMove, { passive: true }], ['pointerenter', onMove, { passive: true }], ['pointerdown', onDown, { passive: true }], ['pointerup', onUp, { passive: true }], ['pointercancel', onUp, { passive: true }], ['pointerleave', onLeave, { passive: true }]]
     cListeners.forEach(([ev, fn, opts]) => container.addEventListener(ev, fn, opts))

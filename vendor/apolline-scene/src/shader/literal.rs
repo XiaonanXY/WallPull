@@ -28,7 +28,8 @@ pub(super) fn turned(source: &str) -> Result<String, Error> {
         };
         let number = fraction(&source[call.number.0..call.number.1]);
         let rest = fraction(source[call.rest..call.close].trim_end());
-        source.replace_range(call.number.0..call.close, &format!("{rest}, {number}"));
+        let sep = if rest.lines().last().is_some_and(|l| l.contains("//")) { "\n, " } else { ", " };
+        source.replace_range(call.number.0..call.close, &format!("{rest}{sep}{number}"));
         from = call.number.0;
     }
     Ok(source)

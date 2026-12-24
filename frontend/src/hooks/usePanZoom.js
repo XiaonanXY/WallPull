@@ -2,9 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { clamp } from '../appConfig.js'
 
 /**
- * Shared zoom & pointer-pan controller for WallpaperDetailDialog & SceneLayerStudioDialog.
- * Computes zoom/pan updates cleanly outside React state updaters and mutates DOM transform
- * directly during drag for zero per-frame React re-renders.
+ * Shared zoom & pointer-pan controller with double-click open bleed guard and direct DOM pan updates.
  */
 export default function usePanZoom({
   enabled = true,
@@ -22,30 +20,74 @@ export default function usePanZoom({
   const zoomRef = useRef(1)
   const panRef = useRef({ x: 0, y: 0 })
   const dragRef = useRef(null)
+  const stageDownCountRef = useRef(0)
 
   zoomRef.current = zoom
   panRef.current = pan
 
+  const clampPan = useCallback((rawX, rawY, z = zoomRef.current) => {
+    if (z <= 1) return { x: 0, y: 0 }
+    const el = stageRef.current
+    const w = el?.clientWidth || 0
+    const h = el?.clientHeight || 0
+    if (w <= 0 || h <= 0) return { x: rawX, y: rawY }
+    const maxX = Math.max(0, (w * (z - 1)) / 2)
+    const maxY = Math.max(0, (h * (z - 1)) / 2)
+    return { x: clamp(rawX, -maxX, maxX), y: clamp(rawY, -maxY, maxY) }
+  }, [])
+
+  const applyTransform = useCallback((nextPan, z) => {
+    if (!panTargetRef.current) return
+    panTargetRef.current.style.transform =
+      z <= 1 ? '' : `translate3d(${nextPan.x}px, ${nextPan.y}px, 0) scale(${z})`
+  }, [])
+
   const setZoom = useCallback(
-    nextRaw => {
+    (nextRaw, anchor = null) => {
+      const prev = zoomRef.current
       const next = clamp(Number(nextRaw) || 1, minZoom, maxZoom)
       zoomRef.current = next
       setZoomState(next)
       if (next <= 1) {
-        panRef.current = { x: 0, y: 0 }
-        setPan({ x: 0, y: 0 })
+        const zero = { x: 0, y: 0 }
+        panRef.current = zero
+        applyTransform(zero, 1)
+        setPan(zero)
+        return
       }
+      let nextX = panRef.current.x
+      let nextY = panRef.current.y
+      if (anchor && stageRef.current && prev > 0) {
+        const rect = stageRef.current.getBoundingClientRect()
+        if (rect.width > 0 && rect.height > 0) {
+          const cx = anchor.clientX - (rect.left + rect.width / 2)
+          const cy = anchor.clientY - (rect.top + rect.height / 2)
+          const ratio = next / prev
+          nextX = cx - (cx - nextX) * ratio
+          nextY = cy - (cy - nextY) * ratio
+        }
+      }
+      const bounded = clampPan(nextX, nextY, next)
+      panRef.current = bounded
+      applyTransform(bounded, next)
+      setPan(bounded)
     },
-    [maxZoom, minZoom],
+    [applyTransform, clampPan, maxZoom, minZoom],
   )
 
   const reset = useCallback(() => {
     zoomRef.current = 1
     panRef.current = { x: 0, y: 0 }
     dragRef.current = null
+    stageDownCountRef.current = 0
+    if (panTargetRef.current) panTargetRef.current.style.transform = ''
     setZoomState(1)
     setPan({ x: 0, y: 0 })
   }, [])
+
+  useEffect(() => {
+    if (!enabled) stageDownCountRef.current = 0
+  }, [enabled])
 
   useEffect(() => {
     reset()
@@ -62,7 +104,7 @@ export default function usePanZoom({
         wheelMode === 'multiplicative'
           ? cur * (event.deltaY < 0 ? 1.15 : 0.87)
           : cur + (event.deltaY < 0 ? wheelStep : -wheelStep)
-      setZoom(Number(raw.toFixed(2)))
+      setZoom(Number(raw.toFixed(2)), { clientX: event.clientX, clientY: event.clientY })
     }
     el.addEventListener('wheel', onWheel, { passive: false })
     return () => el.removeEventListener('wheel', onWheel)
@@ -70,7 +112,15 @@ export default function usePanZoom({
 
   const onPointerDown = useCallback(
     event => {
-      if (!enabled || zoomRef.current <= 1 || event.button !== 0) return
+      if (!enabled || event.button !== 0) return
+      if (
+        event.target instanceof Element &&
+        event.target.closest('button, [role="slider"], input, select, a, .wp-ruler-root')
+      ) {
+        return
+      }
+      stageDownCountRef.current += 1
+      if (zoomRef.current <= 1) return
       event.preventDefault()
       try {
         event.currentTarget.setPointerCapture(event.pointerId)
@@ -89,22 +139,23 @@ export default function usePanZoom({
     [enabled],
   )
 
-  const onPointerMove = useCallback(event => {
-    const drag = dragRef.current
-    if (!drag || drag.pointerId !== event.pointerId) return
-    const nextX = event.clientX - drag.originX
-    const nextY = event.clientY - drag.originY
-    drag.curX = nextX
-    drag.curY = nextY
-    drag.moved = true
-    if (panTargetRef.current) {
-      panTargetRef.current.style.transform = `translate3d(${nextX}px, ${nextY}px, 0) scale(${zoomRef.current})`
-    }
-  }, [])
+  const onPointerMove = useCallback(
+    event => {
+      const drag = dragRef.current
+      if (!drag || drag.pointerId !== event.pointerId) return
+      const bounded = clampPan(event.clientX - drag.originX, event.clientY - drag.originY, zoomRef.current)
+      drag.curX = bounded.x
+      drag.curY = bounded.y
+      drag.moved = true
+      applyTransform(bounded, zoomRef.current)
+    },
+    [applyTransform, clampPan],
+  )
 
   const onPointerEnd = useCallback(event => {
     const drag = dragRef.current
     if (!drag) return
+    if (event?.pointerId !== undefined && event.pointerId !== drag.pointerId) return
     if (event?.currentTarget?.hasPointerCapture?.(drag.pointerId)) {
       try {
         event.currentTarget.releasePointerCapture(drag.pointerId)
@@ -120,11 +171,20 @@ export default function usePanZoom({
     }
   }, [])
 
-  const onDoubleClick = useCallback(() => {
-    if (!enabled) return
-    if (zoomRef.current > 1) reset()
-    else setZoom(doubleClickZoom)
-  }, [doubleClickZoom, enabled, reset, setZoom])
+  const onDoubleClick = useCallback(
+    event => {
+      if (!enabled || stageDownCountRef.current < 2) return
+      if (
+        event?.target instanceof Element &&
+        event.target.closest('button, [role="slider"], input, select, a, .wp-ruler-root')
+      ) {
+        return
+      }
+      if (zoomRef.current > 1) reset()
+      else setZoom(doubleClickZoom)
+    },
+    [doubleClickZoom, enabled, reset, setZoom],
+  )
 
   const panHandlers = {
     onPointerDown,

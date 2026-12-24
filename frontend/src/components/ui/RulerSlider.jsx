@@ -36,6 +36,7 @@ export default function RulerSlider({
 
   useEffect(() => {
     if (snappedValue !== latestRef.current && !dragRef.current) {
+      if (wheelTimerRef.current) { globalThis.clearTimeout(wheelTimerRef.current); wheelTimerRef.current = null }
       latestRef.current = snappedValue
       animRef.current?.stop()
       if (reduced) pos.jump(snappedValue)
@@ -55,6 +56,7 @@ export default function RulerSlider({
   }
 
   const glideTo = next => {
+    if (wheelTimerRef.current) { globalThis.clearTimeout(wheelTimerRef.current); wheelTimerRef.current = null }
     const target = snap(next)
     animRef.current?.stop()
     emit(target)
@@ -66,10 +68,11 @@ export default function RulerSlider({
   const wheelHandlerRef = useRef(null)
   wheelHandlerRef.current = event => {
     event.stopPropagation()
-    if (Math.abs(event.deltaX) <= Math.abs(event.deltaY)) return
+    const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : -event.deltaY
+    if (!delta) return
     event.preventDefault()
     animRef.current?.stop()
-    const next = clamp(pos.get() + event.deltaX / perUnit, min, max)
+    const next = clamp(pos.get() + delta / perUnit, min, max)
     pos.set(next)
     emit(snap(next))
     if (wheelTimerRef.current) globalThis.clearTimeout(wheelTimerRef.current)
@@ -102,6 +105,7 @@ export default function RulerSlider({
         onPointerDown={e => {
           e.stopPropagation()
           if (disabled || e.button !== 0 || !e.isPrimary) return
+          if (wheelTimerRef.current) { globalThis.clearTimeout(wheelTimerRef.current); wheelTimerRef.current = null }
           animRef.current?.stop()
           try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* ignore */ }
           dragRef.current = { pointer: e.pointerId, x: e.clientX, from: pos.get(), moved: false }
@@ -131,7 +135,8 @@ export default function RulerSlider({
           }
           glideTo(pos.get())
         }}
-        onPointerCancel={() => { dragRef.current = null; setDragging(false); glideTo(pos.get()) }}
+        onPointerCancel={e => { if (!dragRef.current || dragRef.current.pointer !== e.pointerId) return; dragRef.current = null; setDragging(false); glideTo(pos.get()) }}
+        onLostPointerCapture={() => { if (!dragRef.current) return; dragRef.current = null; setDragging(false); glideTo(pos.get()) }}
         onKeyDown={e => {
           if (disabled) return
           const delta = e.shiftKey ? majorStep : step

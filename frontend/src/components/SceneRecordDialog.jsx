@@ -1,7 +1,8 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { ArrowCounterClockwise, CheckCircle, DownloadSimple, FilmReel, FolderOpen, FolderPlus, PaperPlaneTilt, VideoCamera, X } from '@phosphor-icons/react'
 import { formatBytes } from '../appConfig.js'
 import { useToolboxTask } from '../hooks/useActivityStore.js'
+import FfmpegStatusBanner from './ui/FfmpegStatusBanner.jsx'
 import LiquidToggle from './ui/LiquidToggle.jsx'
 import ModalShell from './ui/ModalShell.jsx'
 import ParticleWorkStage from './ui/ParticleFileStage.jsx'
@@ -35,6 +36,8 @@ export default function SceneRecordDialog({
   runningItem = null,
   isNative = false,
   hasIpadPeer = false,
+  ffmpegStatus = null,
+  sendNativeMessage = null,
   result = null,
   onStartRecord,
   onCancelRecord,
@@ -46,7 +49,11 @@ export default function SceneRecordDialog({
   const open = Boolean(item)
   const titleId = useId()
   const { busy, progress, cancelling } = useToolboxTask()
-  const isRecording = busy && progress?.taskKind === 'scene-record'
+  const lastKindRef = useRef(null)
+  if (!busy) lastKindRef.current = null
+  else if (progress?.taskKind && progress.taskKind !== 'cancelling') lastKindRef.current = progress.taskKind
+  const effectiveKind = progress?.taskKind === 'cancelling' ? lastKindRef.current : progress?.taskKind
+  const isRecording = busy && effectiveKind === 'scene-record'
   const isRecordingThis = isRecording && (!runningItem?.id || runningItem.id === item?.id)
   const isRecordingOther = isRecording && Boolean(runningItem?.id) && runningItem.id !== item?.id
   const showDone = Boolean(result && !isRecordingThis && (!result.wallpaperId || result.wallpaperId === item?.id))
@@ -58,10 +65,12 @@ export default function SceneRecordDialog({
   const [destination, setDestination] = useState('save-as')
 
   useEffect(() => {
-    if (open) {
-      setIncludeAudio(Boolean(item?.hasAudio))
-    }
+    if (open) setIncludeAudio(Boolean(item?.hasAudio))
   }, [open, item?.hasAudio])
+
+  useEffect(() => {
+    if (!hasIpadPeer && destination === 'send-ipad') setDestination('save-as')
+  }, [hasIpadPeer, destination])
 
   return (
     <ModalShell
@@ -71,7 +80,7 @@ export default function SceneRecordDialog({
       priority={65}
       variant="compact"
       ariaLabelledBy={titleId}
-      backdropClassName="z-65 bg-black/55 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-65 bg-black/58 p-4"
       panelClassName="w-full max-w-[540px] overflow-hidden rounded-[24px] border border-base-300 bg-base-100 p-6 text-base-content shadow-2xl"
     >
       <div className="flex items-center justify-between gap-3">
@@ -80,7 +89,7 @@ export default function SceneRecordDialog({
             <VideoCamera size={18} weight="fill" />
           </span>
           <div className="min-w-0">
-            <h2 id={titleId} className="truncate text-base font-semibold tracking-tight">录制 2D 动态场景视频</h2>
+            <h2 id={titleId} className="truncate text-base font-semibold">录制 2D 动态场景视频</h2>
             {item?.title ? <p className="truncate text-xs text-base-content/65">{item.title}</p> : null}
           </div>
         </div>
@@ -118,7 +127,7 @@ export default function SceneRecordDialog({
             onCancel={onCancelRecord}
           />
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-base-300/75 bg-base-200/45 px-3.5 py-2 text-xs text-base-content/72">
-            <span>关闭后将在后台继续录制，右下角可随时看进度</span>
+            <span>关闭后将在后台继续录制，顶部状态岛可随时查看进度</span>
             <button
               type="button"
               onClick={() => onClose?.()}
@@ -176,41 +185,31 @@ export default function SceneRecordDialog({
         </div>
       ) : (
         <div className="mt-5 space-y-4">
+          {ffmpegStatus && !ffmpegStatus.available && sendNativeMessage ? (
+            <FfmpegStatusBanner
+              compact status={ffmpegStatus} isNative={isNative}
+              onDownload={() => sendNativeMessage('ffmpeg.download.request', {})}
+              onCancelDownload={() => sendNativeMessage('ffmpeg.download.cancel', {})}
+              onRefresh={() => sendNativeMessage('ffmpeg.status.request', {})}
+              onOpenToolsDir={() => sendNativeMessage('ffmpeg.open-tools-dir.request', {})}
+              onPickExe={() => sendNativeMessage('ffmpeg.pick-exe.request', {})}
+              onClearCustom={() => sendNativeMessage('ffmpeg.clear-custom.request', {})}
+            />
+          ) : null}
           <div className="space-y-3 rounded-2xl border border-base-300/80 bg-base-200/42 p-4">
             <div className="flex items-center justify-between gap-3">
               <span className="text-xs font-medium text-base-content/78">录制时长</span>
-              <SegmentedControl
-                layoutId="scene-rec-dur"
-                ariaLabel="录制时长"
-                options={DURATION_OPTIONS}
-                value={durationSecs}
-                itemClassName="text-xs"
-                onChange={setDurationSecs}
-              />
+              <SegmentedControl layoutId="scene-rec-dur" ariaLabel="录制时长" options={DURATION_OPTIONS} value={durationSecs} itemClassName="text-xs" onChange={setDurationSecs} />
             </div>
 
             <div className="flex items-center justify-between gap-3">
               <span className="text-xs font-medium text-base-content/78">目标帧率</span>
-              <SegmentedControl
-                layoutId="scene-rec-fps"
-                ariaLabel="目标帧率"
-                options={FPS_OPTIONS}
-                value={fps}
-                itemClassName="text-xs"
-                onChange={setFps}
-              />
+              <SegmentedControl layoutId="scene-rec-fps" ariaLabel="目标帧率" options={FPS_OPTIONS} value={fps} itemClassName="text-xs" onChange={setFps} />
             </div>
 
             <div className="flex items-center justify-between gap-3">
               <span className="text-xs font-medium text-base-content/78">输出画质</span>
-              <SegmentedControl
-                layoutId="scene-rec-res"
-                ariaLabel="输出画质"
-                options={RESOLUTION_OPTIONS}
-                value={resolution}
-                itemClassName="text-xs"
-                onChange={setResolution}
-              />
+              <SegmentedControl layoutId="scene-rec-res" ariaLabel="输出画质" options={RESOLUTION_OPTIONS} value={resolution} itemClassName="text-xs" onChange={setResolution} />
             </div>
 
             {item?.hasAudio ? (

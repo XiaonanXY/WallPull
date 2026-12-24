@@ -319,7 +319,7 @@ impl Scene {
         let tree = tree(raw);
         let objects = effects::keep(
             hang(objects, &pose(&locals, &tree)),
-            effects::looked_up(raw),
+            effects::looked_up(root),
         );
         let mut scripts = scripts(raw, &objects);
         scripts.extend(general_scripts(general));
@@ -387,6 +387,7 @@ impl Scene {
             self.objects.get_mut(object)
             && let Some(found) = image.effects.iter_mut().find(|found| found.index == effect)
         {
+            found.visible = false;
             found.undrawn = Some(why.chars().take(300).collect());
         }
     }
@@ -543,14 +544,14 @@ fn object(value: &Value, canvas: (f32, f32)) -> Object {
                 .unwrap_or_default(),
         });
     }
-    if field("sound").is_some() {
+    let set = |key: &str| field(key).is_some_and(|value| !value.is_null());
+    if set("sound") {
         return Object::Sound;
     }
-    if field("light").is_some() {
+    if set("light") {
         return Object::Light;
     }
-    let set = |key: &str| field(key).is_some_and(|value| !value.is_null());
-    if !set("image") && !set("model") && !set("text") {
+    if !set("image") && !set("model") && !set("text") && !set("particle") {
         return Object::Group;
     }
     Object::Other
@@ -607,8 +608,13 @@ fn picture(value: &Value, model: &str) -> Image {
             .flatten()
             .filter(|layer| flag(layer.get("visible")).unwrap_or(true))
             .filter_map(|layer| {
+                let anim_id = match layer.get("animation").map(plain) {
+                    Some(Value::Number(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok())?,
+                    Some(Value::String(s)) => s.trim().parse::<u32>().ok()?,
+                    _ => return None,
+                };
                 Some(crate::puppet::Posed {
-                    animation: number(layer.get("animation"))? as u32,
+                    animation: anim_id,
                     rate: number(layer.get("rate")).unwrap_or(1.0),
                     blend: number(layer.get("blend")).unwrap_or(1.0),
                     additive: flag(layer.get("additive")).unwrap_or(false),
@@ -1045,5 +1051,24 @@ mod tests {
             (scene.scripts[0].object, &scene.scripts[0].target),
             (0, &Target::Object("text"))
         );
+    }
+
+    #[test]
+    fn negative_animation_sentinel_and_null_light_are_ignored_cleanly() {
+        let scene = Scene::parse(
+            r#"{"general": {"orthogonalprojection": {"width": 1920, "height": 1080}}, "objects": [
+                {"id": 1, "name": "grp", "light": null, "sound": null},
+                {"id": 2, "parent": 1, "name": "hero", "image": "models/hero.json",
+                 "animationlayers": [{"animation": -1, "visible": true}, {"animation": 0, "visible": true, "rate": 1.0, "blend": 1.0}]}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(!scene.missing().contains(&super::Missing::Lights));
+        assert!(matches!(scene.objects[0], Object::Group));
+        let Object::Image(hero) = &scene.objects[1] else {
+            panic!("expected hero image");
+        };
+        assert_eq!(hero.animations.len(), 1);
+        assert_eq!(hero.animations[0].animation, 0);
     }
 }

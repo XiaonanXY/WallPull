@@ -288,14 +288,14 @@ pub(super) fn refusals(root: &Value) -> Vec<Missing> {
         };
         let set = |key: &str| fields.get(key).is_some_and(|value| !value.is_null());
         let light_shafts_quad = super::is_light_shafts_quad(object);
-        let lettered = !set("particle") && !set("image") && set("text");
-        let known = if set("particle") {
-            PARTICLES
-        } else if set("image") || light_shafts_quad {
+        let lettered = text(fields.get("image")).is_none() && !light_shafts_quad && set("text");
+        let known = if text(fields.get("image")).is_some() || light_shafts_quad {
             IMAGE
         } else if lettered {
             TEXT
-        } else if !["model", "text", "sound", "light"]
+        } else if text(fields.get("particle")).is_some() {
+            PARTICLES
+        } else if !["image", "model", "text", "particle", "sound", "light"]
             .iter()
             .any(|key| set(key))
         {

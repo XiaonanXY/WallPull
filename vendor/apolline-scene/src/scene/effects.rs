@@ -40,10 +40,35 @@ pub(super) fn listed(value: Option<&Value>) -> Vec<Effect> {
 /// Drops the hidden effects nothing can show: those without a script on whether they are,
 /// in a scene whose scripts don't look effects up.
 pub(super) fn keep(mut objects: Vec<Object>, looked_up: bool) -> Vec<Object> {
+    let has_pass_script = |effect: &Effect| {
+        effect
+            .value
+            .get("passes")
+            .and_then(Value::as_array)
+            .is_some_and(|passes| {
+                passes.iter().any(|p| {
+                    p.get("constantshadervalues")
+                        .and_then(Value::as_object)
+                        .is_some_and(|vals| {
+                            vals.values().any(|v| {
+                                script(Some(v)).is_some_and(|fields| {
+                                    fields
+                                        .get("script")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|src| src.contains("thisEffect"))
+                                })
+                            })
+                        })
+                })
+            })
+    };
     for object in &mut objects {
         if let Object::Image(image) | Object::Text(Text { layer: image, .. }) = object {
             image.effects.retain(|effect| {
-                effect.visible || looked_up || script(effect.value.get("visible")).is_some()
+                effect.visible
+                    || looked_up
+                    || script(effect.value.get("visible")).is_some()
+                    || has_pass_script(effect)
             });
         }
     }
@@ -51,7 +76,7 @@ pub(super) fn keep(mut objects: Vec<Object>, looked_up: bool) -> Vec<Object> {
 }
 
 /// Whether any script in the scene asks a layer for its effects.
-pub(super) fn looked_up(raw: &[Value]) -> bool {
+pub(super) fn looked_up(root: &Value) -> bool {
     fn asks(value: &Value) -> bool {
         match value {
             Value::Object(fields) => fields.iter().any(|(key, value)| {
@@ -65,7 +90,7 @@ pub(super) fn looked_up(raw: &[Value]) -> bool {
             _ => false,
         }
     }
-    raw.iter().any(asks)
+    asks(root)
 }
 
 /// The scripts on an object's kept effects: on whether each is shown, then on its passes'

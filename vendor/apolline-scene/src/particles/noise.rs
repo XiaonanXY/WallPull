@@ -3,13 +3,16 @@
 
 /// Noise at `at`, about -1 to 1, changing smoothly from one whole number to the next.
 pub fn noise(seed: u64, at: [f64; 3]) -> f32 {
+    if !at.iter().all(|v| v.is_finite()) {
+        return 0.0;
+    }
     let cell = at.map(f64::floor);
     let within = [0, 1, 2].map(|axis| (at[axis] - cell[axis]) as f32);
     let eased = within.map(|t| t * t * t * (t * (t * 6.0 - 15.0) + 10.0));
     let mut total = 0.0;
     for corner in 0..8u32 {
         let side = [corner & 1, (corner >> 1) & 1, (corner >> 2) & 1].map(|bit| bit as f32);
-        let lattice = [0, 1, 2].map(|axis| cell[axis] as i64 + side[axis] as i64);
+        let lattice = [0, 1, 2].map(|axis| (cell[axis] as i64).wrapping_add(side[axis] as i64));
         let gradient = gradient(seed, lattice);
         let mut dot = 0.0;
         let mut weight = 1.0;
@@ -30,13 +33,16 @@ pub fn noise(seed: u64, at: [f64; 3]) -> f32 {
 /// and its weights, and each corner's one hash gives all three directions from its own bits:
 /// turbulence asks for this per particle per step.
 pub fn field(seed: u64, at: [f64; 3]) -> [f32; 3] {
+    if !at.iter().all(|v| v.is_finite()) {
+        return [0.0; 3];
+    }
     let cell = at.map(f64::floor);
     let within = [0, 1, 2].map(|axis| (at[axis] - cell[axis]) as f32);
     let eased = within.map(|t| t * t * t * (t * (t * 6.0 - 15.0) + 10.0));
     let mut total = [0.0f32; 3];
     for corner in 0..8u32 {
         let side = [corner & 1, (corner >> 1) & 1, (corner >> 2) & 1];
-        let lattice = [0, 1, 2].map(|axis| cell[axis] as i64 + i64::from(side[axis]));
+        let lattice = [0, 1, 2].map(|axis| (cell[axis] as i64).wrapping_add(i64::from(side[axis])));
         let mut weight = 1.0;
         let mut offset = [0.0f32; 3];
         for axis in 0..3 {

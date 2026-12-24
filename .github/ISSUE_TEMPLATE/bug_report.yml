@@ -1,4 +1,4 @@
-name: Bug 反馈 / 问题报告
+﻿name: Bug 反馈 / 问题报告
 description: 遇到崩溃、解包异常、壁纸无法导出或界面显示问题？欢迎提交详细信息。
 title: "[Bug]: "
 labels: ["bug"]
@@ -12,7 +12,7 @@ body:
     attributes:
       label: 软件版本
       description: 可在「设置 → 关于与反馈」中查看当前版本号
-      placeholder: "例如：v1.0.6"
+      placeholder: "例如：v1.0.8"
     validations:
       required: true
   - type: input

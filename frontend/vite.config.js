@@ -11,6 +11,7 @@ export default defineConfig({
         codeSplitting: {
           groups: [
             { name: 'vendor-motion', test: /node_modules[\\/]motion/ },
+            { name: 'vendor-icons', test: /node_modules[\\/]@phosphor-icons/ },
           ],
         },
       },

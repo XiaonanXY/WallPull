@@ -16,7 +16,11 @@ export default function useIsDarkTheme() {
     sync()
     const observer = new MutationObserver(sync)
     observer.observe(el, { attributes: true, attributeFilter: ['data-theme', 'class'] })
-    return () => observer.disconnect()
+    globalThis.addEventListener('wp-theme-sync', sync)
+    return () => {
+      observer.disconnect()
+      globalThis.removeEventListener('wp-theme-sync', sync)
+    }
   }, [])
 
   return isDark

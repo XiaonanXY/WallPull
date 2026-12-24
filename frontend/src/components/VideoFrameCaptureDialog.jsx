@@ -32,7 +32,7 @@ export default function VideoFrameCaptureDialog({
   return (
     <ModalShell
       open={Boolean(open && capture)} onClose={onClose} priority={70} variant="compact" ariaLabel="视频当前帧高清截图"
-      backdropClassName="z-70 bg-black/58 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-70 bg-black/62 p-4"
       panelClassName="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-[24px] border border-base-300/85 bg-base-100 text-base-content shadow-2xl"
     >
       {capture ? (

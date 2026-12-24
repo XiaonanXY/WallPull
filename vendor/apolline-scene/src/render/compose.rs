@@ -23,6 +23,7 @@ impl Frame {
                 Some((texture, made)) if made == size => texture,
                 held => {
                     if let Some((texture, _)) = held {
+                        self.0.set(None);
                         gl.delete_texture(texture);
                     }
                     let texture = gl.create_texture().ok()?;

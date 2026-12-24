@@ -1,4 +1,5 @@
-use crate::tray::{CMD_TRAY_EXIT, CMD_TRAY_OPEN_EXPORT, CMD_TRAY_RANDOM_ALL, CMD_TRAY_RANDOM_FAV, CMD_TRAY_SHOW};
+use crate::tray::{CMD_TRAY_BOSS_KEY, CMD_TRAY_EXIT, CMD_TRAY_OPEN_EXPORT, CMD_TRAY_RANDOM_ALL, CMD_TRAY_RANDOM_FAV, CMD_TRAY_SHOW};
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +17,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_LBUTTON,
+    VK_RBUTTON, VK_RETURN, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -40,7 +44,6 @@ enum MenuEntryKind {
 }
 struct MenuRowRect { kind: MenuEntryKind, rect: RECT }
 
-/// Cached GDI palette + font owned by the popup window (zero GDI allocations on hover repaints).
 struct GdiResources {
     font: HFONT, null_pen: HPEN, sep_pen: HPEN, bg_brush: HBRUSH, hover_brush: HBRUSH,
     danger_hover_brush: HBRUSH, dot_brush: HBRUSH, fg_col: COLORREF, muted_col: COLORREF, danger_col: COLORREF,
@@ -85,13 +88,27 @@ impl Drop for GdiResources {
 }
 
 struct PopupState {
-    rows: Vec<MenuRowRect>, hovered: Option<usize>, selected_cmd: Option<u32>,
-    done: bool, ready: bool, tracking_mouse: bool, scale: f32, gdi: GdiResources,
+    rows: Vec<MenuRowRect>,
+    hovered: Cell<Option<usize>>,
+    selected_cmd: Cell<Option<u32>>,
+    done: Cell<bool>,
+    ready: Cell<bool>,
+    mouse_was_up: Cell<bool>,
+    tracking_mouse: Cell<bool>,
+    scale: f32,
+    gdi: GdiResources,
 }
 
 pub fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
     let t = hex.trim().trim_start_matches('#');
-    if t.len() == 6 && let (Ok(r), Ok(g), Ok(b)) = (u8::from_str_radix(&t[0..2], 16), u8::from_str_radix(&t[2..4], 16), u8::from_str_radix(&t[4..6], 16)) {
+    if t.is_ascii()
+        && t.len() == 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&t[0..2], 16),
+            u8::from_str_radix(&t[2..4], 16),
+            u8::from_str_radix(&t[4..6], 16),
+        )
+    {
         return (r, g, b);
     }
     (124, 58, 237)
@@ -124,7 +141,14 @@ fn action_row(cmd: u32, label: &str, enabled: bool, primary_dot: bool, danger: b
     MenuEntryKind::Action { cmd, label_w: OsStr::new(label).encode_wide().collect(), enabled, primary_dot, danger }
 }
 
-pub fn show_tray_popup_menu(owner_hwnd: HWND, is_dark: bool, spark_color_hex: &str, has_favorites: bool, has_wallpapers: bool) -> Option<u32> {
+pub fn show_tray_popup_menu(
+    owner_hwnd: HWND,
+    is_dark: bool,
+    spark_color_hex: &str,
+    has_favorites: bool,
+    has_wallpapers: bool,
+    boss_mode_active: bool,
+) -> Option<u32> {
     if MENU_OPEN_GUARD.swap(true, Ordering::AcqRel) { return None; }
     struct ResetGuard;
     impl Drop for ResetGuard { fn drop(&mut self) { MENU_OPEN_GUARD.store(false, Ordering::Release); } }
@@ -141,8 +165,10 @@ pub fn show_tray_popup_menu(owner_hwnd: HWND, is_dark: bool, spark_color_hex: &s
         let scale = (dpi.max(96) as f32) / 96.0;
         let (pad, menu_w, row_h, sep_h) = (scale_px(8, scale), scale_px(268, scale), scale_px(38, scale), scale_px(11, scale));
 
+        let boss_label = if boss_mode_active { "老板键：恢复原桌面壁纸" } else { "老板键：切回系统默认壁纸" };
         let entries = [
             action_row(CMD_TRAY_SHOW, "显示 WallPull 主窗口", true, true, false), MenuEntryKind::Separator,
+            action_row(CMD_TRAY_BOSS_KEY, boss_label, true, boss_mode_active, false),
             action_row(CMD_TRAY_RANDOM_FAV, "随机设为桌面（收藏壁纸）", has_favorites, false, false),
             action_row(CMD_TRAY_RANDOM_ALL, "随机设为桌面（全库抽取）", has_wallpapers, false, false),
             action_row(CMD_TRAY_OPEN_EXPORT, "打开默认导出目录", true, false, false), MenuEntryKind::Separator,
@@ -169,7 +195,14 @@ pub fn show_tray_popup_menu(owner_hwnd: HWND, is_dark: bool, spark_color_hex: &s
         let Ok(popup_hwnd) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, MENU_CLASS_NAME, w!(""), WS_POPUP, x, pos_y, menu_w, menu_h, Some(owner_hwnd), None, Some(hinst.into()), None) else { return None };
 
         let state_ptr = Box::into_raw(Box::new(PopupState {
-            rows, hovered: None, selected_cmd: None, done: false, ready: false, tracking_mouse: false, scale,
+            rows,
+            hovered: Cell::new(None),
+            selected_cmd: Cell::new(None),
+            done: Cell::new(false),
+            ready: Cell::new(false),
+            mouse_was_up: Cell::new(false),
+            tracking_mouse: Cell::new(false),
+            scale,
             gdi: GdiResources::new(is_dark, parse_hex_rgb(spark_color_hex), scale),
         }));
         SetWindowLongPtrW(popup_hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -181,21 +214,28 @@ pub fn show_tray_popup_menu(owner_hwnd: HWND, is_dark: bool, spark_color_hex: &s
 
         let _ = ShowWindow(popup_hwnd, SW_SHOW);
         let _ = SetForegroundWindow(popup_hwnd);
-        (*state_ptr).ready = true;
+        let state = &*state_ptr;
+        state.ready.set(true);
+        let timer_id = SetTimer(Some(popup_hwnd), 1, 80, None);
 
         let mut msg = MSG::default();
-        while !(*state_ptr).done {
+        while !state.done.get() {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == WM_QUIT { PostQuitMessage(msg.wParam.0 as i32); (*state_ptr).done = true; break; }
+                if msg.message == WM_QUIT {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    state.done.set(true);
+                    break;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
-                if (*state_ptr).done { break; }
+                if state.done.get() { break; }
             }
-            if !(*state_ptr).done { let _ = WaitMessage(); }
+            if !state.done.get() { let _ = WaitMessage(); }
         }
+        if timer_id != 0 { let _ = KillTimer(Some(popup_hwnd), 1); }
         SetWindowLongPtrW(popup_hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(popup_hwnd);
-        let result = Box::from_raw(state_ptr).selected_cmd;
+        let result = Box::from_raw(state_ptr).selected_cmd.get();
         if !owner_hwnd.0.is_null() { let _ = PostMessageW(Some(owner_hwnd), WM_NULL, WPARAM(0), LPARAM(0)); }
         result
     }
@@ -211,7 +251,7 @@ fn hit_test_row(state: &PopupState, x: i32, y: i32) -> Option<usize> {
 fn step_focus_row(state: &PopupState, dir: isize) -> Option<usize> {
     let enabled: Vec<usize> = state.rows.iter().enumerate().filter_map(|(i, r)| matches!(r.kind, MenuEntryKind::Action { enabled: true, .. }).then_some(i)).collect();
     if enabled.is_empty() { return None; }
-    let Some(cur) = state.hovered else { return Some(if dir >= 0 { enabled[0] } else { *enabled.last()? }) };
+    let Some(cur) = state.hovered.get() else { return Some(if dir >= 0 { enabled[0] } else { *enabled.last()? }) };
     let pos = enabled.iter().position(|&i| i == cur).unwrap_or(0) as isize;
     Some(enabled[(pos + dir).rem_euclid(enabled.len() as isize) as usize])
 }
@@ -249,7 +289,7 @@ unsafe fn paint_menu(hwnd: HWND, state: &PopupState) {
                     SelectObject(mem_dc, old_p);
                 }
                 MenuEntryKind::Action { label_w, enabled, primary_dot, danger, .. } => {
-                    let is_hovered = state.hovered == Some(idx) && *enabled;
+                    let is_hovered = state.hovered.get() == Some(idx) && *enabled;
                     if is_hovered {
                         let (old_p, old_b) = (SelectObject(mem_dc, g.null_pen.into()), SelectObject(mem_dc, (if *danger { g.danger_hover_brush } else { g.hover_brush }).into()));
                         let _ = RoundRect(mem_dc, row.rect.left, row.rect.top, row.rect.right, row.rect.bottom, pill_r, pill_r);
@@ -281,41 +321,83 @@ unsafe fn paint_menu(hwnd: HWND, state: &PopupState) {
 }
 
 unsafe extern "system" fn tray_menu_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PopupState;
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PopupState;
     if ptr.is_null() { return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }; }
-    let state = unsafe { &mut *ptr };
+    let state = unsafe { &*ptr };
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => { unsafe { paint_menu(hwnd, state) }; LRESULT(0) }
         WM_MOUSEMOVE => {
-            if !state.tracking_mouse {
-                state.tracking_mouse = true;
+            if !state.tracking_mouse.get() {
+                state.tracking_mouse.set(true);
                 let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                 let _ = unsafe { TrackMouseEvent(&mut tme) };
             }
             let hit = hit_test_row(state, (lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
-            if hit != state.hovered { state.hovered = hit; let _ = unsafe { InvalidateRect(Some(hwnd), None, false) }; }
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => { state.tracking_mouse = false; if state.hovered.take().is_some() { let _ = unsafe { InvalidateRect(Some(hwnd), None, false) }; } LRESULT(0) }
-        WM_LBUTTONUP => {
-            if let Some(idx) = hit_test_row(state, (lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32)
-                && let MenuEntryKind::Action { cmd, enabled: true, .. } = state.rows[idx].kind { state.selected_cmd = Some(cmd); }
-            state.done = true; LRESULT(0)
-        }
-        WM_KEYDOWN => {
-            let vk = wparam.0 as u16;
-            if vk == VK_ESCAPE.0 { state.selected_cmd = None; state.done = true; }
-            else if vk == VK_DOWN.0 || vk == VK_UP.0 {
-                state.hovered = step_focus_row(state, if vk == VK_DOWN.0 { 1 } else { -1 });
+            if hit != state.hovered.get() {
+                state.hovered.set(hit);
                 let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
-            } else if vk == VK_RETURN.0 && let Some(idx) = state.hovered && let MenuEntryKind::Action { cmd, enabled: true, .. } = state.rows[idx].kind {
-                state.selected_cmd = Some(cmd); state.done = true;
             }
             LRESULT(0)
         }
-        WM_ACTIVATE => { if state.ready && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE { state.done = true; } LRESULT(0) }
-        WM_CANCELMODE | WM_RBUTTONUP | WM_DESTROY => { state.done = true; LRESULT(0) }
+        WM_MOUSELEAVE => {
+            state.tracking_mouse.set(false);
+            if state.hovered.take().is_some() { let _ = unsafe { InvalidateRect(Some(hwnd), None, false) }; }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if let Some(idx) = hit_test_row(state, (lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32)
+                && let MenuEntryKind::Action { cmd, enabled: true, .. } = state.rows[idx].kind
+            {
+                state.selected_cmd.set(Some(cmd));
+            }
+            state.done.set(true);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            if vk == VK_ESCAPE.0 {
+                state.selected_cmd.set(None);
+                state.done.set(true);
+            } else if vk == VK_DOWN.0 || vk == VK_UP.0 {
+                state.hovered.set(step_focus_row(state, if vk == VK_DOWN.0 { 1 } else { -1 }));
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            } else if vk == VK_RETURN.0
+                && let Some(idx) = state.hovered.get()
+                && let MenuEntryKind::Action { cmd, enabled: true, .. } = state.rows[idx].kind
+            {
+                state.selected_cmd.set(Some(cmd));
+                state.done.set(true);
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if state.ready.get() && (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE { state.done.set(true); }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if state.ready.get() {
+                if (unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } as u16 & 0x8000) != 0 {
+                    state.selected_cmd.set(None);
+                    state.done.set(true);
+                } else {
+                    let l_down = (unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } as u16 & 0x8000) != 0;
+                    let r_down = (unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON.0)) } as u16 & 0x8000) != 0;
+                    if !l_down && !r_down {
+                        state.mouse_was_up.set(true);
+                    } else if state.mouse_was_up.get() {
+                        let (mut pt, mut wr) = (POINT::default(), RECT::default());
+                        if unsafe { GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut wr).is_ok() }
+                            && (pt.x < wr.left || pt.x >= wr.right || pt.y < wr.top || pt.y >= wr.bottom)
+                        {
+                            state.done.set(true);
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CANCELMODE | WM_RBUTTONUP | WM_DESTROY => { state.done.set(true); LRESULT(0) }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -326,5 +408,11 @@ mod tests {
     #[test]
     fn parses_hex_and_converts_bgr_colorref() {
         assert_eq!((parse_hex_rgb("#2563eb"), parse_hex_rgb("invalid"), rgb_to_colorref(37, 99, 235).0, blend_rgb((255, 255, 255), (0, 0, 0), 0.10)), ((37, 99, 235), (124, 58, 237), 0x00EB6325, (230, 230, 230)));
+    }
+
+    #[test]
+    fn parse_hex_rgb_rejects_multibyte_utf8_without_panicking() {
+        assert_eq!(parse_hex_rgb("#汉字"), (124, 58, 237));
+        assert_eq!(parse_hex_rgb("颜色"), (124, 58, 237));
     }
 }

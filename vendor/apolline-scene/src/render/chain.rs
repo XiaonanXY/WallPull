@@ -23,6 +23,7 @@ pub(super) struct Chain {
     passes: Vec<Pass>,
     shown: Vec<bool>,
     animated: bool,
+    opaque: bool,
     /// The last screen size and base fill, both visible to effects.
     drawn: Cell<Option<DrawKey>>,
 }
@@ -31,6 +32,7 @@ pub(super) struct Chain {
 struct DrawKey {
     screen: (u32, u32),
     base_tint: [f32; 4],
+    daytime_bits: u32,
 }
 
 /// Which pass of which of the layer's effects a step draws, and the material values its
@@ -84,6 +86,7 @@ impl Chain {
         passes: Vec<Pass>,
         scales: &[u32],
         animated: bool,
+        opaque: bool,
     ) -> Result<Self, Error> {
         let shown = std::iter::once(true)
             .chain(passes.iter().map(|pass| pass.visible))
@@ -114,6 +117,7 @@ impl Chain {
                 passes,
                 shown,
                 animated,
+                opaque,
                 drawn: Cell::new(None),
             })
         }
@@ -166,6 +170,10 @@ impl Chain {
             .filter(|&(at, &shown)| shown && (at == 0 || self.passes[at - 1].target.is_none()))
             .count();
         self.targets[(drawn - 1) % 2].texture
+    }
+
+    pub fn depends_on(&self, object: usize) -> bool {
+        self.passes.iter().any(|p| p.composites.iter().any(|&(_, src)| src == object))
     }
 
     /// The steps that draw a pass of the layer's effect `effect`, with the pass each draws.
@@ -230,7 +238,11 @@ impl Chain {
             step.sheet = Some(place);
             step
         });
-        let draw_key = DrawKey { screen, base_tint };
+        let draw_key = DrawKey {
+            screen,
+            base_tint,
+            daytime_bits: inputs.daytime.to_bits(),
+        };
         if self.drawn.get() == Some(draw_key) && !self.animated {
             return;
         }
@@ -261,10 +273,15 @@ impl Chain {
                     ),
                     None => (&self.targets[drawn % 2], self.size),
                 };
+                let into_picture = pass.is_none_or(|pass| pass.target.is_none());
+                let lock_opaque_alpha = self.opaque && into_picture;
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.framebuffer));
                 gl.viewport(0, 0, size.0 as i32, size.1 as i32);
-                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear_color(0.0, 0.0, 0.0, if lock_opaque_alpha { 1.0 } else { 0.0 });
                 gl.clear(glow::COLOR_BUFFER_BIT);
+                if lock_opaque_alpha {
+                    gl.color_mask(true, true, true, false);
+                }
                 let program = &programs[step.program];
                 gl.use_program(Some(program.id));
                 gl.bind_vertex_array(Some(program.vao));
@@ -312,7 +329,10 @@ impl Chain {
                 let tint = if at == 0 { base_tint } else { [1.0; 4] };
                 super::bind(gl, program, step, &WHOLE, &placed, units, tint, &reads);
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-                if pass.is_none_or(|pass| pass.target.is_none()) {
+                if lock_opaque_alpha {
+                    gl.color_mask(true, true, true, true);
+                }
+                if into_picture {
                     drawn += 1;
                 }
             }

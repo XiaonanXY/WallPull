@@ -85,9 +85,13 @@ impl Pose {
 
     fn mix(&self, other: &Pose, along: f32) -> Pose {
         let lerp = |a: f32, b: f32| a + (b - a) * along;
+        let shortest = |from: f32, to: f32| {
+            (to - from + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI
+        };
         Pose {
             position: [0, 1].map(|axis| lerp(self.position[axis], other.position[axis])),
-            angle: lerp(self.angle, other.angle),
+            angle: self.angle + shortest(self.angle, other.angle) * along,
             scale: [0, 1].map(|axis| lerp(self.scale[axis], other.scale[axis])),
         }
     }
@@ -95,6 +99,10 @@ impl Pose {
     /// This with `other`'s change from `rest` added, `along` of it.
     fn add(&self, other: &Pose, rest: &Pose, along: f32) -> Pose {
         let added = |own: f32, to: f32, from: f32| own + (to - from) * along;
+        let shortest = |from: f32, to: f32| {
+            (to - from + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI
+        };
         Pose {
             position: [0, 1].map(|axis| {
                 added(
@@ -103,7 +111,7 @@ impl Pose {
                     rest.position[axis],
                 )
             }),
-            angle: added(self.angle, other.angle, rest.angle),
+            angle: self.angle + shortest(rest.angle, other.angle) * along,
             scale: [0, 1].map(|axis| {
                 let from = rest.scale[axis];
                 let factor = if from.abs() > 1e-6 {
@@ -151,20 +159,26 @@ impl Affine {
 impl Animation {
     /// Each bone's pose `seconds` in, at `rate`.
     fn at(&self, seconds: f32, rate: f32) -> Vec<Pose> {
+        if self.frames == 0 {
+            return self.tracks.iter().map(|track| track[0]).collect();
+        }
         let length = self.frames as f32;
-        let frame = (seconds * self.fps * rate).max(0.0);
+        let raw = seconds * self.fps * rate;
+        let frame = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
         let frame = match self.mode {
             Mode::Loop => frame % length,
             Mode::Mirror => {
-                let turn = frame % (2.0 * length);
+                let period = 2.0 * length;
+                let turn = if period.is_finite() { frame % period } else { 0.0 };
                 if turn > length {
-                    2.0 * length - turn
+                    period - turn
                 } else {
                     turn
                 }
             }
             Mode::Single => frame.min(length),
         };
+        let frame = if frame.is_finite() { frame.max(0.0) } else { 0.0 };
         let first = frame.floor();
         let along = frame - first;
         self.tracks

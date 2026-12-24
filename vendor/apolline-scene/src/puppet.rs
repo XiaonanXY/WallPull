@@ -118,6 +118,9 @@ impl Puppet {
         if !size.is_multiple_of(stride) || size / stride > CORNERS {
             return Err(refuse("a puppet mesh of the wrong size"));
         }
+        if size > read.remaining() {
+            return Err(Error::Format("a puppet model cut short".into()));
+        }
         let mut corners = Vec::with_capacity(size / stride);
         let mut base_planar = true;
         for _ in 0..size / stride {
@@ -140,6 +143,9 @@ impl Puppet {
         let size = read.u32()? as usize;
         if !size.is_multiple_of(6) || size / 6 > TRIANGLES {
             return Err(refuse("a puppet mesh of the wrong size"));
+        }
+        if size > read.remaining() {
+            return Err(Error::Format("a puppet model cut short".into()));
         }
         let mut triangles = Vec::with_capacity(size / 6);
         for _ in 0..size / 6 {
@@ -259,6 +265,9 @@ fn read_attachments(
         return Err(refuse("a puppet attachment section of the wrong size"));
     }
     let count = read.u16()? as usize;
+    if count.saturating_mul(68) > read.remaining() {
+        return Err(Error::Format("a puppet model cut short".into()));
+    }
     let world_bones = Pose::compose_world(bones);
     let mut attachments = HashMap::with_capacity(count);
     for _ in 0..count {
@@ -485,60 +494,70 @@ fn animations(
     };
     let mut out = Vec::with_capacity(to_read);
     for idx in 0..to_read {
-        let id = read.u32()?;
-        let flags = read.u32()?;
-        if extended && !best_effort && flags != 0 {
-            return Err(refuse("a puppet animation with unsupported flags"));
-        }
-        read.text()?;
-        let mode = match read.text()?.as_str() {
-            "loop" => Mode::Loop,
-            "mirror" => Mode::Mirror,
-            "single" => Mode::Single,
-            _ => return Err(refuse("a puppet animation that plays another way")),
-        };
-        let fps = read.f32()?;
-        let frames = read.u32()? as usize;
-        read.skip(4)?;
-        if !(fps > 0.0 && fps <= 1000.0) || frames == 0 || frames >= FRAMES {
-            return Err(refuse("a puppet animation without frames"));
-        }
-        if read.u32()? as usize != bones {
-            return Err(refuse("a puppet animation for another skeleton"));
-        }
-        let mut tracks = Vec::with_capacity(bones);
-        for _ in 0..bones {
+        let one: Result<Animation, Error> = (|| {
+            let id = read.u32()?;
             let flags = read.u32()?;
             if extended && !best_effort && flags != 0 {
-                return Err(refuse("a puppet animation with unsupported track flags"));
+                return Err(refuse("a puppet animation with unsupported flags"));
             }
-            let size = read.u32()? as usize;
-            if !size.is_multiple_of(36) || size / 36 == 0 || size / 36 > frames + 1 {
-                return Err(refuse("a puppet animation of the wrong size"));
+            read.text()?;
+            let mode = match read.text()?.as_str() {
+                "loop" => Mode::Loop,
+                "mirror" => Mode::Mirror,
+                "single" => Mode::Single,
+                _ => return Err(refuse("a puppet animation that plays another way")),
+            };
+            let fps = read.f32()?;
+            let frames = read.u32()? as usize;
+            read.skip(4)?;
+            if !(fps > 0.0 && fps <= 1000.0) || frames == 0 || frames >= FRAMES {
+                return Err(refuse("a puppet animation without frames"));
             }
-            let mut track = Vec::with_capacity(size / 36);
-            for _ in 0..size / 36 {
-                let [x, y, z] = read.floats()?;
-                let [ax, ay, angle] = read.floats()?;
-                let [sx, sy, _] = read.floats()?;
-                if extended && !best_effort && [z, ax, ay] != [0.0; 3] {
-                    return Err(refuse("a puppet animation moving out of plane"));
+            if read.u32()? as usize != bones {
+                return Err(refuse("a puppet animation for another skeleton"));
+            }
+            let mut tracks = Vec::with_capacity(bones);
+            for _ in 0..bones {
+                let flags = read.u32()?;
+                if extended && !best_effort && flags != 0 {
+                    return Err(refuse("a puppet animation with unsupported track flags"));
                 }
-                track.push(Pose {
-                    position: [x, y],
-                    angle,
-                    scale: [sx, sy],
-                });
+                let size = read.u32()? as usize;
+                if !size.is_multiple_of(36) || size / 36 == 0 || size / 36 > frames + 1 {
+                    return Err(refuse("a puppet animation of the wrong size"));
+                }
+                if size > read.remaining() {
+                    return Err(Error::Format("a puppet model cut short".into()));
+                }
+                let mut track = Vec::with_capacity(size / 36);
+                for _ in 0..size / 36 {
+                    let [x, y, z] = read.floats()?;
+                    let [ax, ay, angle] = read.floats()?;
+                    let [sx, sy, _] = read.floats()?;
+                    if extended && !best_effort && [z, ax, ay] != [0.0; 3] {
+                        return Err(refuse("a puppet animation moving out of plane"));
+                    }
+                    track.push(Pose {
+                        position: [x, y],
+                        angle,
+                        scale: [sx, sy],
+                    });
+                }
+                tracks.push(track);
             }
-            tracks.push(track);
+            Ok(Animation {
+                id,
+                fps,
+                frames,
+                mode,
+                tracks,
+            })
+        })();
+        match one {
+            Ok(anim) => out.push(anim),
+            Err(_) if best_effort && !out.is_empty() => break,
+            Err(err) => return Err(err),
         }
-        out.push(Animation {
-            id,
-            fps,
-            frames,
-            mode,
-            tracks,
-        });
         if best_effort && version == 6 {
             if idx + 1 < to_read {
                 if read.at + 35 <= end {
@@ -576,6 +595,10 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.at)
+    }
+
     fn has_prefix(&self, bytes: &[u8]) -> bool {
         self.bytes[self.at..].starts_with(bytes)
     }

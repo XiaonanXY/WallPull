@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ab_glyph::{FontArc, FontVec};
 
@@ -19,11 +20,18 @@ const MONO: &str = "fonts/RobotoMono-Regular.ttf";
 
 /// Wide fonts, best first, by file name.
 const WIDE: &[&str] = &[
+    "msyh.ttc",
+    "msyh.ttf",
     "notosanscjk-regular.ttc",
     "notosanscjksc-regular.otf",
     "notosanssc-regular.otf",
     "notosanssc-regular.ttf",
     "sourcehansans-regular.ttc",
+    "deng.ttf",
+    "simhei.ttf",
+    "simsun.ttc",
+    "msgothic.ttc",
+    "malgun.ttf",
     "wqy-microhei.ttc",
     "wqy-zenhei.ttc",
     "droidsansfallbackfull.ttf",
@@ -118,12 +126,19 @@ pub(super) fn fallback() -> Option<&'static FontArc> {
     .as_ref()
 }
 
+static INDEX: OnceLock<HashMap<String, PathBuf>> = OnceLock::new();
+static WARM_STARTED: AtomicBool = AtomicBool::new(false);
+
 /// Looks for the machine's fonts away from the thread that draws, so a script's first
 /// character no layer font has costs no more than reading the wide font.
 pub(crate) fn warm() {
-    std::thread::spawn(|| {
-        installed();
-    });
+    if INDEX.get().is_none() && !WARM_STARTED.swap(true, Ordering::Relaxed) {
+        let _ = std::thread::Builder::new()
+            .name("apolline-font-warm".into())
+            .spawn(|| {
+                installed();
+            });
+    }
 }
 
 fn read(path: &Path) -> Result<(FontArc, usize), Error> {
@@ -138,7 +153,6 @@ fn read(path: &Path) -> Result<(FontArc, usize), Error> {
 
 /// The machine's font files by lower-case file name, looked for once.
 fn installed() -> &'static HashMap<String, PathBuf> {
-    static INDEX: OnceLock<HashMap<String, PathBuf>> = OnceLock::new();
     INDEX.get_or_init(|| {
         let mut roots: Vec<PathBuf> = [
             "/usr/share/fonts",
@@ -155,6 +169,16 @@ fn installed() -> &'static HashMap<String, PathBuf> {
             roots.extend(
                 [".local/share/fonts", ".fonts", "Library/Fonts"].map(|dir| home.join(dir)),
             );
+        }
+        #[cfg(windows)]
+        {
+            let windir = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            roots.push(windir.join("Fonts"));
+            if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                roots.push(local.join(r"Microsoft\Windows\Fonts"));
+            }
         }
         let mut index = HashMap::new();
         let mut budget = 50_000;

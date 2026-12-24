@@ -1,42 +1,33 @@
-import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowsClockwise, CheckSquare, DownloadSimple, Eye, EyeSlash, FadersHorizontal,
-  GearSix, Heart, PaperPlaneTilt, Toolbox, Trash, UploadSimple, WarningCircle, X,
+  CheckSquare, DownloadSimple,
+  FolderOpen, Heart, PaperPlaneTilt, Trash, WarningCircle, X,
 } from '@phosphor-icons/react'
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'motion/react'
-import AiUpscaleDialog from './components/AiUpscaleDialog.jsx'
 import CardContextMenu from './components/CardContextMenu.jsx'
 import ClickSpark from './components/ClickSpark.jsx'
-import CloudUpdateDialog from './components/CloudUpdateDialog.jsx'
-import DeleteConfirmDialog from './components/DeleteConfirmDialog.jsx'
-import DuplicateInspectorDialog from './components/DuplicateInspectorDialog.jsx'
 import FilterPopover from './components/FilterPopover.jsx'
-import ImageCropDialog from './components/ImageCropDialog.jsx'
-import LocalImportDialog from './components/LocalImportDialog.jsx'
-import LocalSendModals from './components/LocalSendModals.jsx'
 import QuickLookOverlay from './components/QuickLookOverlay.jsx'
-import RenameWallpaperDialog from './components/RenameWallpaperDialog.jsx'
-import SceneLayerStudioDialog from './components/SceneLayerStudioDialog.jsx'
-import SceneRecordDialog from './components/SceneRecordDialog.jsx'
 import SettingsPage from './components/SettingsPage.jsx'
-import SuperToolboxDialog from './components/SuperToolboxDialog.jsx'
-import VideoFrameCaptureDialog from './components/VideoFrameCaptureDialog.jsx'
 import WallpaperDetailDialog from './components/WallpaperDetailDialog.jsx'
 import WallpaperGalleryGrid from './components/WallpaperGalleryGrid.jsx'
 import WallpaperLensOverlay from './components/WallpaperLensOverlay.jsx'
-import WorkshopHealthDialog from './components/WorkshopHealthDialog.jsx'
 import AnimatedPagination from './components/ui/AnimatedPagination.jsx'
+import AppIcon from './components/ui/AppIcon.jsx'
 import BlurDistanceTabs from './components/ui/BlurDistanceTabs.jsx'
 import FloatingActivityIsland from './components/ui/FloatingActivityIsland.jsx'
+import LanguageMenu from './components/ui/LanguageMenu.jsx'
 import { EmptyGalleryPixelStage } from './components/ui/PixelFlowShowcase.jsx'
 import SeekSearch from './components/ui/SeekSearch.jsx'
+import { getT, useI18n } from './i18n/index.jsx'
 import StackedToaster from './components/ui/StackedToaster.jsx'
 import ThemeToggleIcon from './components/ui/ThemeToggleIcon.jsx'
 import LatticeLoader from './components/reactbits/LatticeLoader.jsx'
+import ClickPulse from './components/ui/ClickPulse.jsx'
 import ShinyText from './components/reactbits/ShinyText.jsx'
-import TargetCursor from './components/reactbits/TargetCursor.jsx'
 import TechText from './components/reactbits/TechText.jsx'
 import useNativeBridge from './hooks/useNativeBridge.js'
+import { hasHigherOverlayLayer } from './hooks/useEscapeLayer.js'
 import useProjectPreview from './hooks/useProjectPreview.js'
 import {
   clearCompletedTask, dismissToast, dismissToastsByActionKind, getCloudUpdateState, setCloudUpdateState,
@@ -44,8 +35,10 @@ import {
   useCloudUpdateOpen, useColorIndexProgress, useLibraryStatus, useScanProgress,
 } from './hooks/useActivityStore.js'
 import { pauseGlobalAudio, syncDetailAutoAudio } from './hooks/useGlobalAudio.js'
+import { clearSceneFrameCache, evictSceneFrameCache, getCachedScenePosterUrl } from './utils/sceneFrameCache.js'
 import { flushThemeRippleSession, isThemeRippleActive, runAnimatedThemeToggle } from './utils/themeTransition.js'
-import { preloadWallpaperBatch, preloadWallpaperBatchNow } from './utils/mediaRevealState.js'
+import { preloadImageUrl, preloadWallpaperBatch, preloadWallpaperBatchNow } from './utils/mediaRevealState.js'
+import { prewarmDetailVideo, prewarmGalleryVideosIdle } from './utils/videoElementPool.js'
 import { getCachedColorBucket, sniffWallpaperColors } from './utils/colorSniffer.js'
 import { captureVideoFrameToPng } from './utils/videoFrameCapture.js'
 import {
@@ -54,10 +47,44 @@ import {
   parseResolutionDimensions, parseResolutionPixels, sameValue, sumDistinctWorkshopBytes,
 } from './appConfig.js'
 
+function eagerLazy(load) {
+  let Resolved = null
+  let inflight = null
+  const preload = () => (inflight ||= load().then(m => { Resolved = m.default; return m }))
+  const Lazy = lazy(preload)
+  const EagerWrapper = props => (Resolved ? <Resolved {...props} /> : <Lazy {...props} />)
+  EagerWrapper.preload = preload
+  return EagerWrapper
+}
+
+const LAZY_DIALOG_COMPONENTS = [
+  () => import('./components/AiUpscaleDialog.jsx'),
+  () => import('./components/CloudUpdateDialog.jsx'),
+  () => import('./components/DeleteConfirmDialog.jsx'),
+  () => import('./components/DuplicateInspectorDialog.jsx'),
+  () => import('./components/ImageCropDialog.jsx'),
+  () => import('./components/LocalImportDialog.jsx'),
+  () => import('./components/LocalSendModals.jsx'),
+  () => import('./components/RenameWallpaperDialog.jsx'),
+  () => import('./components/SceneLayerStudioDialog.jsx'),
+  () => import('./components/SceneRecordDialog.jsx'),
+  () => import('./components/SuperToolboxDialog.jsx'),
+  () => import('./components/VideoFrameCaptureDialog.jsx'),
+  () => import('./components/WorkshopHealthDialog.jsx'),
+].map(eagerLazy)
+const [
+  AiUpscaleDialog, CloudUpdateDialog, DeleteConfirmDialog, DuplicateInspectorDialog,
+  ImageCropDialog, LocalImportDialog, LocalSendModals, RenameWallpaperDialog, SceneLayerStudioDialog,
+  SceneRecordDialog, SuperToolboxDialog, VideoFrameCaptureDialog, WorkshopHealthDialog,
+] = LAZY_DIALOG_COMPONENTS
+
 const ZH_COLLATOR = new Intl.Collator('zh-CN')
 const EMPTY_COLOR_COUNTS = { dark: 0, light: 0, blue: 0, purple: 0, green: 0, warm: 0 }
 const CAPTION_BTN = 'wv-caption-btn inline-flex h-12 w-[46px] items-center justify-center border-0 bg-transparent text-base-content/80 outline-none transition-colors'
-const CURSOR_TARGETS = ".holo-card__rotor, .fusion-magnet-inner, .wp-sek-skin, .wp-compare-knob, button:not(.wake-slider__handle):not(.wv-caption-btn):not(.wp-sek-hit):not(.wp-sek-clear):not(:disabled), input:not([type='range']):not(.wp-sek-field):not(:disabled), .glide-select__trigger:not(:disabled), .glide-select__option"
+
+function LazyDialog({ mounted, children }) {
+  return mounted ? <Suspense fallback={null}>{children}</Suspense> : null
+}
 
 function extractWorkshopIdQuery(raw) {
   const text = String(raw || '').trim()
@@ -85,24 +112,25 @@ function LibraryStatusBadges({ loading, isDark, sparkColor }) {
         <ShinyText text={status} color={isDark ? '#a0a0b4' : '#6d5f7c'} shineColor={isDark ? '#ffffff' : sparkColor} speed={1.8} />
       ) : null}
       {!loading && colorIndexProgress.running ? (
-        <LatticeLoader pattern="dots" cellSize={3.5} gap={1.5} fontSize={12} color={sparkColor} label={`色彩索引 ${colorIndexProgress.indexed}/${colorIndexProgress.total}`} />
+        <LatticeLoader pattern="dots" cellSize={3.5} gap={1.5} fontSize={12} color={sparkColor} label={getT().colorIndexing(colorIndexProgress.indexed, colorIndexProgress.total)} />
       ) : null}
     </div>
   )
 }
 
 function WindowCaptionButtons({ isMaximized, sendNativeMessage }) {
+  const { t } = useI18n()
   const buttons = [
-    { msg: 'window.minimize', label: '最小化', cls: 'hover:bg-base-content/8 hover:text-base-content', icon: <path d="M0 5h10" stroke="currentColor" strokeWidth="1" /> },
+    { msg: 'window.minimize', label: t.winMin, cls: 'hover:bg-base-content/8 hover:text-base-content', icon: <path d="M0 5h10" stroke="currentColor" strokeWidth="1" /> },
     {
       msg: 'window.toggle-maximize',
-      label: isMaximized ? '还原窗口' : '最大化',
+      label: isMaximized ? t.winRestore : t.winMax,
       cls: 'hover:bg-base-content/8 hover:text-base-content',
       icon: isMaximized
         ? <><rect x="0.5" y="2.5" width="7" height="7" stroke="currentColor" strokeWidth="1" /><path d="M2.5 2.5V0.5H9.5V7.5H7.5" stroke="currentColor" strokeWidth="1" /></>
         : <rect x="0.5" y="0.5" width="9" height="9" stroke="currentColor" strokeWidth="1" />,
     },
-    { msg: 'window.close', label: '关闭', cls: 'hover:bg-[#c42b1c] hover:text-white', icon: <path d="M1 1l8 8M9 1L1 9" stroke="currentColor" strokeWidth="1.05" /> },
+    { msg: 'window.close', label: t.winClose, cls: 'hover:bg-[#c42b1c] hover:text-white', icon: <path d="M1 1l8 8M9 1L1 9" stroke="currentColor" strokeWidth="1.05" /> },
   ]
   return (
     <div className="absolute top-0 right-0 flex h-12 items-stretch" style={{ WebkitAppRegion: 'no-drag' }}>
@@ -116,6 +144,7 @@ function WindowCaptionButtons({ isMaximized, sendNativeMessage }) {
 }
 
 export default function App() {
+  const { lang, t } = useI18n()
   const [page, setPage] = useState('library')
   const [filter, setFilter] = useState('all')
   const [filterTransitionDir, setFilterTransitionDir] = useState(1)
@@ -142,25 +171,18 @@ export default function App() {
   const [quickLookItem, setQuickLookItem] = useState(null)
   const [renameTarget, setRenameTarget] = useState(null)
   const [sceneRecordTarget, setSceneRecordTarget] = useState(null)
-  const sceneRecordTargetRef = useRef(null)
-  sceneRecordTargetRef.current = sceneRecordTarget
   const [bgSceneRecordTarget, setBgSceneRecordTarget] = useState(null)
-  const bgSceneRecordTargetRef = useRef(null)
-  bgSceneRecordTargetRef.current = bgSceneRecordTarget
   const [upscaleTarget, setUpscaleTarget] = useState(null)
-  const upscaleTargetRef = useRef(null)
-  upscaleTargetRef.current = upscaleTarget
   const [bgUpscaleTarget, setBgUpscaleTarget] = useState(null)
-  const bgUpscaleTargetRef = useRef(null)
-  bgUpscaleTargetRef.current = bgUpscaleTarget
+  const sceneRecordTargetRef = useRef(null); sceneRecordTargetRef.current = sceneRecordTarget
+  const bgSceneRecordTargetRef = useRef(null); bgSceneRecordTargetRef.current = bgSceneRecordTarget
+  const upscaleTargetRef = useRef(null); upscaleTargetRef.current = upscaleTarget
+  const bgUpscaleTargetRef = useRef(null); bgUpscaleTargetRef.current = bgUpscaleTarget
 
   const searchInputRef = useRef(null), filterPopoverRef = useRef(null), stageSectionRef = useRef(null)
-  const lastSelectedIdRef = useRef(null)
-  const hoveredItemRef = useRef(null)
-  const filterPopoverOpenRef = useRef(false)
-  filterPopoverOpenRef.current = filterPopoverOpen
-  const colorFilterRef = useRef(null)
-  colorFilterRef.current = colorFilter
+  const lastSelectedIdRef = useRef(null), hoveredItemRef = useRef(null)
+  const filterPopoverOpenRef = useRef(false); filterPopoverOpenRef.current = filterPopoverOpen
+  const colorFilterRef = useRef(null); colorFilterRef.current = colorFilter
   const reduceMotion = useReducedMotion()
   const isNative = Boolean(globalThis.chrome?.webview)
 
@@ -177,27 +199,32 @@ export default function App() {
   const projectPreview = useProjectPreview(stableSendForPreview)
 
   const handleUpscaleCompleted = useCallback(payload => {
+    const completedAssetIdx = payload?.assetIndex ?? bgUpscaleTargetRef.current?.assetIndex ?? null
     const isOpenForSame = Boolean(upscaleTargetRef.current)
       && (!payload?.wallpaperId || upscaleTargetRef.current.item?.id === payload.wallpaperId)
+      && (upscaleTargetRef.current.assetIndex ?? null) === completedAssetIdx
     const dims = payload?.width && payload?.height ? `${payload.width}×${payload.height}` : ''
-    const kindTitle = payload?.isVideo ? 'AI 视频超分完成' : 'AI 图片超分完成'
+    const curT = getT()
+    const kindTitle = payload?.isVideo ? curT.toastUpscaleVideoDone : payload?.isScene ? curT.toastUpscaleSceneDone : curT.toastUpscaleImageDone
+    const layerTag = payload?.isScene && payload?.upscaledLayers ? curT.toastUpscaleLayers(payload.upscaledLayers) : ''
+    const summaryBits = [layerTag, dims].filter(Boolean).join(' · ')
     const wpTitle = bgUpscaleTargetRef.current?.item?.title || ''
     if (isOpenForSame) {
       clearCompletedTask('upscale')
       dismissToastsByActionKind('open-upscale-result')
-      showToast(`${kindTitle}${dims ? `：${dims}` : ''}`)
+      showToast(`${kindTitle}${summaryBits ? `：${summaryBits}` : ''}`)
     } else {
       setCompletedTask({
         kind: 'upscale',
         title: kindTitle,
-        subtitle: [dims, wpTitle].filter(Boolean).join(' · ') || '点击查看并保存成品',
-        actionLabel: '查看并保存',
+        subtitle: [summaryBits, wpTitle].filter(Boolean).join(' · ') || curT.toastViewSaveSub,
+        actionLabel: curT.toastViewSave,
         wallpaperId: payload?.wallpaperId ?? bgUpscaleTargetRef.current?.item?.id ?? null,
       })
       dismissToastsByActionKind('open-upscale-result')
       showToast(
-        `${kindTitle}${dims ? `（${dims}）` : ''}，点此查看并保存`,
-        { actionLabel: '查看并保存', actionKind: 'open-upscale-result', persistent: true },
+        `${kindTitle}${summaryBits ? ` (${summaryBits})` : ''}`,
+        { actionLabel: curT.toastViewSave, actionKind: 'open-upscale-result', persistent: true },
       )
     }
   }, [])
@@ -209,13 +236,14 @@ export default function App() {
       clearCompletedTask('scene-record')
       dismissToastsByActionKind('open-scene-record-result')
     } else {
+      const curT = getT()
       const dims = payload?.width && payload?.height ? `${payload.width}×${payload.height}` : ''
       const wpTitle = payload?.title || bgSceneRecordTargetRef.current?.title || ''
       setCompletedTask({
         kind: 'scene-record',
-        title: '动态视频录制完成',
-        subtitle: [dims, wpTitle].filter(Boolean).join(' · ') || '点击查看录制成品',
-        actionLabel: '查看结果',
+        title: curT.toastRecordDone,
+        subtitle: [dims, wpTitle].filter(Boolean).join(' · ') || curT.toastRecordSub,
+        actionLabel: curT.toastViewResult,
         wallpaperId: payload?.wallpaperId ?? bgSceneRecordTargetRef.current?.id ?? null,
       })
     }
@@ -232,30 +260,29 @@ export default function App() {
     isNative, detailItem, setDetailItem, setDetailOriginRect, setSelectedIds, setCurrentPage,
     onHydrateFilters, onUpscaleCompleted: handleUpscaleCompleted, onSceneRecordCompleted: handleSceneRecordCompleted,
     handleProjectPreviewMessage: projectPreview.handleMessage, resetProjectPreviews: projectPreview.reset,
+    onEvictSceneCache: evictSceneFrameCache, onClearSceneCache: clearSceneFrameCache,
   })
   sendBridgeRef.current = sendNativeMessage
 
+  const openUpscaleModal = useCallback(target => {
+    const sameBg = bgUpscaleTargetRef.current?.item?.id === target?.item?.id
+      && (bgUpscaleTargetRef.current?.assetIndex ?? null) === (target?.assetIndex ?? null)
+    if (sameBg) {
+      clearCompletedTask('upscale')
+      dismissToastsByActionKind('open-upscale-result')
+    }
+    setUpscalerState(prev => (prev.error || prev.downloadError ? { ...prev, error: '', downloadError: '' } : prev))
+    setUpscaleTarget(target)
+  }, [setUpscalerState])
+
   const openSceneRecordModal = useCallback(item => {
     const sameBg = bgSceneRecordTargetRef.current?.id === item?.id
-    if (!sameBg) setSceneRecordResult(null)
-    else {
+    if (sameBg) {
       clearCompletedTask('scene-record')
       dismissToastsByActionKind('open-scene-record-result')
     }
     setSceneRecordTarget(item)
-  }, [setSceneRecordResult])
-
-  const openUpscaleModal = useCallback(target => {
-    const sameBg = bgUpscaleTargetRef.current?.item?.id === target?.item?.id
-    if (!sameBg) {
-      setUpscalerState(prev => ({ ...prev, result: null, error: '', downloadError: '' }))
-    } else {
-      clearCompletedTask('upscale')
-      dismissToastsByActionKind('open-upscale-result')
-      setUpscalerState(prev => (prev.error || prev.downloadError ? { ...prev, error: '', downloadError: '' } : prev))
-    }
-    setUpscaleTarget(target)
-  }, [setUpscalerState])
+  }, [])
 
   const reopenBackgroundTask = useCallback(taskKind => {
     if (taskKind === 'upscale' && bgUpscaleTargetRef.current) {
@@ -285,22 +312,23 @@ export default function App() {
 
   const updateOpen = useCloudUpdateOpen()
   const mountedSettings = useOpenedOnce(page === 'settings')
-  const mountedLocalImport = useOpenedOnce(localImportState.open)
   const mountedToolbox = useOpenedOnce(toolboxOpen)
   const mountedFilterPopover = useOpenedOnce(filterPopoverOpen)
+  const mountedContextMenu = useOpenedOnce(Boolean(contextMenu))
   const mountedDetail = useOpenedOnce(Boolean(detailItem))
   const mountedDelete = useOpenedOnce(deleteTargets.length > 0)
   const mountedLocalSend = useOpenedOnce(Boolean(peerPickerState || pairingPromptState))
-  const mountedStudio = useOpenedOnce(studioState.open)
-  const mountedDup = useOpenedOnce(dupState.open)
+  const mountedLocalImport = useOpenedOnce(localImportState.open)
   const mountedHealth = useOpenedOnce(healthState.open)
+  const mountedUpdate = useOpenedOnce(updateOpen)
+  const mountedStudio = useOpenedOnce(studioState.open)
   const mountedSceneRecord = useOpenedOnce(Boolean(sceneRecordTarget))
   const mountedUpscale = useOpenedOnce(Boolean(upscaleTarget))
+  const mountedDup = useOpenedOnce(dupState.open)
   const mountedRename = useOpenedOnce(Boolean(renameTarget))
   const mountedQuickLook = useOpenedOnce(Boolean(quickLookItem))
   const mountedCrop = useOpenedOnce(Boolean(cropState))
   const mountedCapture = useOpenedOnce(Boolean(frameCaptureState))
-  const mountedUpdate = useOpenedOnce(updateOpen)
 
   useEffect(() => {
     if (!query.trim()) { startTransition(() => setDeferredQuery('')); return undefined }
@@ -331,6 +359,7 @@ export default function App() {
   }, [isNative, setLocalImportState])
 
   useEffect(() => { syncDetailAutoAudio(detailItem) }, [detailItem])
+  useEffect(() => { if (quickLookItem?.type === 'video') pauseGlobalAudio() }, [quickLookItem])
 
   useEffect(() => {
     if (!filterPopoverOpen) return undefined
@@ -339,17 +368,36 @@ export default function App() {
     return () => globalThis.removeEventListener('pointerdown', handleOutside)
   }, [filterPopoverOpen])
 
-  useEffect(() => { setCurrentPage(1); setSelectedIds(prev => (prev.length ? [] : prev)) }, [colorFilter, deferredQuery, filter, ratingFilter, sortBy, specFilter])
+  useEffect(() => { setCurrentPage(1); setSelectedIds(prev => (prev.length ? [] : prev)) }, [colorFilter, deferredQuery, filter, ratingFilter, showHiddenOnly, sortBy, specFilter])
   useEffect(() => { if (selectedIds.length === 0) lastSelectedIdRef.current = null }, [selectedIds.length])
+
+  const lazyWarmedRef = useRef(false)
+  useEffect(() => {
+    if (loading || lazyWarmedRef.current) return undefined
+    let idleId = 0
+    const timerId = globalThis.setTimeout(() => {
+      const warmChunks = () => {
+        lazyWarmedRef.current = true
+        for (const Comp of LAZY_DIALOG_COMPONENTS) Comp.preload().catch(() => {})
+      }
+      if (typeof globalThis.requestIdleCallback === 'function') idleId = globalThis.requestIdleCallback(warmChunks, { timeout: 1200 })
+      else warmChunks()
+    }, 220)
+    return () => {
+      globalThis.clearTimeout(timerId)
+      if (idleId && typeof globalThis.cancelIdleCallback === 'function') globalThis.cancelIdleCallback(idleId)
+    }
+  }, [loading])
 
   useEffect(() => {
     if (loading || !wallpapers.length) return undefined
-    return sniffWallpaperColors(wallpapers, info => {
+    const cancelSniff = sniffWallpaperColors(wallpapers, info => {
       if (info?.changed && (colorFilterRef.current || filterPopoverOpenRef.current)) setColorVersion(v => v + 1)
       if (info && typeof info === 'object') {
         setColorIndexProgress({ running: Boolean(info.running), indexed: Number(info.indexed) || 0, total: Number(info.total) || wallpapers.length })
       }
     })
+    return () => { cancelSniff?.() }
   }, [loading, wallpapers])
 
   const updateGalleryCardLayout = useCallback(galleryCardLayout => scheduleSettingsPatch({ galleryCardLayout }, 520), [scheduleSettingsPatch])
@@ -374,8 +422,8 @@ export default function App() {
       if (patch.colorFilter !== undefined) setColorFilter(next.colorFilter)
       if (patch.mediaFilter === undefined) setCurrentPage(1)
       setSelectedIds(prev => (prev.length ? [] : prev))
+      scheduleSettingsPatch(next, 320)
     })
-    scheduleSettingsPatch(next, 320)
   }, [colorFilter, filter, ratingFilter, scheduleSettingsPatch, sortBy, specFilter])
 
   const openExternalUrl = useCallback(({ url, copyText, toastMessage } = {}) => {
@@ -391,23 +439,16 @@ export default function App() {
     setCheckingUpdate(true)
     if (isNative) { sendNativeMessage('app.check-update.request', { currentVersion: meta.appVersion }); return }
     try {
+      const curT = getT()
       const resp = await globalThis.fetch('https://api.github.com/repos/XiaonanXY/WallPull/releases/latest', { headers: { Accept: 'application/vnd.github+json' } })
-      if (resp.status === 403) { showToast('GitHub API 当前触发频率限制，请点击「GitHub 链接」查看最新版本', { status: 'error', actionLabel: '前往发布页', actionUrl: APP_INFO.releasesUrl }); return }
-      if (!resp.ok) throw new Error(`检查更新失败（状态码 ${resp.status}）`)
+      if (resp.status === 403) { showToast(curT.toastUpdateRateLimit, { status: 'error', actionLabel: curT.toastGoReleases, actionUrl: APP_INFO.releasesUrl }); return }
+      if (!resp.ok) throw new Error(curT.toastUpdateStatusErr(resp.status))
       const data = await resp.json(), tag = String(data?.tag_name || '').trim()
-      if (!tag) throw new Error('GitHub 响应中缺少版本号信息。')
+      if (!tag) throw new Error(curT.toastUpdateMissingTag)
       if (isNewerVersion(tag, meta.appVersion)) {
-        setCloudUpdateState({
-          open: true, downloading: false, progress: null, error: '',
-          info: {
-            hasUpdate: true, currentVersion: meta.appVersion, latestTag: tag,
-            htmlUrl: data?.html_url || APP_INFO.releasesUrl, notes: String(data?.body || ''),
-            publishedAt: data?.published_at || null, assetName: null, downloadUrl: null,
-            assetSize: null, sha256Url: null, canSelfReplace: false, cannotReplaceReason: null,
-          },
-        })
-      } else showToast(`当前已是最新版本（v${meta.appVersion}）`)
-    } catch (err) { showToast(err?.message || '无法连接到 GitHub 检查更新，请稍后再试。', { status: 'error' }) }
+        showToast(curT.toastUpdateFound(tag, meta.appVersion), { actionLabel: curT.toastGoReleases, actionUrl: data?.html_url || APP_INFO.releasesUrl })
+      } else showToast(curT.toastUpdateLatest(meta.appVersion))
+    } catch (err) { showToast(err?.message || getT().toastUpdateFail, { status: 'error' }) }
     finally { setCheckingUpdate(false) }
   }, [checkingUpdate, isNative, meta.appVersion, sendNativeMessage, setCheckingUpdate])
 
@@ -417,7 +458,7 @@ export default function App() {
     if (!info || cur.downloading || !isNative || !info.downloadUrl) return
     setCloudUpdateState(prev => ({
       ...prev, downloading: true, error: '',
-      progress: { stage: 'connecting', message: '正在连接 GitHub Releases 下载服务器…', downloadedBytes: 0, totalBytes: info.assetSize || 0, percent: 0, bytesPerSecond: 0 },
+      progress: { stage: 'connecting', message: getT().toastConnectingUpdate, downloadedBytes: 0, totalBytes: info.assetSize || 0, percent: 0, bytesPerSecond: 0 },
     }))
     sendNativeMessage('app.update.download.request', {
       latestTag: info.latestTag, downloadUrl: info.downloadUrl, sha256Url: info.sha256Url || null, assetSize: info.assetSize || null,
@@ -442,6 +483,18 @@ export default function App() {
     }),
     [customTitles, wallpapers],
   )
+  const displayWallpapersRef = useRef(displayWallpapers)
+  displayWallpapersRef.current = displayWallpapers
+
+  useEffect(() => {
+    if (loading && !displayWallpapers.length) return
+    const byId = new Map(displayWallpapers.map(it => [it.id, it]))
+    const reconcileItem = prev => (prev?.id ? (byId.get(prev.id) ?? (loading ? prev : null)) : prev)
+    setDetailItem(reconcileItem)
+    setQuickLookItem(reconcileItem)
+    setRenameTarget(reconcileItem)
+    setContextMenu(prev => (prev?.item?.id && !byId.has(prev.item.id) && !loading ? null : prev))
+  }, [displayWallpapers, loading])
 
   const hiddenCount = useMemo(
     () => (hiddenSet.size ? displayWallpapers.reduce((n, w) => n + (hiddenSet.has(w.id) ? 1 : 0), 0) : 0),
@@ -527,6 +580,10 @@ export default function App() {
     return [...matched].sort((a, b) => ((bm.get(b.id) ?? 20) - (bm.get(a.id) ?? 20)) || ZH_COLLATOR.compare(a.title || '', b.title || '') || (a.id || '').localeCompare(b.id || ''))
   }, [colorFilter, contextFilteredWallpapers, effectiveColorVersion, sortBy])
 
+  useEffect(() => {
+    if (filter === 'favorite' && filteredWallpapers.length === 0 && selectedIds.length > 0) setSelectedIds([])
+  }, [filter, filteredWallpapers.length, selectedIds.length])
+
   const galleryCardLayout = settings.galleryCardLayout || 'square'
   const gridLayout = useMemo(() => {
     const availH = Math.max(220, stageBounds.height - 74), availW = Math.max(0, stageBounds.width - 16)
@@ -544,11 +601,40 @@ export default function App() {
   const safePage = Math.min(currentPage, pageCount)
   const visibleWallpapers = useMemo(() => filteredWallpapers.slice((safePage - 1) * pageSize, safePage * pageSize), [filteredWallpapers, pageSize, safePage])
 
+  const enable2dLiveRender = Boolean(settings.enable2dLiveRender)
+
+  useEffect(() => {
+    if (!enable2dLiveRender || !isNative || !visibleWallpapers.length) return
+    const missingIds = visibleWallpapers
+      .filter(w => w.originalType === 'scene' && w.canRunOriginal && w.type !== 'video' && !w.sceneCardClipUrl)
+      .map(w => w.id)
+    if (missingIds.length) sendNativeMessage('wallpapers.scene-clip.prioritize', { ids: missingIds })
+  }, [enable2dLiveRender, isNative, sendNativeMessage, visibleWallpapers])
+
+  useEffect(() => {
+    const syncHidden = () => {
+      const hidden = Boolean(document.hidden || meta.windowHidden)
+      document.documentElement.dataset.wpPageHidden = hidden ? '1' : '0'
+      globalThis.dispatchEvent(new CustomEvent('wp-page-hidden-change', { detail: { hidden } }))
+    }
+    syncHidden()
+    document.addEventListener('visibilitychange', syncHidden)
+    return () => {
+      document.removeEventListener('visibilitychange', syncHidden)
+      delete document.documentElement.dataset.wpPageHidden
+    }
+  }, [meta.windowHidden])
+
   useEffect(() => {
     if (!filteredWallpapers.length) return undefined
     const cancelNext = safePage < pageCount ? preloadWallpaperBatch(filteredWallpapers, safePage * pageSize, pageSize) : null
     const cancelPrev = safePage > 1 ? preloadWallpaperBatch(filteredWallpapers, (safePage - 2) * pageSize, pageSize) : null
-    return () => { cancelNext?.(); cancelPrev?.() }
+    const adjacent = [
+      ...(safePage < pageCount ? filteredWallpapers.slice(safePage * pageSize, (safePage + 1) * pageSize) : []),
+      ...(safePage > 1 ? filteredWallpapers.slice((safePage - 2) * pageSize, (safePage - 1) * pageSize) : []),
+    ]
+    const cancelVid = adjacent.length ? prewarmGalleryVideosIdle(adjacent) : null
+    return () => { cancelNext?.(); cancelPrev?.(); cancelVid?.() }
   }, [filteredWallpapers, pageCount, pageSize, safePage])
 
   const prefetchPage = useCallback(targetPage => {
@@ -591,26 +677,44 @@ export default function App() {
 
   const hasBlockingModal = Boolean(
     detailItem || studioState.open || dupState.open || healthState.open || toolboxOpen || localImportState.open
-    || sceneRecordTarget || upscaleTarget || renameTarget || quickLookItem
-    || deleteTargets.length > 0 || peerPickerState || pairingPromptState || frameCaptureState || cropState || updateOpen,
+    || sceneRecordTarget || upscaleTarget || renameTarget || quickLookItem || updateOpen
+    || deleteTargets.length > 0 || peerPickerState || pairingPromptState || frameCaptureState || cropState,
   )
   const anyModalOpen = Boolean(page !== 'library' || hasBlockingModal)
   anyModalOpenRef.current = anyModalOpen
+
+  const closeSettings = useCallback(() => {
+    setSettings(savedSettingsRef.current)
+    setSparkSizeText(String(savedSettingsRef.current.sparkSizePercent ?? 0))
+    setPage('library')
+  }, [savedSettingsRef, setSettings, setSparkSizeText])
 
   const stepPage = useCallback(dir => {
     setFilterTransitionDir(dir)
     setCurrentPage(p => Math.max(1, Math.min(pageCount, Math.min(p, pageCount) + dir)))
   }, [pageCount])
 
+  const filteredRef = useRef(filteredWallpapers)
+  filteredRef.current = filteredWallpapers
+
   useEffect(() => {
     const onKeyDown = e => {
       if (deleteTargets.length > 0 || peerPickerState || pairingPromptState) return
-      if ((e.ctrlKey || e.metaKey) && e.key === ',') { if (!hasBlockingModal) { e.preventDefault(); setPage(p => (p === 'settings' ? 'library' : 'settings')) } return }
+      if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+        if (!hasBlockingModal && !hasHigherOverlayLayer(30)) {
+          e.preventDefault()
+          if (page === 'settings') closeSettings()
+          else setPage('settings')
+        }
+        return
+      }
+      if (hasHigherOverlayLayer(95)) return
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') { if (page === 'library' && !anyModalOpen) { e.preventDefault(); searchInputRef.current?.focus(); searchInputRef.current?.select() } return }
-      if (page !== 'library' || anyModalOpen) return
+      if (page !== 'library' || anyModalOpen || contextMenu || filterPopoverOpen) return
       const tag = document.activeElement?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') { if (e.key === 'Escape') document.activeElement?.blur?.(); return }
-      if (e.key === 'Escape' && selectedIds.length > 0 && !contextMenu && !filterPopoverOpen) { e.preventDefault(); setSelectedIds([]); return }
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') { if (e.key === 'Escape' && !hasHigherOverlayLayer(0)) document.activeElement?.blur?.(); return }
+      if (e.key === 'Escape' && selectedIds.length > 0 && !contextMenu && !filterPopoverOpen && !hasHigherOverlayLayer(0)) { e.preventDefault(); setSelectedIds([]); return }
+      if (hasHigherOverlayLayer(0)) return
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         if (!filteredWallpapers.length) return
         e.preventDefault()
@@ -624,36 +728,39 @@ export default function App() {
       }
       if (e.key === 'Delete' && isNative && selectedIds.length > 0) {
         e.preventDefault()
-        const picked = new Set(selectedIds), targets = wallpapers.filter(it => picked.has(it.id))
+        const picked = new Set(selectedIds), targets = displayWallpapers.filter(it => picked.has(it.id))
         if (targets.length) setDeleteTargets(targets)
         return
       }
       if (e.key === ' ' || e.code === 'Space') {
-        if (tag === 'BUTTON' || tag === 'A') return
-        const target = hoveredItemRef.current
+        const hovered = hoveredItemRef.current && visibleWallpapers.find(it => it.id === hoveredItemRef.current.id)
+        if (!hovered && hoveredItemRef.current) hoveredItemRef.current = null
+        const target = hovered
           || (selectedIds.length ? filteredRef.current.find(it => it.id === selectedIds[0]) : null)
           || visibleWallpapers[0]
         if (target) {
           e.preventDefault()
           e.stopPropagation()
+          if (tag === 'BUTTON' || tag === 'A') document.activeElement?.blur?.()
           setQuickLookItem(target)
         }
         return
       }
-      if (['radio', 'tab', 'slider', 'listbox', 'option'].includes(document.activeElement?.getAttribute?.('role'))) return
+      const activeRole = document.activeElement?.getAttribute?.('role')
+      if (activeRole === 'slider' || activeRole === 'tab' || document.activeElement?.closest?.('[role="tablist"]')) return
       if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); stepPage(-1) }
       else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); stepPage(1) }
     }
     globalThis.addEventListener('keydown', onKeyDown, true)
     return () => globalThis.removeEventListener('keydown', onKeyDown, true)
-  }, [anyModalOpen, contextMenu, deleteTargets.length, filterPopoverOpen, filteredWallpapers, hasBlockingModal, isNative, page, pairingPromptState, peerPickerState, selectedIds, stepPage, visibleWallpapers, wallpapers])
+  }, [anyModalOpen, closeSettings, contextMenu, deleteTargets.length, displayWallpapers, filterPopoverOpen, filteredWallpapers, hasBlockingModal, isNative, page, pairingPromptState, peerPickerState, selectedIds, stepPage, visibleWallpapers])
 
   const toggleFavorite = useCallback(id => {
     if (!id) return
     const cur = Array.isArray(savedSettingsRef.current.favoriteIds) ? savedSettingsRef.current.favoriteIds : []
     const exists = cur.includes(id)
     persistSettings({ favoriteIds: exists ? cur.filter(v => v !== id) : [...cur, id] })
-    showToast(exists ? '已取消收藏' : '已加入收藏 ♥')
+    showToast(exists ? getT().toastFavRemoved : getT().toastFavAdded)
   }, [persistSettings, savedSettingsRef])
 
   const saveCustomTitle = useCallback((id, nextAlias) => {
@@ -663,8 +770,12 @@ export default function App() {
     if (clean) prevMap[id] = clean
     else delete prevMap[id]
     persistSettings({ customTitles: prevMap })
-    setDetailItem(prev => (prev && prev.id === id ? { ...prev, title: clean || prev.originalTitle || prev.title } : prev))
-    showToast(clean ? `已更新备注名：${clean}` : '已恢复原始壁纸名称')
+    setDetailItem(prev => {
+      if (!prev || prev.id !== id) return prev
+      const baseOrig = prev.originalTitle || prev.title
+      return clean ? { ...prev, originalTitle: baseOrig, title: clean } : { ...prev, originalTitle: undefined, title: baseOrig }
+    })
+    showToast(clean ? getT().toastRenamed(clean) : getT().toastRenameReset)
   }, [persistSettings, savedSettingsRef])
 
   const toggleHiddenWallpaper = useCallback(itemOrIds => {
@@ -676,7 +787,7 @@ export default function App() {
     const next = allHidden ? cur.filter(id => !ids.includes(id)) : [...new Set([...cur, ...ids])]
     persistSettings({ hiddenIds: next })
     setSelectedIds(prev => prev.filter(id => !ids.includes(id)))
-    showToast(allHidden ? `已恢复显示 ${ids.length} 项壁纸` : `已隐藏 ${ids.length} 项壁纸（可在「筛选与排序」中随时找回）`)
+    showToast(allHidden ? getT().toastUnhidden(ids.length) : getT().toastHidden(ids.length))
   }, [persistSettings, savedSettingsRef])
 
   const openWorkshopHealth = useCallback((checkOnline = true) => {
@@ -700,14 +811,25 @@ export default function App() {
     if (isNative) sendNativeMessage('wallpapers.health.scan', { checkOnline })
   }, [isNative, sendNativeMessage, setHealthState])
 
-  const handleHoverCard = useCallback(it => { hoveredItemRef.current = it }, [])
+  const handleHoverCard = useCallback(it => {
+    hoveredItemRef.current = it
+    if (!it) return
+    if (it.type === 'video') {
+      if (it.mediaUrl) prewarmDetailVideo(it.mediaUrl, it.previewUrl, it.id)
+    } else if (it.mediaUrl) {
+      preloadImageUrl(it.mediaUrl, `${it.id}:${it.mediaUrl}`, true)
+    }
+  }, [])
 
   const handleOpenContextMenu = useCallback((item, x, y) => setContextMenu({ item, x, y }), [])
-  const openDetails = useCallback((item, rect = null) => { if (item?.type === 'video') pauseGlobalAudio(); setDetailOriginRect(rect); setDetailItem(item) }, [])
+  const openDetails = useCallback((item, rect = null) => {
+    const resolved = (item?.id && displayWallpapersRef.current.find(w => w.id === item.id)) || item
+    if (resolved?.type === 'video') pauseGlobalAudio()
+    setDetailOriginRect(rect)
+    setDetailItem(resolved)
+  }, [])
   const closeDetails = useCallback(() => { setDetailItem(null); setDetailOriginRect(null) }, [])
 
-  const filteredRef = useRef(filteredWallpapers)
-  filteredRef.current = filteredWallpapers
   const toggleSelection = useCallback((id, modifiers = {}) => {
     if (!id) return
     if (modifiers?.shiftKey && lastSelectedIdRef.current) {
@@ -733,7 +855,7 @@ export default function App() {
   const handleStudioPreviewChange = useCallback((wallpaperId, layerIndices) => { if (!isNative || !wallpaperId) return; setStudioState(p => (p.open ? { ...p, rendering: true } : p)); sendNativeMessage('wallpapers.scene-studio.preview', { id: wallpaperId, layerIndices }) }, [isNative, sendNativeMessage, setStudioState])
   const handleStudioExport = useCallback(payload => { if (isNative) sendNativeMessage('wallpapers.scene-studio.export', payload) }, [isNative, sendNativeMessage])
   const openDuplicateInspector = useCallback(() => { setDupState({ open: true, loading: isNative, error: '', result: isNative ? null : { groups: [], totalReclaimableBytes: 0, scannedCount: 0 } }); if (isNative) sendNativeMessage('wallpapers.duplicates.scan', {}) }, [isNative, sendNativeMessage, setDupState])
-  const handleCaptureVideoFrame = useCallback((videoEl, item) => { try { setFrameCaptureState({ capture: captureVideoFrameToPng(videoEl), heading: `${item?.title || '视频'} · 截帧`, suggestedName: item?.title || 'wallpull-frame' }) } catch (err) { showToast(err?.message || '截取当前视频帧失败') } }, [])
+  const handleCaptureVideoFrame = useCallback((videoEl, item) => { try { setFrameCaptureState({ capture: captureVideoFrameToPng(videoEl), heading: `${item?.title || getT().mediaVideo} · ${getT().dtCaptureFrame}`, suggestedName: item?.title || 'wallpull-frame' }) } catch (err) { showToast(err?.message || getT().toastFrameFail) } }, [])
   const handlePngAction = useCallback((mode, dataUrl, stem) => { if (isNative && dataUrl) sendNativeMessage('media.png-action.request', { mode, dataUrl, stem }) }, [isNative, sendNativeMessage])
 
   const handleCropAction = useCallback((mode, rect, stem) => {
@@ -769,11 +891,12 @@ export default function App() {
     if (!target) return
     if (Array.isArray(target)) { if (target.length) setDeleteTargets(target); return }
     if (selectedSet.has(target.id) && selectedIds.length > 1) {
-      const picked = wallpapers.filter(w => selectedSet.has(w.id))
+      const picked = displayWallpapers.filter(w => selectedSet.has(w.id))
       if (picked.length) { setDeleteTargets(picked); return }
     }
-    setDeleteTargets([target])
-  }, [selectedIds.length, selectedSet, wallpapers])
+    const resolved = (target.id && displayWallpapers.find(w => w.id === target.id)) || target
+    setDeleteTargets([resolved])
+  }, [displayWallpapers, selectedIds.length, selectedSet])
 
   const confirmDeleteTargets = useCallback((alsoDeleteVault = false) => {
     if (!isNative || !deleteTargets.length) { setDeleteTargets([]); return }
@@ -788,29 +911,37 @@ export default function App() {
   const isDark = settings.themeMode === 'dark'
   const sparkColor = isValidHexColor(settings.sparkColor) ? settings.sparkColor : DEFAULT_SETTINGS.sparkColor
   const sparkSize = Math.max(0, Number(settings.sparkSizePercent) || 0)
-  const selectionBarRaised = Boolean(selectedIds.length > 0 && !anyModalOpen)
+  const toasterRaised = Boolean(page === 'library' && !anyModalOpen)
 
   const handleAnimatedThemeSwitch = useCallback((nextMode, triggerElement = null, nextSparkHex = undefined) => {
-    // Accent-only swatch switch: apply CSS vars & state instantaneously with zero DOM clone or ripple delay
-    if (nextMode === 'keep' && nextSparkHex) {
-      flushThemeRippleSession()
-      applyAccentCssVars(document.documentElement, isDark, nextSparkHex)
+    if (nextMode === 'keep' && nextSparkHex && !isThemeRippleActive()) {
+      const liveDark = typeof document !== 'undefined' && document.documentElement.hasAttribute('data-theme')
+        ? document.documentElement.getAttribute('data-theme') === 'wallpaper-vault-dark'
+        : isDark
+      applyAccentCssVars(document.documentElement, liveDark, nextSparkHex)
       scheduleSettingsPatch({ sparkColor: nextSparkHex })
       return
     }
     runAnimatedThemeToggle({
       triggerElement, nextThemeMode: nextMode || 'toggle', nextSparkColor: nextSparkHex,
-      currentThemeMode: savedSettingsRef.current.themeMode === 'dark' ? 'dark' : 'light', sparkColor,
+      currentThemeMode: isDark ? 'dark' : 'light', sparkColor,
       onPreview: (mode, hex) => setSettings(p => ({ ...p, themeMode: mode, ...(hex ? { sparkColor: hex } : {}) })),
       onCommit: (mode, hex) => persistSettings({ themeMode: mode, ...(hex ? { sparkColor: hex } : {}) }),
     })
-  }, [isDark, persistSettings, savedSettingsRef, scheduleSettingsPatch, setSettings, sparkColor])
+  }, [isDark, persistSettings, scheduleSettingsPatch, setSettings, sparkColor])
 
   useEffect(() => {
+    if (isThemeRippleActive()) return
     const root = document.documentElement
-    if (!isThemeRippleActive()) { root.setAttribute('data-theme', isDark ? 'wallpaper-vault-dark' : 'wallpaper-vault'); root.classList.toggle('dark', isDark) }
+    root.setAttribute('data-theme', isDark ? 'wallpaper-vault-dark' : 'wallpaper-vault')
+    root.classList.toggle('dark', isDark)
     applyAccentCssVars(root, isDark, sparkColor)
   }, [isDark, sparkColor])
+
+  useEffect(() => {
+    document.documentElement.dataset.wpModalOpen = anyModalOpen ? '1' : '0'
+    return () => { document.documentElement.dataset.wpModalOpen = '0' }
+  }, [anyModalOpen])
 
   const galleryVariants = {
     enter: dir => (reduceMotion ? { opacity: 0 } : { opacity: 0, x: dir * 28 }),
@@ -818,26 +949,43 @@ export default function App() {
     exit: dir => (reduceMotion ? { opacity: 0 } : { opacity: 0, x: -dir * 28, pointerEvents: 'none' }),
   }
 
+  const translatedTypeFilters = useMemo(() => ([
+    { value: 'all', label: t.filterAll },
+    { value: 'image', label: t.filterImage },
+    { value: 'video', label: t.filterVideo },
+    { value: 'favorite', label: t.filterFav },
+  ]), [t.filterAll, t.filterFav, t.filterImage, t.filterVideo])
+
   return (
     <MotionConfig reducedMotion="user">
       <ClickSpark sparkColor={sparkColor} sizePercent={sparkSize}>
-        <TargetCursor targetSelector={CURSOR_TARGETS} cursorColor="#ffffff" blendMode="difference" size={30} cornerSize={10} thickness={2.5} padding={5} matchRadius />
+        <ClickPulse />
         <WallpaperLensOverlay />
         <div className="app-shell flex h-full flex-col bg-base-100 text-base-content">
-          <header className="navbar relative h-12 min-h-12 shrink-0 border-b border-transparent pl-8 pr-40">
-            <div className="navbar-start">
-              <div className="brand-wordmark" aria-label="WallPull">
-                <TechText text="WallPull" fontFamily={APP_FONT_FAMILY} fontWeight={700} fontSize={22} letterSpacing={-0.03} color="currentColor" accentColor={sparkColor} align="left" specks={8} selection sweep clickKick style={{ width: '100%', height: '100%' }} />
+          <header className={`navbar relative ${anyModalOpen ? 'z-30' : 'z-49'} flex h-12 min-h-12 shrink-0 items-center justify-between gap-2 border-b border-transparent pl-8 pr-40`}>
+            <div className="navbar-start shrink-0">
+              <div className="brand-wordmark" role="img" aria-label="WallPull">
+                <TechText text="WallPull" fontFamily={APP_FONT_FAMILY} fontWeight={700} fontSize={22} letterSpacing={-0.03} color="currentColor" accentColor={sparkColor} align="left" specks={8} selection sweep clickKick paused={anyModalOpen} style={{ width: '100%', height: '100%' }} />
               </div>
             </div>
-            <div className="navbar-end gap-1.5">
+            <FloatingActivityIsland
+              toolboxOpen={toolboxOpen}
+              upscaleOpen={Boolean(upscaleTarget)}
+              sceneRecordOpen={Boolean(sceneRecordTarget)}
+              modalCovered={anyModalOpen}
+              onReopenTask={(...args) => { setQuickLookItem(null); reopenBackgroundTask(...args) }}
+              onOpenCompleted={(...args) => { setQuickLookItem(null); openCompletedBackgroundTask(...args) }}
+              onDismissCompleted={() => { clearCompletedTask(); dismissToastsByActionKind('open-upscale-result'); dismissToastsByActionKind('open-scene-record-result') }}
+              onCancelToolbox={cancelToolboxTask}
+            />
+            <div className="navbar-end min-w-0 gap-1.5">
               <button
                 type="button"
                 className={`btn btn-sm ${localImportState.open ? 'bg-primary/14 text-primary-ink' : 'btn-ghost'}`}
                 aria-expanded={localImportState.open}
                 onClick={() => setLocalImportState(prev => ({ ...prev, open: !prev.open, error: '' }))}
               >
-                <UploadSimple size={15} weight={localImportState.open ? 'fill' : 'bold'} />导入
+                <AppIcon name="upload" size={16} /><span key={`imp-${lang}`} className="wp-lang-text-swap">{t.import}</span>
               </button>
               <button
                 type="button"
@@ -845,14 +993,14 @@ export default function App() {
                 aria-expanded={toolboxOpen}
                 onClick={() => setToolboxOpen(p => !p)}
               >
-                <Toolbox size={15} weight={toolboxOpen ? 'fill' : 'bold'} />工具箱
+                <AppIcon name="toolbox" size={16} /><span key={`tb-${lang}`} className="wp-lang-text-swap">{t.toolbox}</span>
               </button>
               <button
                 type="button"
                 data-wp-ripple-trigger="true"
                 data-wp-theme-toggle-btn="true"
                 className="btn btn-ghost btn-sm h-8 w-8 min-w-0 rounded-full px-0"
-                aria-label={isDark ? '切换到浅色模式' : '切换到暗色模式'}
+                aria-label={isDark ? t.switchLight : t.switchDark}
                 onPointerDown={e => { if (e.button === 0) { e.preventDefault(); handleAnimatedThemeSwitch('toggle', e.currentTarget) } }}
                 onClick={e => { if (e.detail === 0) handleAnimatedThemeSwitch('toggle', e.currentTarget) }}
               >
@@ -860,12 +1008,14 @@ export default function App() {
               </button>
               <button
                 type="button"
+                data-wp-settings-toggle="true"
                 className={`group btn btn-sm h-8 w-8 min-w-0 rounded-full px-0 ${page === 'settings' ? 'bg-primary/14 text-primary-ink' : 'btn-ghost'}`}
-                aria-label="打开设置" aria-expanded={page === 'settings'}
-                onClick={() => { flushThemeRippleSession(); setPage(p => (p === 'settings' ? 'library' : 'settings')) }}
+                aria-label={page === 'settings' ? t.backToLibrary : t.settings}
+                aria-expanded={page === 'settings'}
+                onClick={() => { flushThemeRippleSession(); if (page === 'settings') closeSettings(); else setPage('settings') }}
               >
                 <span className={`inline-flex transition-transform duration-300 ease-out ${page === 'settings' ? 'rotate-45' : 'group-hover:rotate-45'}`}>
-                  <GearSix size={16} weight={page === 'settings' ? 'fill' : 'bold'} />
+                  <AppIcon name="settings" size={17} />
                 </span>
               </button>
               <button
@@ -877,12 +1027,13 @@ export default function App() {
                 {loading ? (
                   <span className="loading loading-spinner loading-xs" />
                 ) : (
-                  <span className="inline-flex transition-transform duration-300 ease-out group-hover:rotate-180">
-                    <ArrowsClockwise size={14} weight="bold" />
+                  <span className="inline-flex">
+                    <AppIcon name="refresh" size={15} />
                   </span>
                 )}
-                重新扫描
+                <span key={`rs-${lang}`} className="wp-lang-text-swap">{t.rescan}</span>
               </button>
+              <LanguageMenu />
             </div>
             {isNative && meta.customCaptionButtons ? <WindowCaptionButtons isMaximized={meta.isMaximized} sendNativeMessage={sendNativeMessage} /> : null}
           </header>
@@ -891,28 +1042,28 @@ export default function App() {
             <main className="library-main relative mx-auto flex min-h-0 w-full max-w-[1600px] flex-1 flex-col gap-6 px-8 py-6">
               <section className="library-heading flex shrink-0 items-end justify-between gap-6">
                 <div>
-                  <h1 className="text-2xl font-semibold tracking-tight">本机壁纸</h1>
+                  <h1 key={`h-${lang}`} className="wp-shiny-text wp-lang-text-swap inline-block text-2xl font-semibold">{t.libraryTitle}</h1>
                   <LibraryStatusBadges loading={loading} isDark={isDark} sparkColor={sparkColor} />
                 </div>
                 <div className="library-controls flex flex-wrap items-center justify-end gap-2.5">
-                  <BlurDistanceTabs items={TYPE_FILTERS} value={filter} onChange={mediaFilter => updateFilterPreferences({ mediaFilter })} ariaLabel="壁纸类型" />
-                  <SeekSearch ref={searchInputRef} value={query} onChange={setQuery} paused={anyModalOpen} placeholder="搜索标题或 ID (Ctrl+F)" ariaLabel="搜索壁纸" />
+                  <BlurDistanceTabs items={translatedTypeFilters} value={filter} onChange={mediaFilter => updateFilterPreferences({ mediaFilter })} ariaLabel={t.typeLabel} />
+                  <SeekSearch ref={searchInputRef} value={query} onChange={setQuery} paused={anyModalOpen} placeholder={t.searchPlaceholder} ariaLabel={t.searchPlaceholder} />
                   {activeColorBucket ? (
-                    <button type="button" aria-label={`清除主色调筛选：${activeColorBucket.label}`} onClick={() => updateFilterPreferences({ colorFilter: null })} className="inline-flex h-8 items-center gap-1.5 rounded-full border border-base-300/80 bg-base-200/75 px-2.5 text-xs font-medium text-base-content/85 transition-colors hover:bg-base-200">
+                    <button type="button" aria-label={t.clearColorFilter(t.colorLabels?.[activeColorBucket.value] || activeColorBucket.label)} onClick={() => updateFilterPreferences({ colorFilter: null })} className="inline-flex h-[34px] items-center gap-1.5 rounded-full border border-base-300/80 bg-base-200/75 px-2.5 text-xs font-medium text-base-content/85 transition-colors hover:bg-base-200">
                       <span className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-black/15" style={{ backgroundColor: activeColorBucket.swatch }} />
-                      <span>{activeColorBucket.label}</span><X size={12} weight="bold" className="text-base-content/68" />
+                      <span>{t.colorLabels?.[activeColorBucket.value] || activeColorBucket.label}</span><X size={12} weight="bold" className="text-base-content/68" />
                     </button>
                   ) : null}
                   <div ref={filterPopoverRef} className="relative">
                     <button
                       type="button" aria-expanded={filterPopoverOpen}
                       onClick={() => setFilterPopoverOpen(p => !p)}
-                      className={`btn btn-sm gap-1.5 ${activeFilterCount > 0 ? 'bg-primary/12 text-primary-ink border border-primary/28 pr-2.5 pl-3' : filterPopoverOpen ? 'bg-base-100 text-primary-ink border border-primary/35 shadow-xs' : 'btn-ghost'}`}
+                      className={`btn btn-sm h-[34px] min-h-[34px] gap-1.5 ${activeFilterCount > 0 ? 'bg-primary/12 text-primary-ink border border-primary/28 pr-2.5 pl-3' : filterPopoverOpen ? 'bg-base-100 text-primary-ink border border-primary/35 shadow-xs' : 'btn-ghost'}`}
                     >
                       <span className={`inline-flex transition-transform duration-200 ease-out ${filterPopoverOpen ? 'rotate-90' : ''}`}>
-                        <FadersHorizontal size={15} weight="bold" />
+                        <AppIcon name="filter" size={16} />
                       </span>
-                      <span>筛选与排序</span>
+                      <span key={`fs-${lang}`} className="wp-lang-text-swap">{t.filterSort}</span>
                       {activeFilterCount > 0 ? (
                         <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-primary px-1 text-[11px] font-bold text-primary-content tabular-nums" style={{ lineHeight: 1 }}>
                           <span className="block" style={{ lineHeight: 1, transform: 'translateY(1px)', textBoxTrim: 'trim-both', textBoxEdge: 'cap alphabetic' }}>{activeFilterCount}</span>
@@ -936,10 +1087,10 @@ export default function App() {
               {showHiddenOnly ? (
                 <div className="flex shrink-0 items-center justify-between gap-3 rounded-xl border border-primary/25 bg-primary/8 px-4 py-2 text-xs">
                   <span className="inline-flex items-center gap-2 font-medium text-primary-ink">
-                    <EyeSlash size={15} weight="bold" />正在查看已隐藏壁纸（共 {hiddenCount} 项）· 右键卡片可恢复显示
+                    <AppIcon name="eyeClosed" size={15} />{t.hiddenBanner(hiddenCount)}
                   </span>
                   <button type="button" onClick={() => setShowHiddenOnly(false)} className="btn btn-xs btn-primary rounded-full px-3">
-                    <Eye size={12} weight="bold" />返回壁纸库
+                    <AppIcon name="eye" size={13} />{t.backToLibrary}
                   </button>
                 </div>
               ) : null}
@@ -948,8 +1099,8 @@ export default function App() {
                 <div role="alert" className="flex shrink-0 items-center justify-between gap-4 rounded-xl border border-error/25 bg-error/8 px-4 py-3 text-sm text-error">
                   <div className="flex items-center gap-2"><WarningCircle size={18} weight="fill" /><span>{errorMessage}</span></div>
                   <div className="flex items-center gap-2">
-                    <button type="button" className="btn btn-sm btn-primary" onClick={() => requestScan(true)}>重试扫描</button>
-                    <button type="button" className="btn btn-sm btn-ghost" onClick={() => setErrorMessage(null)}>忽略</button>
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => requestScan(true)}>{t.retryScan}</button>
+                    <button type="button" className="btn btn-sm btn-ghost" onClick={() => setErrorMessage(null)}>{t.ignore}</button>
                   </div>
                 </div>
               ) : null}
@@ -961,12 +1112,13 @@ export default function App() {
                       <motion.div key="gallery-grid" custom={filterTransitionDir} className="flex min-h-0 flex-1 flex-col" variants={galleryVariants} initial="enter" animate="center" exit="exit" transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}>
                         <WallpaperGalleryGrid
                           items={visibleWallpapers} mode={settings.cardMode} dragMode={settings.cardDragMode || 'spline'} layoutMode={galleryCardLayout}
-                          transitionDir={filterTransitionDir} projectPreview={projectPreview} livePreviewEnabled={isNative}
+                          transitionDir={filterTransitionDir} projectPreview={projectPreview} livePreviewEnabled={Boolean(isNative && enable2dLiveRender)} ffmpegAvailable={Boolean(meta.ffmpegStatus?.available)}
+                          liveSceneMode={settings.gallery2dPreviewMode || 'all'}
                           cardSize={gridLayout.cardSize} cardHeight={gridLayout.cardHeight} columnGap={gridLayout.columnGap} gridColumns={effectiveColumns}
                           selectionBorderMode={settings.selectionBorderMode} badgeScheme={settings.showArchivedBadge ? 'C' : 'B'} showSize={sortBy === 'size'} showSubscribedDate={sortBy === 'subscribed-asc' || sortBy === 'subscribed-desc'}
                           favoriteIds={favoriteIds} onToggleFavorite={toggleFavorite} onContextMenuItem={handleOpenContextMenu}
                           selectedIds={selectedIds} onToggleSelect={toggleSelection} onSelect={openDetails} onHoverItem={handleHoverCard}
-                          skeletonCount={loading && wallpapers.length === 0 ? pageSize : 0} paused={false}
+                          skeletonCount={loading && wallpapers.length === 0 ? pageSize : 0} paused={Boolean(meta.windowHidden)}
                         />
                       </motion.div>
                     ) : (
@@ -984,59 +1136,132 @@ export default function App() {
                   </AnimatePresence>
                 </div>
 
-                <div className="flex shrink-0 items-center justify-between border-t border-base-300/60 pt-4">
-                  <span className="text-sm text-base-content/68">共 {filteredWallpapers.length} 项</span>
-                  <AnimatedPagination
-                    items={paginationItems}
-                    currentPage={safePage}
-                    pageCount={pageCount}
-                    onStep={stepPage}
-                    onPrefetchPage={prefetchPage}
-                    onSelect={entry => { setFilterTransitionDir(entry > safePage ? 1 : -1); setCurrentPage(entry) }}
-                  />
+                <div className="wp-library-footer flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t border-base-300/60 pt-3">
+                  <div className="wp-footer-lead min-w-0 flex-1">
+                    <AnimatePresence mode="wait" initial={false}>
+                      {selectedIds.length > 0 ? (
+                        <motion.div
+                          key="selection-dock"
+                          className="wp-selection-dock"
+                          role="toolbar"
+                          aria-label={t.selActions}
+                          initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.985 }}
+                          animate={{ opacity: 1, y: 0, scale: 1 }}
+                          exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 5, scale: 0.985 }}
+                          transition={reduceMotion ? { duration: 0.08 } : { duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                        >
+                          <div className="flex shrink-0 items-center gap-1.5 pl-1.5 pr-0.5">
+                            <CheckSquare size={15} weight="fill" className="shrink-0 text-primary-ink" />
+                            <span className="text-[13px] font-medium whitespace-nowrap tabular-nums">{t.selCount(selectedIds.length)}</span>
+                            <span className="wp-sel-bytes text-xs text-base-content/65 tabular-nums whitespace-nowrap">· {formatBytes(selectedTotalBytes)}</span>
+                          </div>
+                          <span className="h-3.5 w-px shrink-0 bg-base-300/90" aria-hidden="true" />
+                          <div className="flex flex-wrap items-center gap-1">
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost h-7 rounded-full px-2.5 text-xs font-medium"
+                              onClick={() => setSelectedIds(allFilteredSelected ? [] : [...new Set([...selectedIds, ...filteredWallpapers.map(it => it.id)])])}
+                            >
+                              <span className="wp-sel-full-text">{allFilteredSelected ? t.selNone : t.selAll(filteredWallpapers.length)}</span>
+                              <span className="wp-sel-short-text">{allFilteredSelected ? t.selNone : t.selAllShort(filteredWallpapers.length)}</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={allSelectedFavorited ? t.removeFav : t.batchFav}
+                              className="wp-sel-icon-btn btn btn-xs btn-ghost h-7 gap-1 rounded-full px-2.5 text-xs font-medium"
+                              onClick={() => {
+                                const cur = Array.isArray(savedSettingsRef.current.favoriteIds) ? savedSettingsRef.current.favoriteIds : []
+                                const rem = new Set(selectedIds)
+                                persistSettings({ favoriteIds: allSelectedFavorited ? cur.filter(id => !rem.has(id)) : [...new Set([...cur, ...selectedIds])] })
+                                showToast(allSelectedFavorited ? getT().toastBatchFavRemoved(selectedIds.length) : getT().toastBatchFavAdded(selectedIds.length))
+                              }}
+                            >
+                              <Heart size={13.5} weight={allSelectedFavorited ? 'fill' : 'bold'} className={allSelectedFavorited ? 'text-rose-500' : ''} />
+                              <span className="wp-sel-label">{allSelectedFavorited ? t.removeFav : t.batchFav}</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={t.saveToTip}
+                              className="wp-sel-icon-btn btn btn-xs btn-ghost h-7 gap-1 rounded-full px-2.5 text-xs font-medium"
+                              disabled={!isNative}
+                              onClick={() => sendNativeMessage('wallpapers.export-as.request', { ids: selectedIds })}
+                            >
+                              <FolderOpen size={13.5} weight="bold" />
+                              <span className="wp-sel-label">{t.saveTo}</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={t.delTip}
+                              className="wp-sel-icon-btn btn btn-xs btn-ghost h-7 gap-1 rounded-full px-2.5 text-xs font-medium text-error hover:bg-error/10"
+                              disabled={!isNative}
+                              onClick={() => { const picked = displayWallpapers.filter(w => selectedSet.has(w.id)); if (picked.length) setDeleteTargets(picked) }}
+                            >
+                              <Trash size={13.5} weight="bold" />
+                              <span className="wp-sel-label">{t.del}</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={t.sendIpadTip}
+                              className="wp-sel-icon-btn btn btn-xs btn-ghost h-7 gap-1 rounded-full px-2.5 text-xs font-medium text-primary-ink hover:bg-primary/10"
+                              disabled={!isNative}
+                              onClick={() => dispatchLocalSendRequest('localsend.send.request', { ids: selectedIds, targetMode: 'vault' })}
+                            >
+                              <PaperPlaneTilt size={13.5} weight="bold" />
+                              <span className="wp-sel-label">{t.sendIpad}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-primary h-7 gap-1 rounded-full px-3 text-xs font-semibold"
+                              disabled={!isNative}
+                              onClick={() => sendNativeMessage('wallpapers.export.request', { ids: selectedIds })}
+                            >
+                              <DownloadSimple size={13.5} weight="bold" />
+                              <span>{t.exportBtn}<span className="wp-sel-cta-suffix">{t.exportAllSuffix}</span></span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost h-7 w-7 min-w-0 rounded-full p-0"
+                              aria-label={t.clearSel}
+                              onClick={() => setSelectedIds([])}
+                            >
+                              <X size={13.5} weight="bold" />
+                            </button>
+                          </div>
+                        </motion.div>
+                      ) : (
+                        <motion.span
+                          key="total-count"
+                          initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                          transition={{ duration: reduceMotion ? 0.06 : 0.12, ease: [0.22, 1, 0.36, 1] }}
+                          className="inline-flex h-9 items-center text-sm text-base-content/68 tabular-nums"
+                        >
+                          {t.totalCount(filteredWallpapers.length)}
+                        </motion.span>
+                      )}
+                    </AnimatePresence>
+                  </div>
+                  <div className="ml-auto shrink-0">
+                    <AnimatedPagination
+                      items={paginationItems}
+                      currentPage={safePage}
+                      pageCount={pageCount}
+                      onStep={stepPage}
+                      onPrefetchPage={prefetchPage}
+                      onSelect={entry => { setFilterTransitionDir(entry > safePage ? 1 : -1); setCurrentPage(entry) }}
+                    />
+                  </div>
                 </div>
               </section>
-
-              <AnimatePresence>
-                {selectedIds.length ? (
-                  <motion.div className="selection-actions" role="toolbar" aria-label="已选择壁纸操作" initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 16, scale: 0.96 }} animate={reduceMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }} exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 14, scale: 0.97 }} transition={reduceMotion ? { duration: 0.08 } : { duration: 0.18, ease: [0.2, 0, 0, 1] }}>
-                    <div className="flex items-center gap-2 pr-1">
-                      <CheckSquare size={16} weight="fill" className="text-primary-ink" />
-                      <span className="text-sm font-medium whitespace-nowrap">已选 <strong className="font-semibold text-primary-ink">{selectedIds.length}</strong> 项</span>
-                      <span className="text-xs text-base-content/68 tabular-nums whitespace-nowrap">· {formatBytes(selectedTotalBytes)}</span>
-                    </div>
-                    <div className="h-4 w-px bg-base-300" />
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button type="button" className="btn btn-sm btn-ghost" onClick={() => setSelectedIds(allFilteredSelected ? [] : [...new Set([...selectedIds, ...filteredWallpapers.map(it => it.id)])])}>{allFilteredSelected ? '全不选' : `全选当前 (${filteredWallpapers.length})`}</button>
-                      <button
-                        type="button" className="btn btn-sm btn-ghost"
-                        onClick={() => {
-                          const cur = Array.isArray(savedSettingsRef.current.favoriteIds) ? savedSettingsRef.current.favoriteIds : []
-                          const rem = new Set(selectedIds)
-                          persistSettings({ favoriteIds: allSelectedFavorited ? cur.filter(id => !rem.has(id)) : [...new Set([...cur, ...selectedIds])] })
-                          showToast(allSelectedFavorited ? `已取消收藏 ${selectedIds.length} 项` : `已批量收藏 ${selectedIds.length} 项 ♥`)
-                        }}
-                      >
-                        <Heart size={14} weight={allSelectedFavorited ? 'fill' : 'regular'} className={allSelectedFavorited ? 'text-rose-500' : ''} />
-                        {allSelectedFavorited ? '取消收藏' : '批量收藏'}
-                      </button>
-                      <button type="button" className="btn btn-sm btn-ghost" disabled={!isNative} onClick={() => sendNativeMessage('wallpapers.export-as.request', { ids: selectedIds })}>另存到…</button>
-                      <button type="button" className="btn btn-sm btn-ghost text-error hover:bg-error/10" disabled={!isNative} onClick={() => { const picked = wallpapers.filter(w => selectedSet.has(w.id)); if (picked.length) setDeleteTargets(picked) }}><Trash size={14} weight="bold" />删除</button>
-                      <button type="button" className="btn btn-sm btn-ghost text-primary-ink hover:bg-primary/10" disabled={!isNative} onClick={() => dispatchLocalSendRequest('localsend.send.request', { ids: selectedIds, targetMode: 'vault' })}><PaperPlaneTilt size={14} weight="bold" />发到 iPad</button>
-                      <button type="button" className="btn btn-sm btn-primary" disabled={!isNative} onClick={() => sendNativeMessage('wallpapers.export.request', { ids: selectedIds })}><DownloadSimple size={14} weight="bold" />导出全部</button>
-                      <button type="button" className="btn btn-sm btn-ghost px-2" aria-label="取消选择" onClick={() => setSelectedIds([])}><X size={14} weight="bold" /></button>
-                    </div>
-                  </motion.div>
-                ) : null}
-              </AnimatePresence>
             </main>
 
             {mountedSettings ? (
               <SettingsPage
-                visible={page === 'settings'} onClose={() => setPage('library')}
+                visible={page === 'settings'} onClose={closeSettings}
                 settings={settings} savedSettings={savedSettings} setSettings={setSettings} isDark={isDark} isDirty={isSettingsDirty}
                 cacheSizeBytes={meta.cacheSizeBytes} defaultCacheDirectory={meta.defaultCacheDirectory}
-                detectedWorkshopRoots={meta.detectedWorkshopRoots} gpuAdapters={meta.gpuAdapters}
+                detectedWorkshopRoots={meta.detectedWorkshopRoots} cpuInfo={meta.cpuInfo} gpuAdapters={meta.gpuAdapters}
                 activeHardwareAccelerationMode={meta.activeHardwareAccelerationMode}
                 sparkColor={sparkColor} sparkSize={sparkSize} sparkSizeText={sparkSizeText} setSparkSizeText={setSparkSizeText}
                 isNative={isNative} appVersion={meta.appVersion} checkingUpdate={checkingUpdate} localsendStatus={meta.localsendStatus}
@@ -1046,217 +1271,246 @@ export default function App() {
                 onCheckUpdate={checkLatestUpdate} onOpenExternalUrl={openExternalUrl}
                 sendNativeMessage={sendNativeMessage} persistSettings={persistSettings}
                 onSwitchThemeMode={handleAnimatedThemeSwitch} ffmpegStatus={meta.ffmpegStatus}
+                bossKeyStatus={meta.bossKeyStatus}
               />
             ) : null}
           </div>
 
           {mountedDetail ? (
             <WallpaperDetailDialog
-                item={detailItem} originRect={detailOriginRect} isDark={isDark} projectPreview={projectPreview}
-                isFavorited={detailItem ? favoriteSet.has(detailItem.id) : false}
-                hasPrev={detailIndex > 0} hasNext={detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1}
-                prevItem={detailIndex > 0 ? filteredWallpapers[detailIndex - 1] : null}
-                nextItem={detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1 ? filteredWallpapers[detailIndex + 1] : null}
-                wePropertiesState={wePropertiesState}
-                onPrev={() => { if (detailIndex > 0) setDetailItem(filteredWallpapers[detailIndex - 1]) }}
-                onNext={() => { if (detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1) setDetailItem(filteredWallpapers[detailIndex + 1]) }}
-                onToggleFavorite={toggleFavorite} isNative={isNative} sendNativeMessage={sendNativeMessage}
-                onSendToTablet={(item, assetIndex) => dispatchLocalSendRequest('localsend.send.request', { ids: [item.id], assetIndex, targetMode: 'vault' })}
-                onPushClipboardToTablet={(item, assetIndex) => dispatchLocalSendRequest('localsend.send.request', { ids: [item.id], assetIndex, targetMode: 'clipboard' })}
-                onOpenLayerStudio={item => { setDetailItem(null); setDetailOriginRect(null); openLayerStudio(item) }}
-                onRecordScene={openSceneRecordModal}
-                onOpenUpscale={openUpscaleModal}
-                onRename={item => setRenameTarget(item)}
-                onCaptureFrame={handleCaptureVideoFrame} onOpenCrop={setCropState} onDelete={item => setDeleteTargets([item])} onClose={closeDetails}
-              />
-            ) : null}
+              item={detailItem} originRect={detailOriginRect} isDark={isDark} projectPreview={projectPreview}
+              enable2dLiveRender={enable2dLiveRender}
+              getScenePoster={getCachedScenePosterUrl}
+              isFavorited={detailItem ? favoriteSet.has(detailItem.id) : false}
+              hasPrev={detailIndex > 0} hasNext={detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1}
+              prevItem={detailIndex > 0 ? filteredWallpapers[detailIndex - 1] : null}
+              nextItem={detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1 ? filteredWallpapers[detailIndex + 1] : null}
+              prev2Item={detailIndex > 1 ? filteredWallpapers[detailIndex - 2] : null}
+              next2Item={detailIndex >= 0 && detailIndex < filteredWallpapers.length - 2 ? filteredWallpapers[detailIndex + 2] : null}
+              wePropertiesState={wePropertiesState}
+              onPrev={() => { if (detailIndex > 0) setDetailItem(filteredWallpapers[detailIndex - 1]) }}
+              onNext={() => { if (detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1) setDetailItem(filteredWallpapers[detailIndex + 1]) }}
+              onToggleFavorite={toggleFavorite} isNative={isNative} sendNativeMessage={sendNativeMessage}
+              onSendToTablet={(item, assetIndex) => dispatchLocalSendRequest('localsend.send.request', { ids: [item.id], assetIndex, targetMode: 'vault' })}
+              onPushClipboardToTablet={(item, assetIndex) => dispatchLocalSendRequest('localsend.send.request', { ids: [item.id], assetIndex, targetMode: 'clipboard' })}
+              onOpenLayerStudio={item => { setDetailItem(null); setDetailOriginRect(null); openLayerStudio(item) }}
+              onRecordScene={openSceneRecordModal}
+              onOpenUpscale={openUpscaleModal}
+              onRename={item => setRenameTarget(item)}
+              onCaptureFrame={handleCaptureVideoFrame} onOpenCrop={setCropState} onDelete={item => setDeleteTargets([item])} onClose={closeDetails}
+              overlayPaused={Boolean(meta.windowHidden || upscaleTarget || sceneRecordTarget || frameCaptureState || cropState || deleteTargets.length || renameTarget || peerPickerState || pairingPromptState)}
+            />
+          ) : null}
+          {mountedContextMenu ? (
             <CardContextMenu
-                state={contextMenu} isSelected={contextMenu?.item ? selectedSet.has(contextMenu.item.id) : false}
-                selectedCount={selectedIds.length} isFavorited={contextMenu?.item ? favoriteSet.has(contextMenu.item.id) : false}
-                isHidden={contextMenu?.item ? hiddenSet.has(contextMenu.item.id) : false}
-                isNative={isNative} onClose={() => setContextMenu(null)} onToggleSelect={toggleSelection}
-                onToggleFavorite={toggleFavorite} onOpenLayerStudio={openLayerStudio}
-                onRecordScene={openSceneRecordModal}
-                onOpenUpscale={item => openUpscaleModal({ item, assetIndex: null, src: item.originalType === 'scene' ? (item.previewUrl || item.mediaUrl) : (item.mediaUrl || item.previewUrl) })}
-                onRename={item => setRenameTarget(item)}
-                onToggleHidden={item => toggleHiddenWallpaper(item)}
-                onCopy={item => sendNativeMessage('wallpapers.copy.request', { id: item.id })}
-                onSetDesktop={item => sendNativeMessage('wallpapers.set-desktop.request', { id: item.id })}
-                onSendToTablet={item => dispatchLocalSendRequest('localsend.send.request', { ids: selectedSet.has(item.id) && selectedIds.length > 1 ? selectedIds : [item.id], targetMode: 'vault' })}
-                onPushClipboardToTablet={item => dispatchLocalSendRequest('localsend.send.request', { ids: [item.id], targetMode: 'clipboard' })}
-                onExport={item => sendNativeMessage('wallpapers.export.request', { ids: [item.id] })}
-                onOpenFolder={item => sendNativeMessage('wallpapers.open-folder.request', { id: item.id })}
-                onOpenWorkshop={item => sendNativeMessage('wallpapers.open-workshop.request', { id: item.id })}
-                onDelete={requestDeleteItems}
-              />
-            {mountedDelete ? (
-              <DeleteConfirmDialog items={deleteTargets} isNative={isNative} onOpenWorkshop={item => sendNativeMessage('wallpapers.open-workshop.request', { id: item.id })} onConfirm={confirmDeleteTargets} onCancel={() => setDeleteTargets([])} />
-            ) : null}
-            {mountedStudio ? (
-              <SceneLayerStudioDialog open={studioState.open} state={studioState} isNative={isNative} onPreviewChange={handleStudioPreviewChange} onExport={handleStudioExport} onOpenCrop={setCropState} onSendToTablet={req => dispatchLocalSendRequest('localsend.send-studio.request', req)} onClose={closeLayerStudio} />
-            ) : null}
-            {mountedDup ? (
-              <DuplicateInspectorDialog
-                open={dupState.open} loading={dupState.loading} result={dupState.result} error={dupState.error} isNative={isNative}
-                onRescan={() => { setDupState(p => ({ ...p, loading: true, error: '' })); if (isNative) sendNativeMessage('wallpapers.duplicates.scan', {}) }}
-                onPreview={item => { setDupState(p => ({ ...p, open: false })); openDetails(item, null) }}
-                onOpenWorkshop={item => sendNativeMessage('wallpapers.open-workshop.request', { id: item.id })}
-                onRecycleIds={ids => { if (isNative && ids?.length) { setDupState({ open: false, loading: false, result: null, error: '' }); sendNativeMessage('wallpapers.recycle-workshop.request', { ids }) } }}
-                onClose={() => setDupState(p => ({ ...p, open: false }))}
-              />
-            ) : null}
-            {mountedLocalImport ? (
-              <LocalImportDialog
-                open={localImportState.open}
-                isNative={isNative}
-                importState={localImportState}
-                onPickNative={() => sendNativeMessage('wallpapers.import-local.pick', {})}
-                onDropFiles={files => sendNativeMessage('wallpapers.import-local.drop', { files })}
-                onResetState={() => setLocalImportState(prev => ({ ...prev, importing: false, progress: null, items: [], error: '' }))}
-                onOpenDetail={item => {
-                  setLocalImportState(prev => ({ ...prev, open: false, items: [], error: '' }))
-                  if (item) openDetails(item, null)
-                }}
-                onClose={() => setLocalImportState(prev => ({ ...prev, open: false, items: [], error: '' }))}
-              />
-            ) : null}
-            {mountedToolbox ? (
-              <SuperToolboxDialog
-                open={toolboxOpen} onCancelTask={cancelToolboxTask} onClose={() => setToolboxOpen(false)}
-                wallpapers={displayWallpapers} favoriteIds={favoriteIds} toolboxFiles={toolboxFiles} setToolboxFiles={setToolboxFiles}
-                migrationStatus={meta.migrationStatus} settings={settings} persistSettings={persistSettings}
-                isNative={isNative} sendNativeMessage={sendNativeMessage} onOpenDuplicates={openDuplicateInspector}
-                onOpenWorkshopHealth={() => openWorkshopHealth(true)} upscalerState={upscalerState} ffmpegStatus={meta.ffmpegStatus}
-              />
-            ) : null}
-            {mountedHealth ? (
-              <WorkshopHealthDialog
-                open={healthState.open} loading={healthState.loading} report={healthState.report} error={healthState.error}
-                isNative={isNative}
-                onRescan={online => openWorkshopHealth(online)}
-                onCleanZombies={dirs => sendNativeMessage('wallpapers.health.clean-zombies', { dirs })}
-                onArchiveDelisted={ids => sendNativeMessage('wallpapers.archive-offline.request', { ids })}
-                onOpenFolder={dir => sendNativeMessage('shell.open-path.request', { path: dir })}
-                onClose={() => setHealthState(prev => ({ ...prev, open: false }))}
-              />
-            ) : null}
-            {mountedSceneRecord ? (
-              <SceneRecordDialog
-                item={sceneRecordTarget}
-                runningItem={bgSceneRecordTarget}
-                isNative={isNative}
-                hasIpadPeer={(meta.localsendStatus?.peers ?? []).some(p => p.isWallpullIpad)}
-                result={sceneRecordResult}
-                onStartRecord={req => {
-                  setBgSceneRecordTarget(sceneRecordTarget)
-                  sendNativeMessage('wallpapers.scene.record-video', req)
-                }}
-                onCancelRecord={cancelToolboxTask}
-                onSwitchToRunning={() => { if (bgSceneRecordTargetRef.current) setSceneRecordTarget(bgSceneRecordTargetRef.current) }}
-                onRevealOutput={path => sendNativeMessage('shell.open-path.request', { path })}
-                onResetResult={() => setSceneRecordResult(null)}
-                onClose={() => setSceneRecordTarget(null)}
-              />
-            ) : null}
-            {mountedUpscale ? (
-              <AiUpscaleDialog
-                target={upscaleTarget}
-                runningTarget={bgUpscaleTarget}
-                isNative={isNative}
-                upscalerState={upscalerState}
-                onRefreshStatus={() => sendNativeMessage('upscaler.status.request', {})}
-                onDownloadTargets={targets => sendNativeMessage('upscaler.download.request', { targets })}
-                onCancelDownload={() => sendNativeMessage('upscaler.download.cancel', {})}
-                onImportCustom={() => sendNativeMessage('upscaler.import-custom.request', {})}
-                onOpenModelsDir={() => sendNativeMessage('upscaler.open-dir.request', {})}
-                onRunUpscale={req => {
-                  const curTarget = upscaleTarget
-                  setBgUpscaleTarget(curTarget)
-                  setUpscalerState(prev => ({
-                    ...prev,
-                    runningMeta: {
-                      wallpaperId: curTarget?.item?.id ?? req.id,
-                      title: curTarget?.item?.title || '',
-                      modelName: req.modelName || '',
-                      scale: req.scale,
-                      isRife: Boolean(req.isRife),
-                      isVideo: Boolean(req.isVideo),
-                    },
-                  }))
-                  sendNativeMessage('upscaler.run.request', {
-                    id: req.id,
-                    assetIndex: req.assetIndex,
-                    modelId: req.modelId,
+              state={contextMenu} isSelected={contextMenu?.item ? selectedSet.has(contextMenu.item.id) : false}
+              selectedCount={selectedIds.length} isFavorited={contextMenu?.item ? favoriteSet.has(contextMenu.item.id) : false}
+              isHidden={contextMenu?.item ? hiddenSet.has(contextMenu.item.id) : false}
+              isNative={isNative} onClose={() => setContextMenu(null)} onToggleSelect={toggleSelection}
+              onToggleFavorite={toggleFavorite} onOpenLayerStudio={openLayerStudio}
+              onRecordScene={openSceneRecordModal}
+              onOpenUpscale={item => openUpscaleModal({ item, assetIndex: null, src: item.originalType === 'scene' ? (item.previewUrl || item.mediaUrl) : (item.mediaUrl || item.previewUrl) })}
+              onRename={item => setRenameTarget(item)}
+              onToggleHidden={item => toggleHiddenWallpaper(item)}
+              onCopy={item => sendNativeMessage('wallpapers.copy.request', { id: item.id })}
+              onSetDesktop={item => sendNativeMessage('wallpapers.set-desktop.request', { id: item.id })}
+              onSendToTablet={item => dispatchLocalSendRequest('localsend.send.request', { ids: selectedSet.has(item.id) && selectedIds.length > 1 ? selectedIds : [item.id], targetMode: 'vault' })}
+              onPushClipboardToTablet={item => dispatchLocalSendRequest('localsend.send.request', { ids: [item.id], targetMode: 'clipboard' })}
+              onExport={item => sendNativeMessage('wallpapers.export.request', { ids: [item.id] })}
+              onOpenFolder={item => sendNativeMessage('wallpapers.open-folder.request', { id: item.id })}
+              onOpenWorkshop={item => sendNativeMessage('wallpapers.open-workshop.request', { id: item.id })}
+              onDelete={requestDeleteItems}
+            />
+          ) : null}
+          <LazyDialog mounted={mountedDelete}>
+            <DeleteConfirmDialog items={deleteTargets} isNative={isNative} onOpenWorkshop={item => sendNativeMessage('wallpapers.open-workshop.request', { id: item.id })} onConfirm={confirmDeleteTargets} onCancel={() => setDeleteTargets([])} />
+          </LazyDialog>
+          <LazyDialog mounted={mountedStudio}>
+            <SceneLayerStudioDialog open={studioState.open} state={studioState} isNative={isNative} onPreviewChange={handleStudioPreviewChange} onExport={handleStudioExport} onOpenCrop={setCropState} onSendToTablet={req => dispatchLocalSendRequest('localsend.send-studio.request', req)} onClose={closeLayerStudio} />
+          </LazyDialog>
+          <LazyDialog mounted={mountedDup}>
+            <DuplicateInspectorDialog
+              open={dupState.open} loading={dupState.loading} result={dupState.result} error={dupState.error} isNative={isNative}
+              onRescan={() => { setDupState(p => ({ ...p, loading: true, error: '' })); if (isNative) sendNativeMessage('wallpapers.duplicates.scan', {}) }}
+              onPreview={item => { setDupState(p => ({ ...p, open: false })); openDetails(item, null) }}
+              onOpenWorkshop={item => sendNativeMessage('wallpapers.open-workshop.request', { id: item.id })}
+              onRecycleIds={ids => {
+                if (!isNative || !ids?.length) return
+                const idSet = new Set(ids)
+                const picked = displayWallpapers.filter(w => idSet.has(w.id))
+                setDupState({ open: false, loading: false, result: null, error: '' })
+                if (picked.some(w => w.isVaultOnly || w.isArchivedOffline)) {
+                  setDeleteTargets(picked)
+                } else {
+                  sendNativeMessage('wallpapers.recycle-workshop.request', { ids })
+                }
+              }}
+              onClose={() => setDupState(p => ({ ...p, open: false }))}
+            />
+          </LazyDialog>
+          <LazyDialog mounted={mountedLocalImport}>
+            <LocalImportDialog
+              open={localImportState.open}
+              isNative={isNative}
+              importState={localImportState}
+              onPickNative={() => sendNativeMessage('wallpapers.import-local.pick', {})}
+              onDropFiles={files => sendNativeMessage('wallpapers.import-local.drop', { files })}
+              onResetState={() => setLocalImportState(prev => ({ ...prev, importing: false, progress: null, items: [], error: '' }))}
+              onOpenDetail={item => {
+                setLocalImportState(prev => ({ ...prev, open: false, items: [], error: '' }))
+                if (item) openDetails(item, null)
+              }}
+              onClose={() => setLocalImportState(prev => ({ ...prev, open: false, items: [], error: '' }))}
+            />
+          </LazyDialog>
+          <LazyDialog mounted={mountedToolbox}>
+            <SuperToolboxDialog
+              open={toolboxOpen} onCancelTask={cancelToolboxTask} onClose={() => setToolboxOpen(false)}
+              wallpapers={displayWallpapers} favoriteIds={favoriteIds} toolboxFiles={toolboxFiles} setToolboxFiles={setToolboxFiles}
+              migrationStatus={meta.migrationStatus} settings={settings} persistSettings={persistSettings}
+              isNative={isNative} sendNativeMessage={sendNativeMessage} onOpenDuplicates={openDuplicateInspector}
+              onOpenWorkshopHealth={() => openWorkshopHealth(true)} upscalerState={upscalerState} ffmpegStatus={meta.ffmpegStatus}
+            />
+          </LazyDialog>
+          <LazyDialog mounted={mountedHealth}>
+            <WorkshopHealthDialog
+              open={healthState.open} loading={healthState.loading} report={healthState.report} error={healthState.error}
+              isNative={isNative}
+              onRescan={online => openWorkshopHealth(online)}
+              onCleanZombies={dirs => sendNativeMessage('wallpapers.health.clean-zombies', { dirs })}
+              onArchiveDelisted={ids => sendNativeMessage('wallpapers.archive-offline.request', { ids })}
+              onOpenFolder={dir => sendNativeMessage('shell.open-path.request', { path: dir })}
+              onClose={() => setHealthState(prev => ({ ...prev, open: false }))}
+            />
+          </LazyDialog>
+          <LazyDialog mounted={mountedSceneRecord}>
+            <SceneRecordDialog
+              item={sceneRecordTarget}
+              runningItem={bgSceneRecordTarget}
+              isNative={isNative}
+              hasIpadPeer={(meta.localsendStatus?.peers ?? []).some(p => p.isWallpullIpad)}
+              ffmpegStatus={meta.ffmpegStatus}
+              sendNativeMessage={sendNativeMessage}
+              result={sceneRecordResult}
+              onStartRecord={req => {
+                setBgSceneRecordTarget(sceneRecordTarget)
+                sendNativeMessage('wallpapers.scene.record-video', req)
+              }}
+              onCancelRecord={cancelToolboxTask}
+              onSwitchToRunning={() => { if (bgSceneRecordTargetRef.current) setSceneRecordTarget(bgSceneRecordTargetRef.current) }}
+              onRevealOutput={path => sendNativeMessage('shell.open-path.request', { path })}
+              onResetResult={() => setSceneRecordResult(null)}
+              onClose={() => setSceneRecordTarget(null)}
+            />
+          </LazyDialog>
+          <LazyDialog mounted={mountedUpscale}>
+            <AiUpscaleDialog
+              target={upscaleTarget}
+              runningTarget={bgUpscaleTarget}
+              isNative={isNative}
+              upscalerState={upscalerState}
+              onRefreshStatus={() => sendNativeMessage('upscaler.status.request', {})}
+              onDownloadTargets={targets => sendNativeMessage('upscaler.download.request', { targets })}
+              onCancelDownload={() => sendNativeMessage('upscaler.download.cancel', {})}
+              onImportCustom={() => sendNativeMessage('upscaler.import-custom.request', {})}
+              onOpenModelsDir={() => sendNativeMessage('upscaler.open-dir.request', {})}
+              onRunUpscale={req => {
+                const curTarget = upscaleTarget
+                setBgUpscaleTarget(curTarget)
+                setUpscalerState(prev => ({
+                  ...prev,
+                  runningMeta: {
+                    wallpaperId: curTarget?.item?.id ?? req.id,
+                    assetIndex: curTarget?.assetIndex ?? req.assetIndex ?? null,
+                    title: curTarget?.item?.title || '',
+                    modelName: req.modelName || '',
                     scale: req.scale,
-                    denoise: req.denoise,
-                  })
-                }}
-                onCancelUpscale={cancelToolboxTask}
-                onSwitchToRunning={() => { if (bgUpscaleTargetRef.current) setUpscaleTarget(bgUpscaleTargetRef.current) }}
-                onSaveResult={req => sendNativeMessage('upscaler.save-result.request', req)}
-                onClearResult={() => setUpscalerState(prev => ({ ...prev, result: null, error: '', downloadError: '' }))}
-                onClearError={() => setUpscalerState(prev => (prev.error || prev.downloadError ? { ...prev, error: '', downloadError: '' } : prev))}
-                onClose={() => setUpscaleTarget(null)}
-              />
-            ) : null}
-            {mountedRename ? (
-              <RenameWallpaperDialog
-                item={renameTarget}
-                currentAlias={renameTarget ? (customTitles[renameTarget.id] || '') : ''}
-                onSave={saveCustomTitle}
-                onClose={() => setRenameTarget(null)}
-              />
-            ) : null}
-            {mountedQuickLook ? (
-              <QuickLookOverlay
-                item={quickLookItem}
-                hasPrev={quickLookIndex > 0}
-                hasNext={quickLookIndex >= 0 && quickLookIndex < filteredWallpapers.length - 1}
-                isNative={isNative}
-                projectPreview={projectPreview}
-                onPrev={() => { if (quickLookIndex > 0) setQuickLookItem(filteredWallpapers[quickLookIndex - 1]) }}
-                onNext={() => { if (quickLookIndex >= 0 && quickLookIndex < filteredWallpapers.length - 1) setQuickLookItem(filteredWallpapers[quickLookIndex + 1]) }}
-                onSetDesktop={it => sendNativeMessage('wallpapers.set-desktop.request', { id: it.id })}
-                onOpenDetail={it => { setQuickLookItem(null); openDetails(it, null) }}
-                onClose={() => setQuickLookItem(null)}
-              />
-            ) : null}
-            {mountedCapture ? (
-              <VideoFrameCaptureDialog
-                open={Boolean(frameCaptureState)} capture={frameCaptureState?.capture || null}
-                heading={frameCaptureState?.heading || '视频高清截帧'} suggestedName={frameCaptureState?.suggestedName || 'wallpull-frame'}
-                isNative={isNative} onPngAction={handlePngAction}
-                onOpenCrop={cap => {
-                  const suggestedName = frameCaptureState?.suggestedName || 'wallpull-frame'
-                  setFrameCaptureState(null)
-                  setCropState({ src: cap.dataUrl, heading: frameCaptureState?.suggestedName ? `${frameCaptureState.suggestedName} · 截帧比例裁切` : '视频截帧比例裁切', suggestedName, sourceKind: 'dataUrl', dataUrl: cap.dataUrl, nativeSize: cap.width > 0 && cap.height > 0 ? { w: cap.width, h: cap.height } : null })
-                }}
-                onClose={() => setFrameCaptureState(null)}
-              />
-            ) : null}
-            {mountedCrop ? (
-              <ImageCropDialog
-                open={Boolean(cropState)} sourceKind={cropState?.sourceKind || 'dataUrl'} src={cropState?.src || ''}
-                heading={cropState?.heading || '智能比例裁切台'} suggestedName={cropState?.suggestedName || 'wallpull-crop'}
-                nativeSize={cropState?.nativeSize || null} actionDoneSeq={cropActionSeq} isNative={isNative}
-                onCropAction={handleCropAction} onPngAction={handlePngAction} onClose={() => setCropState(null)}
-              />
-            ) : null}
-            {mountedUpdate ? (
-              <CloudUpdateDialog
-                isNative={isNative}
-                onStartDownload={startCloudUpdateDownload} onCancelDownload={cancelCloudUpdateDownload}
-                onOpenReleasePage={openExternalUrl}
-                onClose={() => {
-                  const cur = getCloudUpdateState()
-                  if (cur.downloading && isNative) {
-                    sendNativeMessage('app.update.cancel.request', {})
-                  }
-                  setCloudUpdateState(prev => ({ ...prev, open: false, downloading: false, progress: null, error: '' }))
-                }}
-              />
-            ) : null}
-          {mountedLocalSend ? (
+                    isRife: Boolean(req.isRife),
+                    isVideo: Boolean(req.isVideo),
+                    isScene: Boolean(req.isScene),
+                  },
+                }))
+                sendNativeMessage('upscaler.run.request', {
+                  id: req.id,
+                  assetIndex: req.assetIndex,
+                  modelId: req.modelId,
+                  scale: req.scale,
+                  denoise: req.denoise,
+                  sceneMode: req.sceneMode,
+                })
+              }}
+              onCancelUpscale={cancelToolboxTask}
+              onSwitchToRunning={() => { if (bgUpscaleTargetRef.current) setUpscaleTarget(bgUpscaleTargetRef.current) }}
+              onSaveResult={req => sendNativeMessage('upscaler.save-result.request', req)}
+              onRestoreScene={id => sendNativeMessage('upscaler.restore-scene.request', { id })}
+              onClearResult={() => setUpscalerState(prev => ({ ...prev, result: null, error: '', downloadError: '', savingMode: null, appliedInPlace: false }))}
+              onClearError={() => setUpscalerState(prev => (prev.error || prev.downloadError ? { ...prev, error: '', downloadError: '' } : prev))}
+              onClose={() => setUpscaleTarget(null)}
+            />
+          </LazyDialog>
+          <LazyDialog mounted={mountedUpdate}>
+            <CloudUpdateDialog
+              isNative={isNative}
+              onStartDownload={startCloudUpdateDownload} onCancelDownload={cancelCloudUpdateDownload}
+              onOpenReleasePage={openExternalUrl}
+              onClose={() => {
+                const cur = getCloudUpdateState()
+                if (cur.downloading && isNative) {
+                  sendNativeMessage('app.update.cancel.request', {})
+                }
+                setCloudUpdateState(prev => ({ ...prev, open: false, downloading: false, progress: null, error: '' }))
+              }}
+            />
+          </LazyDialog>
+          <LazyDialog mounted={mountedRename}>
+            <RenameWallpaperDialog
+              item={renameTarget}
+              currentAlias={renameTarget ? (customTitles[renameTarget.id] || '') : ''}
+              onSave={saveCustomTitle}
+              onClose={() => setRenameTarget(null)}
+            />
+          </LazyDialog>
+          {mountedQuickLook ? (
+            <QuickLookOverlay
+              item={quickLookItem}
+              hasPrev={quickLookIndex > 0}
+              hasNext={quickLookIndex >= 0 && quickLookIndex < filteredWallpapers.length - 1}
+              prevItem={quickLookIndex > 0 ? filteredWallpapers[quickLookIndex - 1] : null}
+              nextItem={quickLookIndex >= 0 && quickLookIndex < filteredWallpapers.length - 1 ? filteredWallpapers[quickLookIndex + 1] : null}
+              isNative={isNative}
+              enable2dLiveRender={enable2dLiveRender}
+              paused={Boolean(meta.windowHidden || pairingPromptState)}
+              projectPreview={projectPreview}
+              getScenePoster={getCachedScenePosterUrl}
+              onPrev={() => { if (quickLookIndex > 0) setQuickLookItem(filteredWallpapers[quickLookIndex - 1]) }}
+              onNext={() => { if (quickLookIndex >= 0 && quickLookIndex < filteredWallpapers.length - 1) setQuickLookItem(filteredWallpapers[quickLookIndex + 1]) }}
+              onSetDesktop={it => sendNativeMessage('wallpapers.set-desktop.request', { id: it.id })}
+              onOpenDetail={it => { setQuickLookItem(null); openDetails(it, null) }}
+              onClose={() => setQuickLookItem(null)}
+            />
+          ) : null}
+          <LazyDialog mounted={mountedCapture}>
+            <VideoFrameCaptureDialog
+              open={Boolean(frameCaptureState)} capture={frameCaptureState?.capture || null}
+              heading={frameCaptureState?.heading || '视频高清截帧'} suggestedName={frameCaptureState?.suggestedName || 'wallpull-frame'}
+              isNative={isNative} onPngAction={handlePngAction}
+              onOpenCrop={cap => {
+                const suggestedName = frameCaptureState?.suggestedName || 'wallpull-frame'
+                setFrameCaptureState(null)
+                setCropState({ src: cap.dataUrl, heading: frameCaptureState?.suggestedName ? `${frameCaptureState.suggestedName} · 截帧比例裁切` : '视频截帧比例裁切', suggestedName, sourceKind: 'dataUrl', dataUrl: cap.dataUrl, nativeSize: cap.width > 0 && cap.height > 0 ? { w: cap.width, h: cap.height } : null })
+              }}
+              onClose={() => setFrameCaptureState(null)}
+            />
+          </LazyDialog>
+          <LazyDialog mounted={mountedCrop}>
+            <ImageCropDialog
+              open={Boolean(cropState)} sourceKind={cropState?.sourceKind || 'dataUrl'} src={cropState?.src || ''}
+              heading={cropState?.heading || '智能比例裁切台'} suggestedName={cropState?.suggestedName || 'wallpull-crop'}
+              nativeSize={cropState?.nativeSize || null} actionDoneSeq={cropActionSeq} isNative={isNative}
+              onCropAction={handleCropAction} onPngAction={handlePngAction} onClose={() => setCropState(null)}
+            />
+          </LazyDialog>
+          <LazyDialog mounted={mountedLocalSend}>
             <LocalSendModals
               peerPickerState={peerPickerState} onClosePeerPicker={() => setPeerPickerState(null)}
               onRefreshPeers={() => sendNativeMessage('localsend.scan.request', {})}
@@ -1272,36 +1526,28 @@ export default function App() {
                 sendNativeMessage('localsend.pair.request', { peerFingerprint: pairingPromptState.peerFingerprint, pin: cleanPin })
               }}
             />
-          ) : null}
+          </LazyDialog>
 
           <StackedToaster
-            isDark={isDark} offsetBottomClass={selectionBarRaised ? 'bottom-[84px]' : 'bottom-6'}
+            isDark={isDark} offsetBottomClass={toasterRaised ? 'bottom-19' : 'bottom-6'}
             onAction={t => {
               if (t.actionKind === 'open-cloud-update') {
                 dismissToast(t.id)
+                setQuickLookItem(null)
                 setCloudUpdateState(prev => ({ ...prev, open: true, error: '' }))
               } else if (t.actionKind === 'open-upscale-result') {
                 dismissToast(t.id)
                 clearCompletedTask('upscale')
+                setQuickLookItem(null)
                 if (bgUpscaleTargetRef.current) setUpscaleTarget(bgUpscaleTargetRef.current)
               } else if (t.actionKind === 'open-scene-record-result') {
                 dismissToast(t.id)
                 clearCompletedTask('scene-record')
+                setQuickLookItem(null)
                 if (bgSceneRecordTargetRef.current) setSceneRecordTarget(bgSceneRecordTargetRef.current)
               } else if (t.actionUrl) openExternalUrl({ url: t.actionUrl })
               else if (t.destination && isNative) sendNativeMessage('shell.open-path.request', { path: t.destination })
             }}
-          />
-          <FloatingActivityIsland
-            toolboxOpen={toolboxOpen}
-            upscaleOpen={Boolean(upscaleTarget)}
-            sceneRecordOpen={Boolean(sceneRecordTarget)}
-            onReopenTask={reopenBackgroundTask}
-            onOpenCompleted={openCompletedBackgroundTask}
-            onDismissCompleted={() => { clearCompletedTask(); dismissToastsByActionKind('open-upscale-result') }}
-            onCancelToolbox={cancelToolboxTask}
-            isDark={isDark}
-            raised={selectionBarRaised}
           />
         </div>
       </ClickSpark>

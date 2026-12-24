@@ -23,6 +23,8 @@ const scanProgressStore = createStore(null)
 const libraryStatusStore = createStore('正在连接本机壁纸库…')
 const colorIndexStore = createStore({ running: false, indexed: 0, total: 0 })
 const cloudUpdateStore = createStore({ open: false, info: null, downloading: false, progress: null, error: '' })
+const upscalerDownloadStore = createStore(null)
+const ffmpegDownloadStore = createStore({ downloading: false, progress: null, error: '' })
 
 const toastTimers = new Map()
 let toastHovered = false
@@ -40,15 +42,27 @@ function scheduleToastDismiss(id, delayMs) {
 
 export function showToast(message, options = {}) {
   if (!message) return
-  const status = options.status || 'done', id = nextToastId++
+  const status = options.status || 'done'
+  const id = nextToastId++
   const persistent = Boolean(options.persistent)
-  toastsStore.set(prev => [...prev.slice(-4), {
-    id, message, status, persistent,
-    destination: options.destination || null,
-    actionLabel: options.actionLabel || null,
-    actionUrl: options.actionUrl || null,
-    actionKind: options.actionKind || null,
-  }])
+  toastsStore.set(prev => {
+    if (prev.length >= 4) {
+      for (const evicted of prev.slice(0, prev.length - 3)) {
+        const timer = toastTimers.get(evicted.id)
+        if (timer) { globalThis.clearTimeout(timer); toastTimers.delete(evicted.id) }
+      }
+    }
+    return [...prev.slice(-3), {
+      id,
+      message,
+      status,
+      persistent,
+      destination: options.destination || null,
+      actionLabel: options.actionLabel || null,
+      actionUrl: options.actionUrl || null,
+      actionKind: options.actionKind || null,
+    }]
+  })
   if (!persistent && status !== 'running' && status !== 'error') {
     scheduleToastDismiss(id, options.destination || options.actionUrl || options.actionKind ? 7500 : 3200)
   }
@@ -83,6 +97,8 @@ export const setLibraryStatus = s => libraryStatusStore.set(s)
 export const setColorIndexProgress = next => colorIndexStore.set(prev => (prev.running === next.running && prev.indexed === next.indexed && prev.total === next.total ? prev : next))
 export const getCloudUpdateState = () => cloudUpdateStore.get()
 export const setCloudUpdateState = next => cloudUpdateStore.set(next)
+export const setUpscalerDownloadProgress = next => upscalerDownloadStore.set(next && typeof next === 'object' ? next : null)
+export const setFfmpegDownloadState = next => ffmpegDownloadStore.set(prev => (typeof next === 'function' ? next(prev) : { ...prev, ...next }))
 
 export const useToasts = () => useSyncExternalStore(toastsStore.subscribe, toastsStore.get)
 export const useLocalsendProgress = () => useSyncExternalStore(localsendProgressStore.subscribe, localsendProgressStore.get)
@@ -93,3 +109,5 @@ export const useLibraryStatus = () => useSyncExternalStore(libraryStatusStore.su
 export const useColorIndexProgress = () => useSyncExternalStore(colorIndexStore.subscribe, colorIndexStore.get)
 export const useCloudUpdateState = () => useSyncExternalStore(cloudUpdateStore.subscribe, cloudUpdateStore.get)
 export const useCloudUpdateOpen = () => useSyncExternalStore(cloudUpdateStore.subscribe, () => cloudUpdateStore.get().open)
+export const useUpscalerDownloadProgress = () => useSyncExternalStore(upscalerDownloadStore.subscribe, upscalerDownloadStore.get)
+export const useFfmpegDownloadState = () => useSyncExternalStore(ffmpegDownloadStore.subscribe, ffmpegDownloadStore.get)

@@ -72,13 +72,19 @@ export const VIDEO_EXPORT_FORMATS = [
 ]
 
 export const HARDWARE_ACCELERATION_MODES = [
-  { value: 'gpu', label: 'GPU 硬件加速', description: '默认调用独立显卡进行界面渲染、视频解码与特效合成。' },
+  { value: 'gpu', label: 'GPU 硬件加速', description: '默认调用显卡进行界面渲染、视频解码与特效合成。' },
   { value: 'cpu', label: 'CPU 软件渲染', description: '关闭 GPU 加速与显存占用，仅在显卡驱动异常时用于兼容兜底。' },
+]
+
+export const GALLERY_LIVE_SCENE_MODES = [
+  { value: 'all', label: '全页动态' },
+  { value: 'hover', label: '悬停播放' },
+  { value: 'detail', label: '仅详情页' },
 ]
 
 export const APP_INFO = {
   name: 'WallPull',
-  version: '1.0.7',
+  version: '1.0.8',
   author: 'Xiaonan',
   license: 'GNU GPL-3.0',
   repoUrl: 'https://github.com/XiaonanXY/WallPull',
@@ -90,13 +96,15 @@ export const APP_INFO = {
 export const DEFAULT_CARD_SIZE = 230
 
 export const DEFAULT_SETTINGS = {
-  workshopRoot: '', exportDirectory: '', customCacheDirectory: '', parseScenes: true,
+  workshopRoot: '', exportDirectory: '', customCacheDirectory: '',
   cardMode: 'tilt', cardDragMode: 'spline', sparkSizePercent: 100, sparkColor: '#7c3aed',
   selectionBorderMode: 'snake', hardwareAccelerationMode: 'gpu', themeMode: 'light',
-  navigationStyle: 'island', toolboxLayout: 'bento', closeToTray: false, showArchivedBadge: false,
+  closeToTray: false,
+  bossKeyEnabled: true, bossKeyShortcut: 'Ctrl+Alt+B', bossKeyHideWindow: true,
+  showArchivedBadge: false,
   favoriteIds: [], localsendEnabled: true, localsendAlias: 'WallPull PC',
   mediaFilter: 'all', specFilter: 'all', ratingFilter: 'all', sortBy: 'default', colorFilter: null,
-  customFfmpegPath: null, galleryCardLayout: 'square', customTitles: {}, hiddenIds: [],
+  customFfmpegPath: null, galleryCardLayout: 'square', gallery2dPreviewMode: 'all', enable2dLiveRender: false, customTitles: {}, hiddenIds: [],
 }
 
 export const MOCK_WALLPAPERS = Array.from({ length: 18 }, (_, i) => ({
@@ -164,6 +172,7 @@ export function inferExtFromTask(label = '', taskKind = '', targetFormat = '') {
 }
 
 export const clamp = (v, min, max) => (v < min ? min : v > max ? max : v)
+export const corsMode = url => (url && !url.startsWith('data:') && !url.startsWith('blob:') ? 'anonymous' : undefined)
 export const isValidHexColor = v => /^#[0-9a-f]{6}$/i.test(v)
 export const createRequestId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`
 export const isLocalImportedWorkshop = wid => { const s = String(wid || ''); return s.startsWith('99') && s.length >= 15 }
@@ -176,7 +185,12 @@ export function formatClock(seconds) {
 
 export function sameValue(a, b) {
   if (a === b) return true
-  return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, idx) => v === b[idx])
+  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, idx) => v === b[idx])
+  if (a && b && typeof a === 'object' && typeof b === 'object' && !Array.isArray(a) && !Array.isArray(b)) {
+    const ka = Object.keys(a), kb = Object.keys(b)
+    return ka.length === kb.length && ka.every(k => Object.prototype.hasOwnProperty.call(b, k) && a[k] === b[k])
+  }
+  return false
 }
 
 export function parseResolutionDimensions(resolution) {

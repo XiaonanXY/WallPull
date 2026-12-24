@@ -7,7 +7,8 @@ use std::sync::Arc;
 use glow::HasContext;
 
 use super::chain::{Chain, Pass};
-use super::{Base, Drawn, Input, Program, Renderer, Step, Values, material, reserve, upload};
+use super::{Base, Drawn, Input, Limits, Program, Renderer, Step, Values, material, upload};
+use super::upload::{Uploaded, capped_upload_bytes, reserve_within, upload_image_capped};
 use crate::Error;
 use crate::project::Layer;
 use crate::scene::Scene;
@@ -29,6 +30,7 @@ fn placed(
         swarm,
         origin: [0.0; 2],
         size: (0.0, 0.0),
+        scale_z: 1.0,
         angle: 0.0,
         tint: [1.0; 4],
         tint_before_effects,
@@ -49,11 +51,12 @@ fn placed(
 }
 
 /// Effect targets are at most this many pixels on a side.
-const TARGET_SIDE: u32 = 8192;
+const TARGET_SIDE: u32 = 4096;
 
 pub(super) struct Builder<'a> {
     gl: &'a glow::Context,
-    textures: HashMap<*const Texture, (glow::Texture, [f32; 2])>,
+    limits: Limits,
+    textures: HashMap<*const Texture, Uploaded>,
     /// A sprite sheet's images after its first, uploaded once however many layers play it.
     sheets: HashMap<*const Texture, Vec<glow::Texture>>,
     variants: HashMap<(Option<&'a str>, &'a str), usize>,
@@ -68,9 +71,10 @@ pub(super) struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    pub fn new(gl: &'a glow::Context) -> Self {
+    pub fn new(gl: &'a glow::Context, limits: Limits) -> Self {
         Builder {
             gl,
+            limits,
             textures: HashMap::new(),
             sheets: HashMap::new(),
             variants: HashMap::new(),
@@ -134,6 +138,11 @@ impl<'a> Builder<'a> {
             bytes: super::words::bytes(&layer.texture),
         });
         let sprite = if layer.sprite {
+            if layer.texture.frames.is_empty()
+                || layer.texture.frames.iter().any(|f| f.image >= layer.texture.images.len())
+            {
+                return Err(Error::Format("sprite texture has invalid or empty frame indices".into()));
+            }
             let key = Arc::as_ptr(&layer.texture);
             if !self.sheets.contains_key(&key) {
                 let mut rest = Vec::new();
@@ -150,11 +159,12 @@ impl<'a> Builder<'a> {
             None
         };
         // A sprite sheet's picture is one of its frames; a composition layer over the whole
-        // scene is the scene's size (capped at 1080p so stacked 4K compose layers stay within VRAM budget).
+        // scene scales orientation-aware against `max_effect_side` so portrait scenes and 4K
+        // lossless detail/recording never get crushed to a landscape 1920x1080 box.
         let picture = if layer.compose && layer.fullscreen {
-            let scale = (1920.0 / scene.size.0.max(1.0))
-                .min(1080.0 / scene.size.1.max(1.0))
-                .min(1.0);
+            let max_long = self.limits.max_effect_side.clamp(64, TARGET_SIDE) as f32;
+            let scene_long = scene.size.0.max(scene.size.1).max(1.0);
+            let scale = (max_long / scene_long).min(1.0);
             (
                 (scene.size.0 * scale).round().max(1.0) as u32,
                 (scene.size.1 * scale).round().max(1.0) as u32,
@@ -168,43 +178,12 @@ impl<'a> Builder<'a> {
         };
         let own = Step {
             program,
-            uv_max: self.textures[&Arc::as_ptr(&layer.texture)].1,
+            uv_max: self.textures[&Arc::as_ptr(&layer.texture)].uv_max,
             sheet: None,
             channels: first.channels.count() as i32,
             inputs,
             constants,
             power: layer.power,
-        };
-        // A layer whose picture others' effects read, or that composes what's under it, is
-        // drawn into a target of its own too.
-        // A layer that blends is too, for its picture to be mixed with what's under it.
-        let blends = layer.image.mode != 0 && layer.particles.is_none();
-        let (mut step, chain) = if layer.effects.is_empty()
-            && !self.composited.contains(&layer.object)
-            && !layer.compose
-            && !blends
-        {
-            (own, None)
-        } else {
-            let size = (
-                picture.0.clamp(1, TARGET_SIDE),
-                picture.1.clamp(1, TARGET_SIDE),
-            );
-            unsafe { self.chain(renderer, scene, layer, own, size)? }
-        };
-        let puppet = layer.puppet.as_ref().filter(|_| layer.particles.is_none());
-        if blends || puppet.is_some() {
-            let mode = if blends { layer.image.mode } else { 0 };
-            step.program = unsafe { self.ours(renderer, mode, puppet.is_some())? };
-        }
-        let rig = match puppet {
-            Some(puppet) => {
-                reserve(&mut self.allocated, super::rig::Rig::bytes(puppet))?;
-                let natural = [picture.0 as f32, picture.1 as f32];
-                let animations = &layer.image.animations;
-                Some(unsafe { super::rig::Rig::new(self.gl, puppet, animations, natural)? })
-            }
-            None => None,
         };
         if let Some(system) = &layer.particles {
             // A script or timeline that changes the count may ask for any number up to the most.
@@ -225,8 +204,68 @@ impl<'a> Builder<'a> {
             } else {
                 system.max
             };
-            return unsafe { self.particles(renderer, layer, system, step, capacity) };
+            return unsafe { self.particles(renderer, layer, system, own, capacity) };
         }
+        // A layer whose picture others' effects read, or that composes what's under it, is
+        // drawn into a target of its own too.
+        // A layer that blends is too, for its picture to be mixed with what's under it.
+        let puppet = layer.puppet.as_ref();
+        let blends = layer.image.mode != 0;
+        let custom_puppet = puppet.is_some() && own.program != 0;
+        let (mut step, chain) = if layer.effects.is_empty()
+            && !self.composited.contains(&layer.object)
+            && !layer.compose
+            && !blends
+            && !custom_puppet
+        {
+            (own, None)
+        } else {
+            let max_chain_side = self.limits.max_effect_side.clamp(64, TARGET_SIDE);
+            let max_pic = picture.0.max(picture.1);
+            let size = if max_pic > max_chain_side {
+                let r = max_chain_side as f32 / max_pic as f32;
+                (
+                    ((picture.0 as f32 * r).round() as u32).clamp(1, TARGET_SIDE),
+                    ((picture.1 as f32 * r).round() as u32).clamp(1, TARGET_SIDE),
+                )
+            } else {
+                (
+                    picture.0.clamp(1, TARGET_SIDE),
+                    picture.1.clamp(1, TARGET_SIDE),
+                )
+            };
+            unsafe { self.chain(renderer, scene, layer, own, size)? }
+        };
+        let post_chain: Result<Option<super::rig::Rig>, Error> = (|| {
+            if blends || puppet.is_some() {
+                let mode = if blends { layer.image.mode } else { 0 };
+                step.program = unsafe { self.ours(renderer, mode, puppet.is_some())? };
+            }
+            match puppet {
+                Some(puppet) => {
+                    reserve_within(&mut self.allocated, super::rig::Rig::bytes(puppet), self.limits.vram_budget_bytes)?;
+                    // Use explicit scene layer size when present so upscaled `.tex` assets keep
+                    // identical puppet mesh coordinates and bone deformation scale.
+                    let natural = layer
+                        .image
+                        .size
+                        .map(|(w, h)| [w, h])
+                        .unwrap_or([picture.0 as f32, picture.1 as f32]);
+                    let animations = &layer.image.animations;
+                    Ok(Some(unsafe { super::rig::Rig::new(self.gl, puppet, animations, natural)? }))
+                }
+                None => Ok(None),
+            }
+        })();
+        let rig = match post_chain {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(c) = &chain {
+                    unsafe { c.delete(self.gl) };
+                }
+                return Err(err);
+            }
+        };
         let image = &layer.image;
         let base = if layer.fullscreen {
             Base::Whole {
@@ -278,7 +317,7 @@ impl<'a> Builder<'a> {
             }
         };
         let instances = capacity * system.renderers.len();
-        reserve(&mut self.allocated, super::swarm::Swarm::bytes(instances))?;
+        reserve_within(&mut self.allocated, super::swarm::Swarm::bytes(instances), self.limits.vram_budget_bytes)?;
         let seed = renderer.layers.len() as u64;
         let frames = &layer.texture.frames;
         let (width, height) = layer
@@ -319,7 +358,7 @@ impl<'a> Builder<'a> {
                 shade: layer.shade,
                 child: layer.child.as_ref().map(|child| super::Offset {
                     origin: [child.origin[0], child.origin[1]],
-                    scale: [child.scale[0], child.scale[1]],
+                    scale: child.scale,
                     angle: child.angles[2],
                 }),
             },
@@ -419,11 +458,15 @@ impl<'a> Builder<'a> {
                     || program.effect_projection.is_some()
             });
         let scales: Vec<u32> = buffers.iter().map(|&(_, _, scale)| scale).collect();
-        reserve(
+        let chain_bytes = super::chain::bytes(size, scales.iter().copied());
+        let result_mip_overhead = 4usize.saturating_mul(size.0 as usize).saturating_mul(size.1 as usize) / 3;
+        reserve_within(
             &mut self.allocated,
-            super::chain::bytes(size, scales.iter().copied()),
+            chain_bytes.saturating_add(result_mip_overhead),
+            self.limits.vram_budget_bytes,
         )?;
-        let chain = unsafe { Chain::new(self.gl, size, steps, passes, &scales, animated)? };
+        let opaque = layer.blending == crate::project::Blending::Opaque;
+        let chain = unsafe { Chain::new(self.gl, size, steps, passes, &scales, animated, opaque)? };
         let (width, height) = (size.0 as f32, size.1 as f32);
         let place = Step {
             program: 0,
@@ -450,36 +493,33 @@ impl<'a> Builder<'a> {
         texture: &Arc<Texture>,
     ) -> Result<Input, Error> {
         let key = Arc::as_ptr(texture);
-        let (uploaded, _) = match self.textures.get(&key) {
+        let uploaded = match self.textures.get(&key) {
             Some(uploaded) => *uploaded,
             None => {
-                let bytes = texture
-                    .images
-                    .first()
-                    .into_iter()
-                    .flatten()
-                    .try_fold(0usize, |total, mip| total.checked_add(mip.pixels.len()))
+                let bytes = capped_upload_bytes(texture, 0, self.limits.max_texture_side)
                     .ok_or_else(|| Error::Format("texture byte count overflow".into()))?;
-                reserve(&mut self.allocated, bytes)?;
-                let uploaded = unsafe { upload(self.gl, texture)? };
-                renderer.textures.push(uploaded.0);
+                reserve_within(&mut self.allocated, bytes, self.limits.vram_budget_bytes)?;
+                let uploaded = unsafe { upload_image_capped(self.gl, texture, 0, self.limits.max_texture_side)? };
+                renderer.textures.push(uploaded.id);
                 self.textures.insert(key, uploaded);
                 uploaded
             }
         };
-        let first = texture
+        // Always expose true source texture dimensions to shaders so blur/water/sharpen/edge
+        // kernels preserve exact Wallpaper Engine screen-space scale even under card mip caps.
+        let orig_first = texture
             .images
             .first()
             .and_then(|image| image.first())
             .ok_or_else(|| Error::Format("layer has no texture image".into()))?;
         Ok(Input {
             slot,
-            texture: uploaded,
+            texture: uploaded.id,
             resolution: [
-                first.width as f32,
-                first.height as f32,
-                texture.image_width.min(first.width) as f32,
-                texture.image_height.min(first.height) as f32,
+                orig_first.width as f32,
+                orig_first.height as f32,
+                texture.image_width.min(orig_first.width) as f32,
+                texture.image_height.min(orig_first.height) as f32,
             ],
         })
     }
@@ -495,14 +535,12 @@ impl<'a> Builder<'a> {
         texture: &Texture,
         image: usize,
     ) -> Result<glow::Texture, Error> {
-        let bytes: usize = texture.images[image]
-            .iter()
-            .map(|mip| mip.pixels.len())
-            .sum();
-        reserve(&mut self.allocated, bytes)?;
-        let (uploaded, _) = unsafe { upload::upload_image(self.gl, texture, image)? };
-        renderer.textures.push(uploaded);
-        Ok(uploaded)
+        let bytes = capped_upload_bytes(texture, image, self.limits.max_texture_side)
+            .ok_or_else(|| Error::Format("texture byte count overflow".into()))?;
+        reserve_within(&mut self.allocated, bytes, self.limits.vram_budget_bytes)?;
+        let uploaded = unsafe { upload::upload_image_capped(self.gl, texture, image, self.limits.max_texture_side)? };
+        renderer.textures.push(uploaded.id);
+        Ok(uploaded.id)
     }
 
     /// Our program for layers blending in `mode`, drawn as a quad or a puppet's mesh, made

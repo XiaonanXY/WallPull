@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowsLeftRight, Copy, Crop, DownloadSimple, FolderOpen, X } from '@phosphor-icons/react'
-import { clamp } from '../appConfig.js'
-import AspectPresetSelector from './ui/AspectPresetSelector.jsx'
+import { clamp, corsMode } from '../appConfig.js'
+import SegmentedControl from './ui/SegmentedControl.jsx'
 import ModalShell from './ui/ModalShell.jsx'
 
 const CROP_PRESETS = [
@@ -86,6 +86,7 @@ export default function ImageCropDialog({
 
   useEffect(() => {
     if (!open) return
+    dragRef.current = null
     setLoadError(''); setPresetId('free'); setSwapped(false)
     setCropRect({ x: 0, y: 0, w: 1, h: 1 }); setDraggingCrop(false); setBusyMode(null)
     if (busyTimerRef.current) { globalThis.clearTimeout(busyTimerRef.current); busyTimerRef.current = null }
@@ -133,7 +134,8 @@ export default function ImageCropDialog({
     const onPointerMove = e => {
       const drag = dragRef.current, box = frameRef.current
       if (!drag || !box) return
-      const b = box.getBoundingClientRect()
+      if ((e.buttons & 1) === 0) { onPointerUp(); return }
+      const b = drag.frameRect || (drag.frameRect = box.getBoundingClientRect())
       if (b.width <= 0 || b.height <= 0) return
       const dx = (e.clientX - drag.startX) / b.width, dy = (e.clientY - drag.startY) / b.height
       const imgRatio = effectiveSize.w > 0 && effectiveSize.h > 0 ? effectiveSize.w / effectiveSize.h : 1
@@ -149,7 +151,10 @@ export default function ImageCropDialog({
     }
     const pairs = [['pointermove', onPointerMove], ['pointerup', onPointerUp], ['pointercancel', onPointerUp]]
     pairs.forEach(([ev, fn]) => globalThis.addEventListener(ev, fn))
-    return () => pairs.forEach(([ev, fn]) => globalThis.removeEventListener(ev, fn))
+    return () => {
+      dragRef.current = null
+      pairs.forEach(([ev, fn]) => globalThis.removeEventListener(ev, fn))
+    }
   }, [activeRatio, effectiveSize.h, effectiveSize.w, open])
 
   const outputPixels = useMemo(() => {
@@ -182,7 +187,8 @@ export default function ImageCropDialog({
   const startDrag = (e, mode) => {
     if (e.button !== 0) return
     e.preventDefault(); e.stopPropagation()
-    dragRef.current = { mode, startX: e.clientX, startY: e.clientY, startRect: { ...cropRectRef.current }, liveRect: null }
+    const frameRect = frameRef.current?.getBoundingClientRect() || null
+    dragRef.current = { mode, startX: e.clientX, startY: e.clientY, startRect: { ...cropRectRef.current }, liveRect: null, frameRect }
     setDraggingCrop(true)
   }
 
@@ -202,11 +208,11 @@ export default function ImageCropDialog({
   return (
     <ModalShell
       open={Boolean(open && src)} onClose={onClose} priority={80} variant="large" ariaLabel="壁纸比例裁切台"
-      backdropClassName="z-75 bg-black/60 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-75 bg-black/64 p-4"
       panelClassName="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[24px] border border-base-300/85 bg-base-100 text-base-content shadow-2xl"
     >
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-base-300/70 px-5 py-3.5">
-        <div className="flex min-w-0 items-center gap-2.5">
+      <header className="flex items-center justify-between gap-3 border-b border-base-300/70 px-5 py-3.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
           <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-primary/14 text-primary-ink"><Crop size={17} weight="bold" /></span>
           <div className="min-w-0">
             <h2 className="truncate text-sm font-semibold">{heading}</h2>
@@ -215,8 +221,18 @@ export default function ImageCropDialog({
             </p>
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <AspectPresetSelector options={CROP_PRESETS} value={presetId} swapped={swapped} compact ariaLabel="裁切比例预设" onChange={id => { setPresetId(id); applyPreset(id, swapped) }} />
+        <div className="flex shrink-0 items-center gap-2">
+          <SegmentedControl
+            layoutId="crop-preset-pill"
+            options={CROP_PRESETS}
+            aspectIcons
+            swapped={swapped}
+            value={presetId}
+            ariaLabel="裁切比例预设"
+            className="grid grid-cols-5"
+            itemClassName="px-2 text-[11.5px]"
+            onChange={id => { setPresetId(id); applyPreset(id, swapped) }}
+          />
           <button type="button" disabled={!activeRatio} className="btn btn-ghost btn-xs h-7 gap-1 px-2.5" onClick={() => { const next = !swapped; setSwapped(next); applyPreset(presetId, next) }}><ArrowsLeftRight size={13} weight="bold" />横竖互换</button>
           <button type="button" className="btn btn-ghost btn-sm h-8 w-8 min-w-0 rounded-full px-0" aria-label="关闭比例裁切台" onClick={onClose}><X size={16} weight="bold" /></button>
         </div>
@@ -226,7 +242,7 @@ export default function ImageCropDialog({
         <div ref={frameRef} data-lens-surface="crop" className="relative inline-block max-h-[58vh] max-w-full">
           <img
             key={retryKey}
-            ref={imgRef} src={src} crossOrigin={isNative ? undefined : 'anonymous'} alt="待裁切原图" draggable={false}
+            ref={imgRef} src={src} crossOrigin={corsMode(src)} alt="待裁切原图" draggable={false}
             onLoad={e => { const el = e.currentTarget; if (el.naturalWidth > 0 && el.naturalHeight > 0) { setImgSize({ w: el.naturalWidth, h: el.naturalHeight }); setLoadError('') } }}
             onError={() => { setImgSize({ w: 0, h: 0 }); setLoadError('未能加载该壁纸原图，请先确认文件完整。') }}
             className="block max-h-[58vh] max-w-full object-contain"

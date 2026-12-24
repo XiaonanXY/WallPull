@@ -230,7 +230,7 @@ struct TransferProgressState: Equatable {
 struct ToastBannerState: Equatable { let id = UUID(); let message: String; let isError: Bool }
 
 enum AppInfoConstants {
-    static let version = "1.0.7"
+    static let version = "1.0.8"
     static let author = "Xiaonan"
     static let license = "GNU GPL-3.0"
     static let repoURL = URL(string: "https://github.com/XiaonanXY/WallPull") ?? URL(fileURLWithPath: "/")

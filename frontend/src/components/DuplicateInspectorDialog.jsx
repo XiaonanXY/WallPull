@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ArrowsClockwise, Check, Columns, Compass, Eye, MagnifyingGlass, WarningCircle, X } from '@phosphor-icons/react'
-import { formatBytes, isLocalImportedWorkshop, sumDistinctWorkshopBytes } from '../appConfig.js'
+import { clamp, corsMode, formatBytes, isLocalImportedWorkshop, parseResolutionDimensions, sumDistinctWorkshopBytes } from '../appConfig.js'
 import HoldToConfirmButton from './ui/HoldToConfirmButton.jsx'
 import ImageCompareSlider from './ui/ImageCompareSlider.jsx'
 import ModalShell from './ui/ModalShell.jsx'
@@ -12,7 +12,7 @@ export default function DuplicateInspectorDialog({ open, loading, result, error 
 
   const groups = useMemo(() => result?.groups ?? [], [result])
   const suggestedIds = useMemo(
-    () => groups.flatMap(g => g.members.filter(m => !m.recommendedKeep && m.item?.id).map(m => m.item.id)),
+    () => groups.flatMap(g => g.members.filter(m => !m.recommendedKeep && m.item?.id && !m.item?.isVaultOnly && !m.item?.isWeLocalProject).map(m => m.item.id)),
     [groups],
   )
 
@@ -29,17 +29,17 @@ export default function DuplicateInspectorDialog({ open, loading, result, error 
   return (
     <ModalShell
       open={Boolean(open)} onClose={onClose} priority={50} variant="large" ariaLabel="相似与重复壁纸智能体检"
-      backdropClassName="z-55 bg-black/58 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-55 bg-black/62 p-4"
       panelClassName="flex max-h-[86vh] w-full max-w-5xl flex-col overflow-hidden rounded-[22px] border border-base-300 bg-base-100 text-base-content shadow-2xl"
     >
       <header className="flex shrink-0 items-center justify-between gap-4 border-b border-base-300/70 px-6 py-4">
         <div className="flex items-center gap-3">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary/14 text-primary-ink"><MagnifyingGlass size={19} weight="bold" /></div>
           <div>
-            <h2 className="text-base font-semibold tracking-tight">相似与重复壁纸体检</h2>
+            <h2 className="text-base font-semibold">相似与重复壁纸体检</h2>
             {loading || result ? (
               <p className="text-xs text-base-content/68">
-                {loading ? '正在比对全库壁纸…' : `共检测 ${result.scannedCount} 个 · 发现 ${groups.length} 组重复 · 可释放 ${formatBytes(result.totalReclaimableBytes)}`}
+                {loading ? '正在比对全库壁纸…' : `共检测 ${result.scannedCount} 个 · 发现 ${groups.length} 组重复 · 可释放 ${result.totalReclaimableBytes > 0 ? formatBytes(result.totalReclaimableBytes) : '0 B'}`}
               </p>
             ) : null}
           </div>
@@ -106,13 +106,23 @@ export default function DuplicateInspectorDialog({ open, loading, result, error 
                         ))}
                       </div>
                     ) : null}
-                    <ImageCompareSlider
-                      beforeSrc={keepMember.item.mediaUrl || keepMember.item.previewUrl}
-                      afterSrc={activeCand.item.mediaUrl || activeCand.item.previewUrl}
-                      beforeLabel={`保留最优 · ${keepMember.item.resolution || ''}`}
-                      afterLabel={`候选 · ${activeCand.item.resolution || ''}`}
-                      aspectRatio="16 / 9" className="max-h-72"
-                    />
+                    {(() => {
+                      const d = parseResolutionDimensions(keepMember.item.resolution)
+                      const ar = d.width > 0 && d.height > 0 ? `${d.width} / ${d.height}` : '16 / 9'
+                      const ratioNum = d.width > 0 && d.height > 0 ? clamp(d.width / d.height, 0.25, 4.5) : 16 / 9
+                      return (
+                        <div className="mx-auto w-full" style={{ maxWidth: `min(100%, calc(20rem * ${ratioNum.toFixed(4)}))` }}>
+                          <ImageCompareSlider
+                            beforeSrc={keepMember.item.mediaUrl || keepMember.item.previewUrl}
+                            afterSrc={activeCand.item.mediaUrl || activeCand.item.previewUrl}
+                            beforeLabel={`保留最优 · ${keepMember.item.resolution || ''}`}
+                            afterLabel={`候选 · ${activeCand.item.resolution || ''}`}
+                            aspectRatio={ar}
+                            interactiveZoom
+                          />
+                        </div>
+                      )
+                    })()}
                   </div>
                 ) : null}
 
@@ -121,21 +131,28 @@ export default function DuplicateInspectorDialog({ open, loading, result, error 
                     const item = member.item, checked = selectedIds.has(item.id)
                     const thumb = item.previewUrl || (item.type !== 'video' ? item.mediaUrl : '')
                     const isLocal = isLocalImportedWorkshop(item.workshopId)
+                    const sourceLabel = item.isVaultOnly
+                      ? `离线永久保险箱 (${item.workshopId})`
+                      : item.isWeLocalProject
+                        ? 'WE 本地自建项目'
+                        : isLocal
+                          ? '本地跨端入库'
+                          : `工坊 ID: ${item.workshopId}`
                     return (
                       <div key={item.id} className={`flex flex-col justify-between rounded-2xl border p-3 transition-colors ${member.recommendedKeep ? 'border-emerald-500/40 bg-emerald-500/6' : checked ? 'border-rose-500/50 bg-rose-500/7' : 'border-base-300/70 bg-base-100'}`}>
                         <div>
                           <div data-lens-surface="duplicate" className="relative aspect-video w-full overflow-hidden rounded-xl bg-base-300/40">
-                            {thumb ? <img src={thumb} alt={item.title} className="h-full w-full object-cover" /> : <div className="flex h-full w-full items-center justify-center text-xs text-base-content/68">视频壁纸</div>}
+                            {thumb ? <img src={thumb} crossOrigin={corsMode(thumb)} alt={item.title} className="h-full w-full object-cover" /> : <div className="flex h-full w-full items-center justify-center text-xs text-base-content/68">视频壁纸</div>}
                             <span className={`absolute top-2 left-2 rounded-full px-2 py-0.5 text-[11px] font-semibold text-white backdrop-blur-md ${member.recommendedKeep ? 'bg-emerald-600/88' : 'bg-black/58'}`}>{member.matchReason}</span>
                             {!member.recommendedKeep ? <input type="checkbox" className="checkbox checkbox-sm checkbox-error absolute top-2 right-2 bg-base-100/90" checked={checked} onChange={() => toggleId(item.id)} aria-label={`选择清理 ${item.title}`} /> : null}
                           </div>
                           <p className="mt-2.5 truncate text-sm font-semibold">{item.title}</p>
                           <p className="mt-0.5 text-xs text-base-content/68">{item.type === 'video' ? '视频' : '图片'} · {item.resolution || '未知分辨率'} · {formatBytes(item.folderSize || item.fileSize || 0)}</p>
-                          <p className="text-[11px] text-base-content/65">{isLocal ? '本地跨端入库' : `工坊 ID: ${item.workshopId}`}</p>
+                          <p className="text-[11px] text-base-content/65">{sourceLabel}</p>
                         </div>
                         <div className="mt-2.5 flex items-center justify-between gap-1.5 border-t border-base-300/50 pt-2">
                           <button type="button" className="btn btn-xs btn-ghost" onClick={() => onPreview?.(item)}><Eye size={13} weight="bold" />对比大图</button>
-                          {!isLocal ? <button type="button" className="btn btn-xs btn-ghost" disabled={!isNative} onClick={() => onOpenWorkshop?.(item)}><Compass size={13} weight="bold" />工坊退订</button> : null}
+                          {!isLocal && !item.isVaultOnly && !item.isWeLocalProject ? <button type="button" className="btn btn-xs btn-ghost" disabled={!isNative} onClick={() => onOpenWorkshop?.(item)}><Compass size={13} weight="bold" />工坊退订</button> : null}
                           {!member.recommendedKeep
                             ? <button type="button" className={`btn btn-xs ${checked ? 'btn-error btn-soft' : 'btn-ghost'}`} onClick={() => toggleId(item.id)}>{checked ? '已选清理' : '保留此项'}</button>
                             : <span className="px-2 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">保留最优</span>}
@@ -160,7 +177,7 @@ export default function DuplicateInspectorDialog({ open, loading, result, error 
           ) : null}
           <span>删除仅移入 Windows 回收站，可随时还原；若开启 Steam 云同步请顺手退订。</span>
         </div>
-        <HoldToConfirmButton tone="danger" duration={850} disabled={!isNative || !selectedIds.size || loading} label={`按住移入回收站 (${selectedIds.size} 项 · ${formatBytes(selectedBytes)})`} confirmedLabel="已移入回收站" onConfirm={() => onRecycleIds?.([...selectedIds])} />
+        <HoldToConfirmButton tone="danger" duration={850} disabled={!isNative || !selectedIds.size || loading} label={`按住移入回收站 (${selectedIds.size} 项 · ${selectedBytes > 0 ? formatBytes(selectedBytes) : '0 B'})`} confirmedLabel="已移入回收站" onConfirm={() => onRecycleIds?.([...selectedIds])} />
       </footer>
     </ModalShell>
   )

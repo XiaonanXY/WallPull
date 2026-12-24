@@ -32,17 +32,21 @@ export default function WakeSlider({
   const head = useSpring(target, { stiffness: w0 * w0, damping: 2 * w0, mass: 1 })
   const speed = useSpring(useVelocity(head), { stiffness: 400, damping: 50, mass: 1 })
 
-  useEffect(() => { target.set(pct) }, [pct, target])
+  useEffect(() => {
+    if (reduce) { target.jump(pct); head.jump(pct); speed.jump(0) }
+    else target.set(pct)
+  }, [head, pct, reduce, speed, target])
 
   const paint = (force = false) => {
-    const h = ((reduce ? target.get() : head.get()) / 100) * (bars - 1)
+    const p = clamp(reduce ? pct : head.get(), 0, 100)
+    const h = (p / 100) * (bars - 1)
     const v = reduce ? 0 : speed.get(), amp = smoothstep(clamp(Math.abs(v) / 320, 0, 1))
     const dir = Math.sign(v) || 1, r = 1.5 + 4.5 * amp, behind = r * 1.6, ahead = r * 0.7
-    const lit = Math.round(h), flat = !force && amp < 0.002 && lastAmp.current < 0.002
+    const litCount = p <= 0.2 ? 0 : Math.max(1, Math.round((p / 100) * bars)), flat = !force && amp < 0.002 && lastAmp.current < 0.002
     for (let i = 0; i < bars; i++) {
       const el = barEls.current[i]
       if (!el) continue
-      const on = i <= lit ? 'true' : 'false'
+      const on = i < litCount ? 'true' : 'false'
       if (el.dataset.on !== on) el.dataset.on = on
       if (flat) continue
       const d = i - h, R = d * dir < 0 ? behind : ahead

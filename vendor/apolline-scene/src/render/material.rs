@@ -61,17 +61,18 @@ pub(super) unsafe fn program(gl: &glow::Context, fragment: &Fragment) -> Result<
 /// Our vertex shader, for a material that has none: the layer's quad, with the texture
 /// coordinates in as many components as the fragment declares.
 fn stand_in(texcoord: u8) -> String {
-    let varying = match texcoord {
-        2 => "uv",
-        3 => "vec3(uv, 0.0)",
-        _ => "vec4(uv, 0.0, 0.0)",
+    let (kind, varying) = match texcoord {
+        1 => ("float", "uv.x"),
+        2 => ("vec2", "uv"),
+        3 => ("vec3", "vec3(uv, 0.0)"),
+        _ => ("vec4", "vec4(uv, 0.0, 0.0)"),
     };
     format!(
         "\
 uniform vec3 row0;
 uniform vec3 row1;
 uniform vec2 uv_max;
-out vec{texcoord} v_TexCoord;
+out {kind} v_TexCoord;
 void main() {{
     vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
     vec3 local = vec3(corner - 0.5, 1.0);
@@ -168,7 +169,7 @@ pub(super) struct Inputs {
 impl Default for Inputs {
     fn default() -> Self {
         Inputs {
-            pointer: [0.5; 2],
+            pointer: [-4.5, 5.5],
             parallax: [0.5; 2],
             daytime: 0.5,
             spectrum: [[0.0; 64]; 2],

@@ -123,14 +123,29 @@ impl Template {
     /// Fills texture slots the material leaves empty from the shader's own defaults, read
     /// from the source as the material's combos select it, so a default in a branch that
     /// isn't taken neither loads nor refuses anything.
+    #[cfg(test)]
     pub(crate) fn fill_defaults(
         &self,
         names: &mut Vec<Option<String>>,
         combos: &Map<String, Value>,
     ) -> Result<(), Error> {
+        self.fill_defaults_with_vertex(names, combos, None)
+    }
+
+    pub(crate) fn fill_defaults_with_vertex(
+        &self,
+        names: &mut Vec<Option<String>>,
+        combos: &Map<String, Value>,
+        vertex: Option<&Template>,
+    ) -> Result<(), Error> {
         let mut values = self.combos.clone();
+        if let Some(vertex) = vertex {
+            for (name, default) in &vertex.combos {
+                values.entry(name.clone()).or_insert(*default);
+            }
+        }
         for (name, value) in combos {
-            if values.contains_key(name) {
+            if identifier(name) && !protected(name) {
                 values.insert(name.clone(), integer(value)?);
             }
         }
@@ -680,6 +695,7 @@ fn hoisted(source: &str) -> Vec<usize> {
     let mut depth = 0usize;
     let mut included = false;
     for (at, line) in source.lines().enumerate() {
+        let was_blocked = blocked;
         let visible = visible_line(line, &mut blocked);
         let visible = visible.trim();
         if let Some(directive) = visible.strip_prefix('#').map(str::trim_start) {
@@ -692,6 +708,7 @@ fn hoisted(source: &str) -> Vec<usize> {
             }
         } else if included
             && depth == 0
+            && !was_blocked
             && !blocked
             && visible.starts_with("uniform ")
             && visible.ends_with(';')
@@ -1025,6 +1042,15 @@ mod tests {
         assert!(prepared.animated);
         assert_eq!(prepared.constants[0].0, "u_Speed");
 
+        assert!(
+            staged(
+                "uniform mat4 g_EffectTextureProjectionMatrix;\nvoid main() {}",
+                "void main() {}",
+                json!({}),
+                json!({}),
+            )
+            .is_ok()
+        );
         for (vertex, fragment, why) in [
             ("void main() {}", fragment, "isn't written"),
             (
@@ -1033,7 +1059,7 @@ mod tests {
                 "isn't written",
             ),
             (
-                "uniform mat4 g_EffectTextureProjectionMatrix;\nvoid main() {}",
+                "uniform mat4 g_ViewMatrix;\nvoid main() {}",
                 "void main() {}",
                 "unsupported uniform",
             ),

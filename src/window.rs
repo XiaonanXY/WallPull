@@ -1,5 +1,5 @@
 use crate::bridge::{AppController, UiCommand, WM_UI_COMMAND};
-use crate::tray::{CMD_TRAY_EXIT, CMD_TRAY_OPEN_EXPORT, CMD_TRAY_RANDOM_ALL, CMD_TRAY_RANDOM_FAV, CMD_TRAY_SHOW, TrayManager, WM_TRAY_CALLBACK, load_resource_icon};
+use crate::tray::{CMD_TRAY_BOSS_KEY, CMD_TRAY_EXIT, CMD_TRAY_OPEN_EXPORT, CMD_TRAY_RANDOM_ALL, CMD_TRAY_RANDOM_FAV, CMD_TRAY_SHOW, TrayManager, WM_TRAY_CALLBACK, load_resource_icon};
 use serde_json::json;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -16,25 +16,55 @@ use windows::core::{PCWSTR, w};
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static WM_ACTIVATE_EXISTING: AtomicU32 = AtomicU32::new(0);
 static SINGLE_INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
-/// Set if `WM_UI_COMMAND` arrives re-entrantly while `WindowState` is already mutably borrowed
-/// (e.g. during a WebView2 COM STA pump inside `WM_SIZE`/`WM_SETFOCUS`/`drain_commands`).
 static PENDING_UI_DRAIN: AtomicBool = AtomicBool::new(false);
+static PENDING_RESIZE: AtomicBool = AtomicBool::new(false);
+static PENDING_TASKBAR_RECREATE: AtomicBool = AtomicBool::new(false);
+static PENDING_CLOSE: AtomicBool = AtomicBool::new(false);
+static PENDING_BOSS_KEY: AtomicBool = AtomicBool::new(false);
+static PENDING_ACTIVATE: AtomicBool = AtomicBool::new(false);
 
-/// Stored behind `RefCell` in `GWLP_USERDATA` to guarantee zero simultaneous `&mut` aliasing UB
-/// when Win32 synchronously dispatches re-entrant messages (e.g. `WM_SIZE` during `ShowWindow` / COM wait).
-struct WindowState { app: Box<AppController>, tray: TrayManager }
+struct WindowState {
+    app: Box<AppController>,
+    tray: TrayManager,
+    shutdown_done: bool,
+}
+
+impl WindowState {
+    fn shutdown_once(&mut self) {
+        if self.shutdown_done { return; }
+        self.shutdown_done = true;
+        self.app.shutdown_background_tasks();
+        self.app.close_studio_internal();
+        self.tray.remove();
+    }
+}
 
 fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut WindowState) -> R) -> Option<R> {
-    // SAFETY: `GWLP_USERDATA` holds 0 or a valid `Box<RefCell<WindowState>>` owned on this STA UI thread until `WindowCleanupGuard::drop`.
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowState>;
     if ptr.is_null() { return None; }
     let res = {
         let mut guard = unsafe { &*ptr }.try_borrow_mut().ok()?;
         f(&mut guard)
     };
-    // If a `WM_UI_COMMAND` fired re-entrantly while we held the borrow, re-post it immediately so no command is ever stranded.
     if PENDING_UI_DRAIN.swap(false, Ordering::AcqRel) {
         unsafe { let _ = PostMessageW(Some(hwnd), WM_UI_COMMAND, WPARAM(0), LPARAM(0)); }
+    }
+    if PENDING_RESIZE.swap(false, Ordering::AcqRel) {
+        unsafe { let _ = PostMessageW(Some(hwnd), WM_SIZE, WPARAM(0), LPARAM(0)); }
+    }
+    if PENDING_TASKBAR_RECREATE.swap(false, Ordering::AcqRel) {
+        let wm_tb = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+        if wm_tb != 0 { unsafe { let _ = PostMessageW(Some(hwnd), wm_tb, WPARAM(0), LPARAM(0)); } }
+    }
+    if PENDING_CLOSE.swap(false, Ordering::AcqRel) {
+        unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+    }
+    if PENDING_BOSS_KEY.swap(false, Ordering::AcqRel) {
+        unsafe { let _ = PostMessageW(Some(hwnd), WM_HOTKEY, WPARAM(crate::boss_key::HOTKEY_ID_BOSS_KEY as usize), LPARAM(0)); }
+    }
+    if PENDING_ACTIVATE.swap(false, Ordering::AcqRel) {
+        let wm_act = WM_ACTIVATE_EXISTING.load(Ordering::Relaxed);
+        if wm_act != 0 { unsafe { let _ = PostMessageW(Some(hwnd), wm_act, WPARAM(0), LPARAM(0)); } }
     }
     Some(res)
 }
@@ -42,18 +72,15 @@ fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut WindowState) -> R) -> Option<R>
 struct WindowCleanupGuard(HWND);
 impl Drop for WindowCleanupGuard {
     fn drop(&mut self) {
-        if self.0.0.is_null() { return; }
-        // SAFETY: runs on STA thread after message loop exits or on init error; clears GWLP_USERDATA first.
+        if self.0.0.is_null() || !unsafe { IsWindow(Some(self.0)).as_bool() } { return; }
         unsafe {
             let ptr = GetWindowLongPtrW(self.0, GWLP_USERDATA) as *mut RefCell<WindowState>;
             if !ptr.is_null() {
                 SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
                 let mut st = Box::from_raw(ptr).into_inner();
-                st.app.shutdown_background_tasks();
-                st.app.close_studio_internal();
-                st.tray.remove();
+                st.shutdown_once();
             }
-            if IsWindow(Some(self.0)).as_bool() { let _ = DestroyWindow(self.0); }
+            let _ = DestroyWindow(self.0);
         }
     }
 }
@@ -71,7 +98,14 @@ unsafe fn restore_and_activate_window(hwnd: HWND) {
         let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
         let _ = SetForegroundWindow(hwnd);
     }
-    let _ = with_state(hwnd, |st| st.app.focus_webview());
+    if with_state(hwnd, |st| {
+        st.app.set_window_hidden_to_tray(false);
+        st.app.focus_webview();
+    })
+    .is_none()
+    {
+        PENDING_ACTIVATE.store(true, Ordering::Release);
+    }
 }
 
 pub fn run_app(self_test: bool) -> Result<(), String> {
@@ -124,11 +158,18 @@ pub fn run_app(self_test: bool) -> Result<(), String> {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const corner_pref).cast(), size_of::<u32>() as u32);
         let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
 
-        let state = Box::new(RefCell::new(WindowState { app: AppController::new(hwnd, self_test), tray: TrayManager::new(hwnd) }));
+        let state = Box::new(RefCell::new(WindowState {
+            app: AppController::new(hwnd, self_test),
+            tray: TrayManager::new(hwnd),
+            shutdown_done: false,
+        }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
         with_state(hwnd, |st| st.app.apply_window_theme(st.app.settings.theme_mode == "dark"));
-        let _ = ShowWindow(hwnd, if self_test { SW_SHOWMINNOACTIVE } else { SW_SHOW });
+        let _ = ShowWindow(hwnd, if self_test { SW_SHOWMINNOACTIVE } else { SW_SHOWNORMAL });
+        if !self_test && IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
         let _ = UpdateWindow(hwnd);
         if !self_test { let _ = SetForegroundWindow(hwnd); }
 
@@ -142,6 +183,8 @@ pub fn run_app(self_test: bool) -> Result<(), String> {
             return Err(err);
         }
         with_state(hwnd, |st| st.app.resize_webview());
+        // Periodic idle-scene reaper: frees warm render workers even when no open/close IPC arrives.
+        let _ = SetTimer(Some(hwnd), 1, 1000, None);
 
         let mut msg = MSG::default();
         loop {
@@ -165,9 +208,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if IsZoomed(hwnd).as_bool() {
                 let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
                 if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
-                    let mut work = mi.rcWork;
-                    if work == mi.rcMonitor { work.bottom -= 1; }
-                    params.rgrc[0] = work;
+                    params.rgrc[0] = mi.rcWork;
                 }
             } else {
                 params.rgrc[0].left += fx; params.rgrc[0].right -= fx; params.rgrc[0].bottom -= fy;
@@ -199,21 +240,35 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_DPICHANGED => unsafe {
             let r = &*(lparam.0 as *const RECT);
             let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            with_state(hwnd, |st| st.app.resize_webview());
+            if with_state(hwnd, |st| st.app.resize_webview()).is_none() {
+                PENDING_RESIZE.store(true, Ordering::Release);
+            }
             LRESULT(0)
         },
         WM_SIZE => {
-            with_state(hwnd, |st| {
+            if with_state(hwnd, |st| {
                 st.app.resize_webview();
                 st.app.post_json("window.state", json!({ "maximized": unsafe { IsZoomed(hwnd).as_bool() } }), None);
-            });
+            }).is_none() {
+                PENDING_RESIZE.store(true, Ordering::Release);
+            }
             LRESULT(0)
         }
         WM_MOVE => { with_state(hwnd, |st| st.app.notify_parent_moved()); LRESULT(0) }
         WM_SETFOCUS => { with_state(hwnd, |st| st.app.focus_webview()); LRESULT(0) }
+        WM_TIMER if wparam.0 == 1 => {
+            with_state(hwnd, |st| st.app.reap_live_scenes());
+            LRESULT(0)
+        }
         WM_UI_COMMAND => {
             if with_state(hwnd, |st| st.app.drain_commands()).is_none() {
                 PENDING_UI_DRAIN.store(true, Ordering::Release);
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY if wparam.0 == crate::boss_key::HOTKEY_ID_BOSS_KEY as usize => {
+            if with_state(hwnd, |st| st.app.trigger_boss_key(true, None)).is_none() {
+                PENDING_BOSS_KEY.store(true, Ordering::Release);
             }
             LRESULT(0)
         }
@@ -224,11 +279,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             } else if evt == WM_RBUTTONUP || evt == WM_CONTEXTMENU {
                 let args = with_state(hwnd, |st| {
                     let has_fav = st.app.settings.favorite_ids.iter().any(|id| st.app.wallpapers.contains_key(id));
-                    (st.app.settings.theme_mode == "dark", st.app.settings.spark_color.clone(), has_fav, !st.app.wallpapers.is_empty())
+                    (
+                        st.app.settings.theme_mode == "dark",
+                        st.app.settings.spark_color.clone(),
+                        has_fav,
+                        !st.app.wallpapers.is_empty(),
+                        st.app.is_boss_mode_active(),
+                    )
                 });
-                if let Some((dark, spark, fav, wp)) = args && let Some(cmd) = crate::tray_menu::show_tray_popup_menu(hwnd, dark, &spark, fav, wp) {
+                if let Some((dark, spark, fav, wp, boss_active)) = args
+                    && let Some(cmd) = crate::tray_menu::show_tray_popup_menu(hwnd, dark, &spark, fav, wp, boss_active)
+                {
                     match cmd {
                         CMD_TRAY_SHOW => unsafe { restore_and_activate_window(hwnd) },
+                        CMD_TRAY_BOSS_KEY => { with_state(hwnd, |st| st.app.trigger_boss_key(false, None)); }
                         CMD_TRAY_RANDOM_FAV => { with_state(hwnd, |st| st.app.apply_random_desktop_from_tray(true)); }
                         CMD_TRAY_RANDOM_ALL => { with_state(hwnd, |st| st.app.apply_random_desktop_from_tray(false)); }
                         CMD_TRAY_OPEN_EXPORT => { with_state(hwnd, |st| st.app.open_export_directory()); }
@@ -242,22 +306,38 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_CLOSE => {
             match with_state(hwnd, |st| {
                 if st.app.settings.close_to_tray && !st.app.exiting_explicitly { return true; }
-                st.app.shutdown_background_tasks();
-                st.app.close_studio_internal();
-                st.tray.remove();
+                st.shutdown_once();
                 false
             }) {
-                Some(true) => unsafe { let _ = ShowWindow(hwnd, SW_HIDE); },
+                Some(true) => {
+                    unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+                    let _ = with_state(hwnd, |st| st.app.set_window_hidden_to_tray(true));
+                }
                 Some(false) => unsafe { let _ = DestroyWindow(hwnd); },
-                // Re-entrant WM_CLOSE while UI RefCell is borrowed: defer instead of bypassing `close_to_tray`.
-                None => unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, wparam, lparam); },
+                None => PENDING_CLOSE.store(true, Ordering::Release),
             }
             LRESULT(0)
         }
-        WM_DESTROY => { unsafe { PostQuitMessage(0) }; LRESULT(0) }
+        WM_DESTROY => { unsafe { let _ = KillTimer(Some(hwnd), 1); PostQuitMessage(0) }; LRESULT(0) }
+        WM_NCDESTROY => {
+            unsafe {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<WindowState>;
+                if !ptr.is_null() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let mut st = Box::from_raw(ptr).into_inner();
+                    st.shutdown_once();
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         other => {
             let (wm_tb, wm_act) = (WM_TASKBAR_CREATED.load(Ordering::Relaxed), WM_ACTIVATE_EXISTING.load(Ordering::Relaxed));
-            if wm_tb != 0 && other == wm_tb { with_state(hwnd, |st| st.tray.recreate()); return LRESULT(0); }
+            if wm_tb != 0 && other == wm_tb {
+                if with_state(hwnd, |st| st.tray.recreate()).is_none() {
+                    PENDING_TASKBAR_RECREATE.store(true, Ordering::Release);
+                }
+                return LRESULT(0);
+            }
             if wm_act != 0 && other == wm_act { unsafe { restore_and_activate_window(hwnd) }; return LRESULT(0); }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }

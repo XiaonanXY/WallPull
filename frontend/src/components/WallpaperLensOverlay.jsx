@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { clamp } from '../appConfig.js'
+import { clamp, corsMode } from '../appConfig.js'
 import useEscapeLayer from '../hooks/useEscapeLayer.js'
 import {
   LENS_DEFAULTS,
@@ -12,6 +12,7 @@ import {
   intersectRects,
   pointInRect,
 } from '../utils/lensMath.js'
+
 const MEDIA_CONTAINER_SELECTOR = '[data-lens-surface], .media-surface, .wp-compare-frame, [data-lens-media="true"]'
 const SCENE_FRAME_SELECTOR = 'canvas.scene-live-frame'
 const BUBBLE_PAD = 34
@@ -24,7 +25,8 @@ function getCachedPosterImage(url, onLoad) {
   let entry = posterImageCache.get(url)
   if (!entry) {
     const img = new Image()
-    img.crossOrigin = 'anonymous'
+    const cm = corsMode(url)
+    if (cm) img.crossOrigin = cm
     img.decoding = 'async'
     entry = { img, loaded: false }
     img.onload = () => { entry.loaded = true; onLoad?.() }
@@ -51,7 +53,7 @@ void main(){
   if (cm <= 0.002) { gl_FragColor = vec4(0.0); return; }
   vec2 p = vUv * res;
   float d = sdf(p), ds = sdf(p - vec2(0.0, 8.0));
-  vec4 outCol = vec4(0.0, 0.0, 0.0, (1.0 - smoothstep(-6.0, 24.0, ds)) * mix(0.2, 0.34, dark));
+  vec4 outCol = vec4(0.0, 0.0, 0.0, (1.0 - smoothstep(-4.0, 18.0, ds)) * mix(0.12, 0.34, dark));
   if (d < 1.2) {
     float e = 1.5;
     vec2 n = normalize(vec2(sdf(p+vec2(e,0.0))-sdf(p-vec2(e,0.0)), sdf(p+vec2(0.0,e))-sdf(p-vec2(0.0,e))) + 1e-5);
@@ -59,12 +61,19 @@ void main(){
     float edge = pow(1.0 - clamp(-d/bevel, 0.0, 1.0), 2.35);
     vec2 off = n * edge * bevel * 0.86 * bend, q = p + off;
     vec4 mid = readTex(q);
-    vec4 g = vec4(readTex(q+off*fringe).r, mid.g, readTex(q-off*fringe).b, 1.0);
+    vec4 gR = readTex(q + off * fringe);
+    vec4 gB = readTex(q - off * fringe);
+    float safeA = max(mid.a, 0.004);
+    vec3 midRgb = mid.rgb / safeA;
+    float rCh = gR.a > 0.02 ? gR.r / gR.a : midRgb.r;
+    float bCh = gB.a > 0.02 ? gB.b / gB.a : midRgb.b;
+    vec4 g = vec4(rCh, midRgb.g, bCh, 1.0);
     vec2 L = normalize(vec2(-0.55, -0.85));
     float rim = smoothstep(0.0, 1.6, -d) * (1.0 - smoothstep(1.6, 4.6, -d));
     float light = rim*(0.2 + 0.78*max(dot(n,L),0.0)) + rim*max(dot(n,-L),0.0)*0.24 + edge*mix(0.045,0.08,dark);
     g.rgb = clamp(g.rgb * mix(1.025, 1.07, dark) + vec3(light), 0.0, 1.0);
-    outCol = mix(outCol, g, 1.0 - smoothstep(-0.7, 0.7, d));
+    float glassAlpha = (1.0 - smoothstep(-0.7, 0.7, d)) * smoothstep(0.02, 0.25, mid.a);
+    outCol = mix(outCol, g, glassAlpha);
   }
   gl_FragColor = vec4(outCol.rgb * cm, outCol.a * cm);
 }`
@@ -137,13 +146,21 @@ function paintCheckerboard(ctx, width, height) {
 
 function resolveDrawableSource(el, onPosterLoad) {
   if (!el) return null
-  if (el.tagName === 'CANVAS') return el.width > 0 && el.height > 0 ? { source: el, width: el.width, height: el.height, dynamic: true } : null
-  if (el.tagName === 'VIDEO') {
-    if (el.videoWidth > 0 && el.videoHeight > 0 && el.readyState >= 2) return { source: el, width: el.videoWidth, height: el.videoHeight, dynamic: true }
-    const posterImg = getCachedPosterImage(el.poster || el.getAttribute('poster') || '', onPosterLoad)
-    return posterImg ? { source: posterImg, width: posterImg.naturalWidth, height: posterImg.naturalHeight, dynamic: true } : null
+  if (el.tagName === 'CANVAS') {
+    const w = Number(el.dataset?.sceneWidth) || el.width
+    const h = Number(el.dataset?.sceneHeight) || el.height
+    if (w <= 0 || h <= 0) return null
+    const serial = el.dataset?.sceneSerial
+    return { source: el, width: w, height: h, dynamic: true, token: serial ? `c:${serial}` : `c:${performance.now()}` }
   }
-  if (el.tagName === 'IMG' && el.naturalWidth > 0 && el.naturalHeight > 0) return { source: el, width: el.naturalWidth, height: el.naturalHeight, dynamic: false }
+  if (el.tagName === 'VIDEO') {
+    if (el.videoWidth > 0 && el.videoHeight > 0 && el.readyState >= 2) {
+      return { source: el, width: el.videoWidth, height: el.videoHeight, dynamic: !el.paused, token: `v:${el.currentTime.toFixed(3)}` }
+    }
+    const posterImg = getCachedPosterImage(el.poster || el.getAttribute('poster') || '', onPosterLoad)
+    return posterImg ? { source: posterImg, width: posterImg.naturalWidth, height: posterImg.naturalHeight, dynamic: !el.paused, token: 'p' } : null
+  }
+  if (el.tagName === 'IMG' && el.naturalWidth > 0 && el.naturalHeight > 0) return { source: el, width: el.naturalWidth, height: el.naturalHeight, dynamic: false, token: 'i' }
   return null
 }
 
@@ -263,8 +280,11 @@ function collectIntersectingTargets(session, bubbleRect) {
     const clip = entry.clip
     if (clip.left + clip.width <= bubbleRect.left || clip.left >= bubbleRect.left + bubbleRect.width || clip.top + clip.height <= bubbleRect.top || clip.top >= bubbleRect.top + bubbleRect.height) continue
     if (entry.kind === 'compare') {
-      const frac = clamp(Number.parseFloat(entry.container.dataset?.compareSplit) || 0.5, 0, 1)
-      const splitX = clip.left + clip.width * frac
+      const rawFrac = Number.parseFloat(entry.container.dataset?.compareSplit)
+      const frac = clamp(Number.isFinite(rawFrac) ? rawFrac : 0.5, 0, 1)
+      const cr = entry.container.getBoundingClientRect()
+      const rawSplitX = cr.width > 0 ? cr.left + cr.width * frac : clip.left + clip.width * frac
+      const splitX = clamp(rawSplitX, clip.left, clip.left + clip.width)
       const halves = [
         ['L', entry.beforeImg, intersectRects(clip, { left: clip.left, top: clip.top, width: Math.max(0, splitX - clip.left), height: clip.height })],
         ['R', entry.afterImg, intersectRects(clip, { left: splitX, top: clip.top, width: Math.max(0, clip.left + clip.width - splitX), height: clip.height })],
@@ -281,8 +301,7 @@ function collectIntersectingTargets(session, bubbleRect) {
   return results
 }
 
-function drawTargetIntoStage(sctx, target, bubbleLeft, bubbleTop, boxSize, sampleX, sampleY, zoom, clipToOwnRect, onPosterLoad) {
-  const drawable = resolveDrawableSource(target.element, onPosterLoad)
+function drawTargetIntoStage(sctx, target, drawable, bubbleLeft, bubbleTop, boxSize, sampleX, sampleY, zoom, clipToOwnRect) {
   if (!drawable) return null
   const plan = computeLensDrawPlan({ mediaWidth: drawable.width, mediaHeight: drawable.height, elemRect: target.elemRect, objectFit: target.objectFit, pointerX: sampleX, pointerY: sampleY, lensSize: boxSize, zoomFactor: zoom })
   if (!plan) return null
@@ -293,7 +312,25 @@ function drawTargetIntoStage(sctx, target, bubbleLeft, bubbleTop, boxSize, sampl
     sctx.clip()
   }
   if (target.checkerBackdrop) paintCheckerboard(sctx, boxSize, boxSize)
-  try { sctx.drawImage(drawable.source, plan.sx, plan.sy, plan.sw, plan.sh, plan.dx, plan.dy, plan.dw, plan.dh) } catch { /* transient frame */ }
+  try {
+    if (!target.checkerBackdrop && (plan.dx > 0 || plan.dy > 0 || plan.dx + plan.dw < boxSize || plan.dy + plan.dh < boxSize)) {
+      const sxL = Math.min(Math.max(0, drawable.width - 1), plan.sx)
+      const sxR = Math.min(Math.max(0, drawable.width - 1), plan.sx + plan.sw - 1)
+      const syT = Math.min(Math.max(0, drawable.height - 1), plan.sy)
+      const syB = Math.min(Math.max(0, drawable.height - 1), plan.sy + plan.sh - 1)
+      const topGap = plan.dy > 0, botGap = plan.dy + plan.dh < boxSize
+      const leftGap = plan.dx > 0, rightGap = plan.dx + plan.dw < boxSize
+      if (topGap && leftGap) sctx.drawImage(drawable.source, sxL, syT, 1, 1, 0, 0, plan.dx + 1, plan.dy + 1)
+      if (topGap && rightGap) sctx.drawImage(drawable.source, sxR, syT, 1, 1, plan.dx + plan.dw - 1, 0, boxSize - (plan.dx + plan.dw) + 1, plan.dy + 1)
+      if (botGap && leftGap) sctx.drawImage(drawable.source, sxL, syB, 1, 1, 0, plan.dy + plan.dh - 1, plan.dx + 1, boxSize - (plan.dy + plan.dh) + 1)
+      if (botGap && rightGap) sctx.drawImage(drawable.source, sxR, syB, 1, 1, plan.dx + plan.dw - 1, plan.dy + plan.dh - 1, boxSize - (plan.dx + plan.dw) + 1, boxSize - (plan.dy + plan.dh) + 1)
+      if (topGap) sctx.drawImage(drawable.source, plan.sx, syT, plan.sw, 1, plan.dx - 0.5, 0, plan.dw + 1, plan.dy + 1)
+      if (botGap) sctx.drawImage(drawable.source, plan.sx, syB, plan.sw, 1, plan.dx - 0.5, plan.dy + plan.dh - 1, plan.dw + 1, boxSize - (plan.dy + plan.dh) + 1)
+      if (leftGap) sctx.drawImage(drawable.source, sxL, plan.sy, 1, plan.sh, 0, plan.dy - 0.5, plan.dx + 1, plan.dh + 1)
+      if (rightGap) sctx.drawImage(drawable.source, sxR, plan.sy, 1, plan.sh, plan.dx + plan.dw - 1, plan.dy - 0.5, boxSize - (plan.dx + plan.dw) + 1, plan.dh + 1)
+    }
+    sctx.drawImage(drawable.source, plan.sx, plan.sy, plan.sw, plan.sh, plan.dx, plan.dy, plan.dw, plan.dh)
+  } catch { /* transient frame */ }
   sctx.restore()
   return { plan, dynamic: drawable.dynamic }
 }
@@ -318,6 +355,7 @@ export default function WallpaperLensOverlay() {
     if (webglFailed && sessionRef.current?.active) {
       sessionRef.current.dirty = true
       sessionRef.current.lastMaskKey = ''
+      sessionRef.current.lastTexKey = ''
       wakeLoopRef.current?.()
     }
   }, [webglFailed])
@@ -378,7 +416,10 @@ export default function WallpaperLensOverlay() {
       const bubbleLeft = s.cx - boxSize * 0.5, bubbleTop = s.cy - boxSize * 0.5
       if (stageRef.current) stageRef.current.style.transform = `translate3d(${bubbleLeft.toFixed(1)}px, ${bubbleTop.toFixed(1)}px, 0)`
 
-      const targets = collectIntersectingTargets(s, { left: bubbleLeft, top: bubbleTop, width: boxSize, height: boxSize })
+      const settlingBounds = s.activatedAt > 0 && now - s.activatedAt < 220
+      if (settlingBounds) s.cacheDirty = true
+      const hitSize = s.lensSize + 12
+      const targets = collectIntersectingTargets(s, { left: s.cx - hitSize * 0.5, top: s.cy - hitSize * 0.5, width: hitSize, height: hitSize })
       if (zoomPillRef.current) {
         zoomPillRef.current.style.visibility = targets.some(t => pointInRect(s.cx, s.cy + s.lensSize * 0.36, t.maskClip)) ? 'visible' : 'hidden'
       }
@@ -388,7 +429,7 @@ export default function WallpaperLensOverlay() {
       if (canvas) {
         const dpr = Math.min(globalThis.devicePixelRatio || 1, 2)
         const targetPx = Math.round(boxSize * dpr)
-        if (canvas.width !== targetPx || canvas.height !== targetPx) { canvas.width = canvas.height = targetPx; s.lastMaskKey = '' }
+        if (canvas.width !== targetPx || canvas.height !== targetPx) { canvas.width = canvas.height = targetPx; s.lastMaskKey = ''; s.lastTexKey = '' }
 
         if (s.webglMode && glCanvasRef.current !== canvas) {
           releaseGl()
@@ -398,16 +439,20 @@ export default function WallpaperLensOverlay() {
         }
 
         if (!targets.length) {
+          s.lastTexKey = ''
           if (s.webglMode && glPipeRef.current) {
             const { g } = glPipeRef.current
             g.viewport(0, 0, targetPx, targetPx); g.clearColor(0, 0, 0, 0); g.clear(g.COLOR_BUFFER_BIT)
           } else if (!s.webglMode) canvas.getContext('2d')?.clearRect(0, 0, targetPx, targetPx)
         } else {
-          const stage = ensureOffscreen(stageCanvasRef, targetPx)
+          const stage = ensureOffscreen(stageCanvasRef, targetPx, () => { s.lastTexKey = '' })
           const mask = ensureOffscreen(maskCanvasRef, targetPx, () => { s.lastMaskKey = '' })
           const mctx = mask.getContext('2d'), sctx = stage.getContext('2d')
           if (mctx && sctx) {
-            const maskKey = `${Math.round(bubbleLeft * 2)}:${Math.round(bubbleTop * 2)}:${targets.map(t => t.id).join(',')}`
+            const maskKey = `${Math.round(bubbleLeft * 2)}:${Math.round(bubbleTop * 2)}:${targets.map(t => {
+              const mc = t.maskClip
+              return `${t.id}@${Math.round(mc.left * 2)},${Math.round(mc.top * 2)},${Math.round(mc.width * 2)},${Math.round(mc.height * 2)}`
+            }).join(',')}`
             const maskChanged = maskKey !== s.lastMaskKey
             if (maskChanged) {
               s.lastMaskKey = maskKey
@@ -419,33 +464,57 @@ export default function WallpaperLensOverlay() {
               }
             }
 
-            sctx.setTransform(dpr, 0, 0, dpr, 0, 0); sctx.clearRect(0, 0, boxSize, boxSize)
-            sctx.imageSmoothingEnabled = true; sctx.imageSmoothingQuality = 'high'
+            const resolved = targets.map(t => ({ t, d: resolveDrawableSource(t.element, wakeLoop) }))
+            const texKey = `${maskKey}:${s.zoom.toFixed(2)}:${resolved.map(({ d }) => d?.token || 'x').join('|')}`
+            const texChanged = s.dirty || texKey !== s.lastTexKey
+            for (const { t, d } of resolved) {
+              if (d ? d.dynamic : (t.element.tagName === 'VIDEO' || t.element.tagName === 'CANVAS')) hasDynamicTarget = true
+            }
+
             const multiTarget = targets.length > 1
-            let singlePlan = null, anyChecker = false
-            for (const t of targets) {
-              if (t.checkerBackdrop) anyChecker = true
-              const drawn = drawTargetIntoStage(sctx, t, bubbleLeft, bubbleTop, boxSize, s.cx, s.cy, s.zoom, multiTarget, wakeLoop)
-              if (drawn) {
-                if (drawn.dynamic) hasDynamicTarget = true
-                if (!multiTarget) singlePlan = drawn.plan
-              } else if (t.element.tagName === 'VIDEO' || t.element.tagName === 'CANVAS') hasDynamicTarget = true
+            let singlePlan = s.lastSinglePlan ?? null
+            let anyChecker = Boolean(s.lastAnyChecker)
+            if (texChanged) {
+              s.lastTexKey = texKey
+              sctx.setTransform(dpr, 0, 0, dpr, 0, 0); sctx.clearRect(0, 0, boxSize, boxSize)
+              sctx.imageSmoothingEnabled = true; sctx.imageSmoothingQuality = 'high'
+              singlePlan = null
+              anyChecker = false
+              for (const { t, d } of resolved) {
+                if (t.checkerBackdrop) anyChecker = true
+                const drawn = drawTargetIntoStage(sctx, t, d, bubbleLeft, bubbleTop, boxSize, s.cx, s.cy, s.zoom, multiTarget)
+                if (drawn && !multiTarget) singlePlan = drawn.plan
+              }
+              s.lastSinglePlan = singlePlan
+              s.lastAnyChecker = anyChecker
             }
 
             if (s.webglMode && glPipeRef.current) {
               const { g, prog, tex, maskTex, uniforms } = glPipeRef.current
-              const eps = 1.5 / Math.max(1, boxSize)
+              const eps = 2.0 / Math.max(1, boxSize)
               let minU = 0.002, minV = 0.002, maxU = 0.998, maxV = 0.998
               if (!multiTarget && !anyChecker && singlePlan) {
-                minU = clamp(singlePlan.dx / boxSize + eps, 0.002, 0.49)
-                minV = clamp(singlePlan.dy / boxSize + eps, 0.002, 0.49)
-                maxU = clamp((singlePlan.dx + singlePlan.dw) / boxSize - eps, Math.max(minU, 0.51), 0.998)
-                maxV = clamp((singlePlan.dy + singlePlan.dh) / boxSize - eps, Math.max(minV, 0.51), 0.998)
+                const rawMinU = clamp(singlePlan.dx / boxSize + eps, 0.001, 0.999)
+                const rawMaxU = clamp((singlePlan.dx + singlePlan.dw) / boxSize - eps, 0.001, 0.999)
+                const rawMinV = clamp(singlePlan.dy / boxSize + eps, 0.001, 0.999)
+                const rawMaxV = clamp((singlePlan.dy + singlePlan.dh) / boxSize - eps, 0.001, 0.999)
+                if (rawMinU <= rawMaxU) { minU = rawMinU; maxU = rawMaxU } else { minU = maxU = (rawMinU + rawMaxU) * 0.5 }
+                if (rawMinV <= rawMaxV) { minV = rawMinV; maxV = rawMaxV } else { minV = maxV = (rawMinV + rawMaxV) * 0.5 }
               }
               g.viewport(0, 0, targetPx, targetPx); g.clearColor(0, 0, 0, 0); g.clear(g.COLOR_BUFFER_BIT); g.useProgram(prog)
               g.activeTexture(g.TEXTURE0); g.bindTexture(g.TEXTURE_2D, tex)
-              g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
-              g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, stage)
+              if (texChanged) {
+                try {
+                  g.pixelStorei(g.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+                  g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, stage)
+                } catch {
+                  stageCanvasRef.current = null
+                  releaseGl()
+                  s.webglMode = false
+                  setWebglFailed(true)
+                  return
+                }
+              }
               g.uniform1i(uniforms.tex, 0)
 
               g.activeTexture(g.TEXTURE1); g.bindTexture(g.TEXTURE_2D, maskTex)
@@ -459,7 +528,7 @@ export default function WallpaperLensOverlay() {
               const isDarkTheme = document.documentElement.dataset.theme === 'wallpaper-vault-dark' || document.documentElement.classList.contains('dark')
               g.uniform2f(uniforms.res, targetPx, targetPx); g.uniform2f(uniforms.c, targetPx * 0.5, targetPx * 0.5)
               g.uniform2f(uniforms.b, rx * dpr, ry * dpr); g.uniform1f(uniforms.r, Math.min(rx, ry) * dpr)
-              g.uniform1f(uniforms.ang, s.lastAng); g.uniform1f(uniforms.bend, 0.58); g.uniform1f(uniforms.fringe, 0.22)
+              g.uniform1f(uniforms.ang, s.lastAng); g.uniform1f(uniforms.bend, 0.58); g.uniform1f(uniforms.fringe, 0.12)
               g.uniform1f(uniforms.dark, isDarkTheme ? 1 : 0); g.uniform4f(uniforms.validUv, minU, minV, maxU, maxV)
               g.drawArrays(g.TRIANGLE_STRIP, 0, 4)
             } else if (!s.webglMode) {
@@ -479,7 +548,7 @@ export default function WallpaperLensOverlay() {
 
       s.dirty = false
       const stillMoving = Math.abs(s.x - s.cx) > 0.2 || Math.abs(s.y - s.cy) > 0.2 || sp > 0.1 || Math.abs(1 - s.pulse) > 0.004 || Math.abs(s.pulseVel) > 0.004
-      if (!canvas || stillMoving || hasDynamicTarget) rafRef.current = globalThis.requestAnimationFrame(renderFrame)
+      if (!canvas || stillMoving || hasDynamicTarget || settlingBounds) rafRef.current = globalThis.requestAnimationFrame(renderFrame)
     }
 
     const activateLens = s => {
@@ -492,10 +561,11 @@ export default function WallpaperLensOverlay() {
         s.modalRoot = movedHit.element.closest?.('[role="dialog"], .modal-box') || null
         clip = movedHit.clip
       }
+      const now = performance.now()
       Object.assign(s, {
-        active: true, cx: s.x, cy: s.y, vx: 0, vy: 0, lastNow: performance.now(),
+        active: true, cx: s.x, cy: s.y, vx: 0, vy: 0, lastNow: now, activatedAt: now,
         pulse: reduceMotionRef.current ? 1 : 0.86, pulseVel: reduceMotionRef.current ? 0 : 0.14,
-        lensSize: computeLensDiameter(clip, s.isGalleryCard), cacheDirty: true, lastMaskKey: '', dirty: true,
+        lensSize: computeLensDiameter(clip, s.isGalleryCard), cacheDirty: true, lastMaskKey: '', lastTexKey: '', dirty: true,
       })
       notifyLensActive(true)
       globalThis.clearTimeout(s.holdTimer)
@@ -519,7 +589,7 @@ export default function WallpaperLensOverlay() {
     const invalidateCache = () => {
       const s = sessionRef.current
       if (!s?.active) return
-      s.cacheDirty = true; s.lastMaskKey = ''; s.dirty = true; wakeLoop()
+      s.cacheDirty = true; s.lastMaskKey = ''; s.lastTexKey = ''; s.dirty = true; wakeLoop()
     }
 
     const onPointerDown = event => {
@@ -534,7 +604,7 @@ export default function WallpaperLensOverlay() {
         vx: 0, vy: 0, lastAng: 0, lastNow: 0, pulse: 1, pulseVel: 0, webglMode: true,
         zoom: hit.isGalleryCard ? LENS_DEFAULTS.galleryDefaultZoom : LENS_DEFAULTS.defaultZoom,
         lensSize: computeLensDiameter(hit.clip, hit.isGalleryCard),
-        active: false, holdTimer: 0, cachedEntries: null, cacheDirty: true, lastMaskKey: '', dirty: true,
+        active: false, holdTimer: 0, cachedEntries: null, cacheDirty: true, lastMaskKey: '', lastTexKey: '', dirty: true,
       }
       sessionRef.current = session
       if (hit.isGalleryCard) {

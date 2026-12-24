@@ -70,7 +70,7 @@ const DEFINITION: &[&str] = &[
 ];
 const STEP: &[&str] = &["bind", "compose", "material", "target"];
 const FBO: &[&str] = &["format", "name", "scale"];
-const OVERRIDE: &[&str] = &["combos", "constantshadervalues", "id", "textures"];
+const OVERRIDE: &[&str] = &["combos", "constantshadervalues", "id", "textures", "usertextures"];
 const PASS: &[&str] = &[
     "alphawriting",
     "blending",
@@ -96,9 +96,10 @@ impl Project {
         remaining: &mut usize,
         still: bool,
         best_effort: bool,
-    ) -> Result<(Vec<EffectPass>, Undrawn), Error> {
+    ) -> Result<(Vec<EffectPass>, Undrawn, bool), Error> {
         let mut made: Vec<Vec<EffectPass>> = Vec::new();
         let mut undrawn = Vec::new();
+        let mut shown_failed = false;
         let mut count = 0;
         let (shown, hidden): (Vec<_>, Vec<_>) =
             image.effects.iter().partition(|effect| effect.visible);
@@ -108,16 +109,22 @@ impl Project {
                     count += passes.len();
                     made.push(passes);
                 }
-                Ok(_) if best_effort => undrawn.push((
-                    effect.index,
-                    "a layer with more than 32 effect passes".into(),
-                )),
+                Ok(_) if best_effort => {
+                    shown_failed = true;
+                    undrawn.push((
+                        effect.index,
+                        "a layer with more than 32 effect passes".into(),
+                    ));
+                }
                 Ok(_) => {
                     return Err(Error::Format(
                         "a layer with more than 32 effect passes".into(),
                     ));
                 }
-                Err(error) if best_effort => undrawn.push((effect.index, error.to_string())),
+                Err(error) if best_effort => {
+                    shown_failed = true;
+                    undrawn.push((effect.index, error.to_string()));
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -136,7 +143,7 @@ impl Project {
         }
         let mut passes: Vec<EffectPass> = made.into_iter().flatten().collect();
         passes.sort_by_key(|pass| (pass.effect, pass.pass));
-        Ok((passes, undrawn))
+        Ok((passes, undrawn, shown_failed))
     }
 
     /// One effect's passes, each knowing which it is.
@@ -329,6 +336,7 @@ impl Project {
             ));
         }
         if let Some(over) = over {
+            self.user_textures(over.get("usertextures"))?;
             combos.extend(object(over.get("combos"), 64, 64)?);
             constants.extend(object(over.get("constantshadervalues"), 128, 128)?);
             for (slot, name) in names(over.get("textures"))?.into_iter().enumerate() {

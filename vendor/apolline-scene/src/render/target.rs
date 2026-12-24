@@ -99,7 +99,9 @@ impl Target {
                 glow::TEXTURE_MIN_FILTER,
                 glow::LINEAR_MIPMAP_LINEAR as i32,
             );
-            gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_LOD_BIAS, -0.3);
+            if !gl.version().is_embedded {
+                gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_LOD_BIAS, 0.0);
+            }
             gl.generate_mipmap(glow::TEXTURE_2D);
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
@@ -117,7 +119,9 @@ impl Target {
                 glow::TEXTURE_MIN_FILTER,
                 glow::LINEAR as i32,
             );
-            gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_LOD_BIAS, 0.0);
+            if !gl.version().is_embedded {
+                gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_LOD_BIAS, 0.0);
+            }
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
     }

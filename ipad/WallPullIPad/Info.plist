@@ -34,6 +34,8 @@
 		<string>_wallpull._tcp</string>
 		<string>_http._tcp</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>WallPull 需要访问相机，用于扫描电脑端「局域网传图」二维码并自动完成安全配对。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>WallPull 需要访问局域网，以通过专属 WallPull 频段发现您的电脑并无损互传壁纸与立绘。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

@@ -16,13 +16,25 @@ pub struct Bloom {
 
 /// The bloom the general settings turn on, with Wallpaper Engine's defaults for the rest.
 pub(super) fn read<'a>(field: impl Fn(&str) -> Option<&'a Value>) -> Option<Bloom> {
-    flag(field("bloom")).unwrap_or(false).then(|| Bloom {
-        strength: number(field("bloomstrength"))
+    if !flag(field("bloom")).unwrap_or(false) {
+        return None;
+    }
+    let hdr = flag(field("hdr")).unwrap_or(false);
+    let (strength_key, threshold_key, default_threshold) = if hdr {
+        ("bloomhdrstrength", "bloomhdrthreshold", 1.0)
+    } else {
+        ("bloomstrength", "bloomthreshold", 0.65)
+    };
+    let raw_threshold = number(field(threshold_key)).unwrap_or(default_threshold);
+    // An 8-bit SDR framebuffer cannot exceed 1.0; HDR thresholds >= 1.0 emit no SDR glow.
+    if hdr && raw_threshold >= 1.0 {
+        return None;
+    }
+    Some(Bloom {
+        strength: number(field(strength_key))
             .unwrap_or(2.0)
             .clamp(0.0, 16.0),
-        threshold: number(field("bloomthreshold"))
-            .unwrap_or(0.65)
-            .clamp(0.0, 1.0),
+        threshold: raw_threshold.clamp(0.0, 1.0),
         tint: vector(field("bloomtint"), [1.0; 3]).map(|channel| channel.clamp(0.0, 16.0)),
     })
 }
@@ -46,5 +58,7 @@ mod tests {
         );
         let off = json!({"bloom": false, "bloomstrength": 3});
         assert_eq!(read(|name| off.get(name)), None);
+        let hdr_default = json!({"hdr": true, "bloom": true, "bloomstrength": 2.0, "bloomthreshold": 0.65});
+        assert_eq!(read(|name| hdr_default.get(name)), None);
     }
 }

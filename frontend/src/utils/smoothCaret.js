@@ -1,11 +1,6 @@
 /**
  * Smooth caret for single-line text inputs.
- * Ported & distilled from dsh-claude-style (MIT License, Copyright (c) 2026 Nwflower):
- * - Hidden mirror measurement matching every font/kerning/padding property
- * - Full IME composition support (compositionstart + post-commit settle)
- * - Instant landing on first focus (zero fly-in), smooth slow glide thereafter
- * - Whole-pixel snapping + blink-only reset without interrupting transform glide
- * - Automatic fallback to native caret if measurement fails
+ * Ported & distilled from dsh-claude-style (MIT License, Copyright (c) 2026 Nwflower).
  */
 import { prefersReducedMotion } from '../appConfig.js'
 
@@ -17,27 +12,32 @@ const MIRROR_PROPS = [
   'tab-size', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
 ]
 
-function measureInputCaret(input, hostEl, probeHome) {
-  const caretAt = input.selectionEnd
-  if (caretAt === null || input.selectionStart !== caretAt) return null
-  const style = getComputedStyle(input)
+function createCaretMirror(probeHome) {
   const mirror = document.createElement('div')
   mirror.style.cssText =
     'position:fixed;top:-9999px;left:-9999px;visibility:hidden;pointer-events:none;' +
     'margin:0;border:0;box-sizing:content-box;white-space:pre;height:auto;overflow:hidden'
+  const textNode = document.createTextNode('')
+  const marker = document.createElement('span')
+  marker.textContent = '\u200b'
+  mirror.appendChild(textNode)
+  mirror.appendChild(marker)
+  probeHome.appendChild(mirror)
+  return { mirror, textNode, marker }
+}
+
+function measureInputCaret(input, hostEl, mirrorRig) {
+  const caretAt = input.selectionEnd
+  if (caretAt === null || input.selectionStart !== caretAt) return null
+  const style = getComputedStyle(input)
+  const { mirror, textNode, marker } = mirrorRig
   for (let i = 0; i < MIRROR_PROPS.length; i += 1) {
     mirror.style.setProperty(MIRROR_PROPS[i], style.getPropertyValue(MIRROR_PROPS[i]))
   }
-  const beforeText = input.value.slice(0, caretAt)
-  mirror.textContent = beforeText
-  const marker = document.createElement('span')
-  marker.textContent = '\u200b'
-  mirror.appendChild(marker)
-  probeHome.appendChild(mirror)
+  textNode.nodeValue = input.value.slice(0, caretAt)
 
   const mirrorRect = mirror.getBoundingClientRect()
   const markerRect = marker.getClientRects()[0]
-  mirror.remove()
   if (!markerRect) return null
 
   const fieldRect = input.getBoundingClientRect()
@@ -46,8 +46,6 @@ function measureInputCaret(input, hostEl, probeHome) {
   const scaleX = hostEl.offsetWidth > 0 ? hostRect.width / hostEl.offsetWidth : 1
   const scaleY = hostEl.offsetHeight > 0 ? hostRect.height / hostEl.offsetHeight : 1
 
-  // Never use input.clientLeft on Chromium: Blink includes padding-left inside <input>.clientLeft,
-  // which would double-count padding-left (already copied onto mirror via MIRROR_PROPS).
   const borderLeft = Number.parseFloat(style.borderLeftWidth) || 0
   const borderRight = Number.parseFloat(style.borderRightWidth) || 0
   const borderTop = Number.parseFloat(style.borderTopWidth) || 0
@@ -94,6 +92,7 @@ export function attachSmoothCaret(input, hostEl) {
   probeHome.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;overflow:hidden;pointer-events:none'
   probeHome.setAttribute('aria-hidden', 'true')
   document.body.appendChild(probeHome)
+  const mirrorRig = createCaretMirror(probeHome)
 
   const hide = () => {
     visible = false
@@ -108,7 +107,7 @@ export function attachSmoothCaret(input, hostEl) {
       hide()
       return
     }
-    const box = measureInputCaret(input, hostEl, probeHome)
+    const box = measureInputCaret(input, hostEl, mirrorRig)
     if (!box || box.height <= 0) {
       hide()
       return
@@ -130,7 +129,6 @@ export function attachSmoothCaret(input, hostEl) {
     }
     input.setAttribute('data-wp-smooth-caret', '1')
 
-    // Restart blink cycle without touching the ongoing transform glide
     if (typeof caretEl.getAnimations === 'function') {
       for (const anim of caretEl.getAnimations()) {
         if (anim.animationName === BLINK_NAME) {
