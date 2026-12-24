@@ -73,15 +73,17 @@ function sampleTextParticles({ width, height, text, cellSize, verticalOffsetRati
   octx.fillText(label, safeW * 0.5, safeH * (0.5 + verticalOffsetRatio))
 
   const imgData = octx.getImageData(0, 0, safeW, safeH).data
-  const cols = Math.floor(safeW / step), rows = Math.floor(safeH / step)
-  const ox = (safeW - (cols - 1) * step) * 0.5, oy = (safeH - (rows - 1) * step) * 0.5
+  const cols = Math.max(2, Math.round(safeW / step)), rows = Math.max(2, Math.round(safeH / step))
+  const stepX = cols > 1 ? (safeW - step * 0.5) / (cols - 1) : step
+  const stepY = rows > 1 ? (safeH - step * 0.5) / (rows - 1) : step
+  const ox = step * 0.25, oy = step * 0.25
   const delta = Math.max(1, Math.floor(step * 0.3))
   const templates = []
 
   for (let row = 0; row < rows; row += 1) {
-    const py = oy + row * step, iy = clamp(Math.round(py), 0, safeH - 1)
+    const py = oy + row * stepY, iy = clamp(Math.round(py), 0, safeH - 1)
     for (let col = 0; col < cols; col += 1) {
-      const px = ox + col * step, ix = clamp(Math.round(px), 0, safeW - 1)
+      const px = ox + col * stepX, ix = clamp(Math.round(px), 0, safeW - 1)
       let sum = 0, cnt = 0
       for (let dy = -delta; dy <= delta; dy += delta) {
         const sy = clamp(iy + dy, 0, safeH - 1)
@@ -177,11 +179,12 @@ export default function PixelFlowField({
     const container = containerRef.current, canvas = canvasRef.current, ctx = canvas?.getContext('2d')
     if (!container || !canvas || !ctx) return undefined
 
-    let width = 0, height = 0, dpr = 1, rafId = 0, lastNow = performance.now(), disposed = false, pageVisible = !document.hidden
+    let width = 0, height = 0, cornerRadius = 0, dpr = 1, rafId = 0, lastNow = performance.now(), disposed = false, pageVisible = !document.hidden
 
     const rebuildField = () => {
       width = Math.max(120, Math.round(container.clientWidth || container.getBoundingClientRect().width))
       height = Math.max(80, Math.round(container.clientHeight || container.getBoundingClientRect().height))
+      cornerRadius = parseFloat(getComputedStyle(container).borderTopLeftRadius) || 0
       sizeRef.current = { width, height }
       dpr = Math.min(window.devicePixelRatio || 1, 2)
       canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr)
@@ -198,7 +201,11 @@ export default function PixelFlowField({
       const inScatter = Boolean(sf && elapsed < 8.5)
       if (sf && elapsed >= 8.5) scatterRef.current = null
 
-      const repelR = clamp(width * 0.17, 82, 154), repelSq = repelR * repelR, pad = Math.max(4, step * 0.6)
+      const repelR = clamp(width * 0.17, 82, 154), repelSq = repelR * repelR, rPad = Math.max(0.5, step * 0.25)
+      const halfW = width * 0.5, halfH = height * 0.5
+      const bx = Math.max(1, halfW - rPad), by = Math.max(1, halfH - rPad)
+      const cr = clamp(cornerRadius - rPad, 0, Math.min(bx, by))
+      const innerX = bx - cr, innerY = by - cr
       const curlDecay = inScatter ? Math.exp(-elapsed * 0.62) * sf.curlGain : 0
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -238,10 +245,30 @@ export default function PixelFlowField({
             p.vy = (p.vy + (p.hy + Math.sin(ang + p.phase) * amp - p.y) * k * step60) * damp
           }
           p.x += p.vx * step60; p.y += p.vy * step60
-          if (p.x < pad) { p.x = pad; p.vx = Math.abs(p.vx) * 0.46; p.vy *= 0.92 }
-          else if (p.x > width - pad) { p.x = width - pad; p.vx = -Math.abs(p.vx) * 0.46; p.vy *= 0.92 }
-          if (p.y < pad) { p.y = pad; p.vy = Math.abs(p.vy) * 0.46; p.vx *= 0.92 }
-          else if (p.y > height - pad) { p.y = height - pad; p.vy = -Math.abs(p.vy) * 0.46; p.vx *= 0.92 }
+          const rest = 0.36 + (Math.sin(p.phase * 1.7) * 0.5 + 0.5) * 0.24
+          const lx = p.x - halfW, ly = p.y - halfH
+          const ax = Math.abs(lx), ay = Math.abs(ly)
+          if (ax <= innerX || ay <= innerY) {
+            if (p.x < rPad) { p.x = rPad; p.vx = Math.abs(p.vx) * rest; p.vy *= 0.9 }
+            else if (p.x > width - rPad) { p.x = width - rPad; p.vx = -Math.abs(p.vx) * rest; p.vy *= 0.9 }
+            if (p.y < rPad) { p.y = rPad; p.vy = Math.abs(p.vy) * rest; p.vx *= 0.9 }
+            else if (p.y > height - rPad) { p.y = height - rPad; p.vy = -Math.abs(p.vy) * rest; p.vx *= 0.9 }
+          } else {
+            const dx = ax - innerX, dy = ay - innerY
+            const dist = Math.hypot(dx, dy)
+            if (dist > cr && dist > 1e-4) {
+              const sx = lx < 0 ? -1 : 1, sy = ly < 0 ? -1 : 1
+              const nx = (dx / dist) * sx, ny = (dy / dist) * sy
+              p.x = halfW + sx * innerX + nx * cr
+              p.y = halfH + sy * innerY + ny * cr
+              const vn = p.vx * nx + p.vy * ny
+              if (vn > 0) {
+                p.vx -= (1 + rest) * vn * nx
+                p.vy -= (1 + rest) * vn * ny
+              }
+              p.vx *= 0.9; p.vy *= 0.9
+            }
+          }
         }
       } else { for (const p of particles) { p.x = p.hx; p.y = p.hy } }
 

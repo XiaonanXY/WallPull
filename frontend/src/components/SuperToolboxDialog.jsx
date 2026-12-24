@@ -110,7 +110,7 @@ export default function SuperToolboxDialog({
     <SidebarModalShell
       open={Boolean(open)} onClose={onClose} priority={50}
       ariaLabel="工具箱" closeAriaLabel="关闭工具箱" navAriaLabel="工具箱功能分类" pillLayoutId="toolbox-sidebar-active-pill"
-      panelClassName="h-[min(86vh,650px)] w-full max-w-[880px]" sidebarClassName="md:w-[200px]" bodyClassName="px-6 py-4"
+      panelClassName="h-[min(86vh,556px)] w-full max-w-[880px]" sidebarClassName="md:w-[200px]" bodyClassName="px-6 py-4"
       sections={SIDEBAR_SECTIONS} activeSection={sidebarTab} onSelectSection={setSidebarTab}
       topBanner={
         <>
