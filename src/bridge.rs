@@ -32,7 +32,7 @@ use crate::media::{
     set_custom_ffmpeg_override,
 };
 use crate::models::{
-    AppSettings, AudioTrackPayload, GpuAdapterInfo, ItemPrecomputedMeta, TrustedLanPeer,
+    AppSettings, AudioTrackPayload, CpuInfo, GpuAdapterInfo, ItemPrecomputedMeta, TrustedLanPeer,
     WallpaperItem, WallpaperPayloadItem, WallpaperScanReport, WorkshopExtraMetadata,
     clean_path_str, strip_verbatim_prefix,
 };
@@ -45,7 +45,7 @@ use crate::scanner::{
 use crate::scene_studio::{SceneStudioSession, has_inspectable_2d_scene, open_studio_session};
 use crate::settings::{
     SettingsSaver, append_managed_roots, cache_root, calculate_cache_size_bytes, clear_media_cache,
-    default_cache_root, get_gpu_adapters, imported_wallpapers_root, load_settings_from,
+    default_cache_root, get_cpu_info, get_gpu_adapters, imported_wallpapers_root, load_settings_from,
     locate_workshop_roots, preferred_tools_dir, resolve_configured_workshop_roots,
     sanitize_settings, set_custom_cache_override, settings_file_path,
 };
@@ -270,6 +270,7 @@ pub struct AppController {
     pub wallpapers: HashMap<String, WallpaperItem>,
     pub precomputed_meta: HashMap<String, ItemPrecomputedMeta>,
     pub detected_roots: Vec<String>,
+    pub cpu_info: Option<CpuInfo>,
     pub gpu_adapters: Vec<GpuAdapterInfo>,
     pub active_hw_accel: String,
     pub mapped_hosts: HashMap<String, String>,
@@ -318,6 +319,7 @@ impl AppController {
         } else {
             "gpu".to_string()
         };
+        let cpu_info = get_cpu_info();
         let gpu_adapters = get_gpu_adapters();
         if !self_test {
             crate::settings::sync_windows_gpu_preference(active_hw_accel != "cpu");
@@ -422,6 +424,7 @@ impl AppController {
             wallpapers: HashMap::new(),
             precomputed_meta: HashMap::new(),
             detected_roots,
+            cpu_info,
             gpu_adapters,
             active_hw_accel,
             mapped_hosts: HashMap::new(),
@@ -1612,6 +1615,7 @@ impl AppController {
                             "customCaptionButtons": true,
                             "settings": self.settings,
                             "detectedWorkshopRoots": self.detected_roots,
+                            "cpuInfo": self.cpu_info,
                             "gpuAdapters": self.gpu_adapters,
                             "activeHardwareAccelerationMode": self.active_hw_accel,
                             "cacheSizeBytes": after_bytes,
@@ -2032,6 +2036,7 @@ impl AppController {
                         "customCaptionButtons": true,
                         "settings": self.settings,
                         "detectedWorkshopRoots": self.detected_roots,
+                        "cpuInfo": self.cpu_info,
                         "gpuAdapters": self.gpu_adapters,
                         "activeHardwareAccelerationMode": self.active_hw_accel,
                         "cacheSizeBytes": 0,

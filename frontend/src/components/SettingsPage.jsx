@@ -122,7 +122,7 @@ function SettingsRow({ label, hint = null, stacked = false, children }) {
 
 export default function SettingsPage({
   visible = true, onClose, settings, savedSettings = null, setSettings, isDark = false, isDirty = false,
-  cacheSizeBytes = 0, defaultCacheDirectory = '', detectedWorkshopRoots = [], gpuAdapters = [],
+  cacheSizeBytes = 0, defaultCacheDirectory = '', detectedWorkshopRoots = [], cpuInfo = null, gpuAdapters = [],
   activeHardwareAccelerationMode = 'gpu', sparkColor, sparkSize, sparkSizeText, setSparkSizeText,
   isNative, appVersion = APP_INFO.version, checkingUpdate = false, localsendStatus = null,
   onRefreshLocalsend, onRotatePin, onUnpairAll, onCheckUpdate, onOpenExternalUrl,
@@ -532,12 +532,30 @@ export default function SettingsPage({
                 onChange={gallery2dPreviewMode => commit({ gallery2dPreviewMode })}
               />
             </SettingsRow>
-            {gpuAdapters.length > 0 ? (
-              <SettingsRow stacked label="检测到的本机显卡">
+            {cpuInfo || gpuAdapters.length > 0 ? (
+              <SettingsRow stacked label="本机硬件">
                 <div className="space-y-1.5">
+                  {cpuInfo ? (
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-base-300/60 bg-base-100/80 px-3 py-2 text-xs">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="shrink-0 text-base-content/58">处理器</span>
+                        <span className="truncate font-medium text-base-content/88">{cpuInfo.name}</span>
+                        {activeHardwareAccelerationMode === 'cpu' ? <span className="badge badge-primary badge-soft badge-xs shrink-0">当前渲染</span> : null}
+                      </div>
+                      {cpuInfo.cores > 0 && cpuInfo.threads > 0 ? (
+                        <span className="shrink-0 tabular-nums text-base-content/68">{cpuInfo.cores} 核 {cpuInfo.threads} 线程</span>
+                      ) : cpuInfo.threads > 0 ? (
+                        <span className="shrink-0 tabular-nums text-base-content/68">{cpuInfo.threads} 线程</span>
+                      ) : null}
+                    </div>
+                  ) : null}
                   {gpuAdapters.map(gpu => (
                     <div key={gpu.name} className="flex items-center justify-between gap-2 rounded-xl border border-base-300/60 bg-base-100/80 px-3 py-2 text-xs">
-                      <span className="font-medium text-base-content/85">{gpu.name}</span>
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="shrink-0 text-base-content/58">显卡</span>
+                        <span className="truncate font-medium text-base-content/88">{gpu.name}</span>
+                        {activeHardwareAccelerationMode !== 'cpu' ? <span className="badge badge-primary badge-soft badge-xs shrink-0">当前渲染</span> : null}
+                      </div>
                       {gpu.memoryBytes > 0 ? <span className="shrink-0 tabular-nums text-base-content/68">显存 {formatBytes(gpu.memoryBytes)}</span> : null}
                     </div>
                   ))}

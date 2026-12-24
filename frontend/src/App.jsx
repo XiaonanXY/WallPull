@@ -1258,7 +1258,7 @@ export default function App() {
                 visible={page === 'settings'} onClose={closeSettings}
                 settings={settings} savedSettings={savedSettings} setSettings={setSettings} isDark={isDark} isDirty={isSettingsDirty}
                 cacheSizeBytes={meta.cacheSizeBytes} defaultCacheDirectory={meta.defaultCacheDirectory}
-                detectedWorkshopRoots={meta.detectedWorkshopRoots} gpuAdapters={meta.gpuAdapters}
+                detectedWorkshopRoots={meta.detectedWorkshopRoots} cpuInfo={meta.cpuInfo} gpuAdapters={meta.gpuAdapters}
                 activeHardwareAccelerationMode={meta.activeHardwareAccelerationMode}
                 sparkColor={sparkColor} sparkSize={sparkSize} sparkSizeText={sparkSizeText} setSparkSizeText={setSparkSizeText}
                 isNative={isNative} appVersion={meta.appVersion} checkingUpdate={checkingUpdate} localsendStatus={meta.localsendStatus}

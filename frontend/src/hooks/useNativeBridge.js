@@ -35,6 +35,7 @@ const TASK_KIND_BY_TYPE = {
 
 const INITIAL_META = {
   detectedWorkshopRoots: [],
+  cpuInfo: null,
   gpuAdapters: [],
   activeHardwareAccelerationMode: 'gpu',
   cacheSizeBytes: 0,
@@ -52,6 +53,7 @@ const INITIAL_META = {
 
 const APP_STATE_META_FIELDS = [
   ['detectedWorkshopRoots', 'detectedWorkshopRoots', Array.isArray],
+  ['cpuInfo', 'cpuInfo', v => Boolean(v && typeof v === 'object')],
   ['gpuAdapters', 'gpuAdapters', Array.isArray],
   ['activeHardwareAccelerationMode', 'activeHardwareAccelerationMode', v => typeof v === 'string'],
   ['cacheSizeBytes', 'cacheSizeBytes', v => typeof v === 'number'],

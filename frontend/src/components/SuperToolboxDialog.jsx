@@ -29,8 +29,8 @@ const FORMAT_GROUPS = [
 
 const BADGE_OPTIONS = [{ value: false, label: '隐藏角标' }, { value: true, label: '显示角标' }]
 const UPSCALER_KIND_OPTIONS = [
-  { value: 'image', label: '图片 / 2D 场景引擎' },
   { value: 'video', label: '视频超分 / 补帧引擎' },
+  { value: 'image', label: '图片 / 2D 场景引擎' },
 ]
 
 export default function SuperToolboxDialog({
@@ -41,7 +41,7 @@ export default function SuperToolboxDialog({
   const { busy, progress: taskProgress, cancelling } = useToolboxTask()
   const dlStreamProg = useUpscalerDownloadProgress()
   const [sidebarTab, setSidebarTab] = useState('format')
-  const [upscalerKindTab, setUpscalerKindTab] = useState('image')
+  const [upscalerKindTab, setUpscalerKindTab] = useState('video')
   const [targetFormat, setTargetFormat] = useState('png')
   const [selectedVideoIds, setSelectedVideoIds] = useState([])
   const [recentDoneKind, setRecentDoneKind] = useState(null)

@@ -1,5 +1,5 @@
 use crate::models::{
-    AppSettings, GpuAdapterInfo, TrustedLanPeer, canonical_path_key, clean_path_str,
+    AppSettings, CpuInfo, GpuAdapterInfo, TrustedLanPeer, canonical_path_key, clean_path_str,
     default_export_directory, is_metadata_reparse, is_reparse_point,
 };
 use sha2::{Digest, Sha256};
@@ -634,6 +634,100 @@ pub fn get_gpu_adapters() -> Vec<GpuAdapterInfo> {
     adapters
 }
 
+/// Normalizes a raw CPU brand string while retaining the official vendor/family prefix
+/// (e.g. "AMD Ryzen 7 9800X3D", "Intel Core i7-13700K", "Intel Core Ultra 7 265K").
+pub fn clean_cpu_display_name(raw: &str) -> String {
+    let mut s = raw
+        .replace("(R)", "")
+        .replace("(r)", "")
+        .replace("(TM)", "")
+        .replace("(tm)", "")
+        .replace(['\u{00AE}', '\u{2122}'], "");
+    for cut in [" with ", " w/ ", " @ "] {
+        if let Some(idx) = s.to_ascii_lowercase().find(cut) {
+            s.truncate(idx);
+        }
+    }
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i];
+        let tl = t.to_ascii_lowercase();
+        // Skip "12th Gen", "13th Gen", etc.
+        if (tl.ends_with("th") || tl.ends_with("st") || tl.ends_with("nd") || tl.ends_with("rd"))
+            && tl[..tl.len() - 2].bytes().all(|b| b.is_ascii_digit())
+            && tokens
+                .get(i + 1)
+                .is_some_and(|n| n.eq_ignore_ascii_case("gen"))
+        {
+            i += 2;
+            continue;
+        }
+        // Skip "8-Core", "16-Core", "Processor", "CPU", "APU", "Mobile"
+        if tl == "processor"
+            || tl == "cpu"
+            || tl == "apu"
+            || tl.ends_with("-core")
+            || tl == "core-processor"
+        {
+            i += 1;
+            continue;
+        }
+        if tl == "radeon" || tl == "vega" || tl == "graphics" {
+            break;
+        }
+        out.push(t);
+        i += 1;
+    }
+    out.join(" ").trim().to_string()
+}
+
+fn count_physical_cpu_cores() -> u32 {
+    use windows::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformation, RelationProcessorCore,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+    };
+    let mut len = 0u32;
+    // SAFETY: Passing None queries the required buffer size without writing memory.
+    let _ = unsafe { GetLogicalProcessorInformation(None, &mut len) };
+    if len == 0 {
+        return 0;
+    }
+    let elem = std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+    let count = (len as usize).div_ceil(elem);
+    let mut buf = vec![SYSTEM_LOGICAL_PROCESSOR_INFORMATION::default(); count];
+    // SAFETY: `buf` is allocated for at least `len` bytes matching `SYSTEM_LOGICAL_PROCESSOR_INFORMATION`.
+    if unsafe { GetLogicalProcessorInformation(Some(buf.as_mut_ptr()), &mut len) }.is_err() {
+        return 0;
+    }
+    let filled = (len as usize) / elem;
+    buf[..filled]
+        .iter()
+        .filter(|info| info.Relationship == RelationProcessorCore)
+        .count() as u32
+}
+
+pub fn get_cpu_info() -> Option<CpuInfo> {
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+        .ok()?;
+    let raw: String = key.get_value("ProcessorNameString").ok()?;
+    let name = clean_cpu_display_name(&raw);
+    if name.is_empty() {
+        return None;
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(0);
+    let cores = count_physical_cpu_cores();
+    Some(CpuInfo {
+        name,
+        cores,
+        threads,
+    })
+}
+
 fn read_adapter_memory_bytes(key: &RegKey) -> i64 {
     if let Ok(qw) = key.get_value::<u64, _>("HardwareInformation.qwMemorySize")
         && qw > 0
@@ -981,6 +1075,30 @@ mod tests {
         assert_eq!(
             extract_vdf_library_paths(vdf),
             vec![r"C:\\Program Files\\Steam".to_string(), r"D:\\SteamLibrary".to_string()]
+        );
+    }
+
+    #[test]
+    fn clean_cpu_display_name_keeps_official_prefix_and_strips_noise() {
+        assert_eq!(
+            clean_cpu_display_name("AMD Ryzen 7 9800X3D 8-Core Processor           "),
+            "AMD Ryzen 7 9800X3D"
+        );
+        assert_eq!(
+            clean_cpu_display_name("13th Gen Intel(R) Core(TM) i7-13700K"),
+            "Intel Core i7-13700K"
+        );
+        assert_eq!(
+            clean_cpu_display_name("Intel(R) Core(TM) Ultra 7 265K"),
+            "Intel Core Ultra 7 265K"
+        );
+        assert_eq!(
+            clean_cpu_display_name("AMD Ryzen 7 7840H w/ Radeon 780M Graphics"),
+            "AMD Ryzen 7 7840H"
+        );
+        assert_eq!(
+            clean_cpu_display_name("Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz"),
+            "Intel Xeon E5-2680 v4"
         );
     }
 }
