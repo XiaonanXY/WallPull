@@ -74,7 +74,7 @@ export default function SidebarModalShell({
                   />
                 ) : null}
                 <span className="relative z-10 flex items-center gap-2.5">
-                  <Icon size={16} weight={isActive ? 'fill' : 'regular'} />
+                  <Icon size={16} weight="regular" />
                   <span>{sec.label}</span>
                 </span>
                 {renderSectionAccessory?.(sec, isActive) ?? null}

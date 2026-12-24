@@ -399,7 +399,6 @@ export default function SettingsPage({
               <SegmentedControl
                 layoutId="settings-aspect-pill" ariaLabel="卡片比例"
                 options={GALLERY_CARD_LAYOUTS}
-                aspectIcons
                 value={settings.galleryCardLayout || 'square'}
                 className="grid w-[228px] grid-cols-3" itemClassName="w-full min-w-0 px-1.5 text-xs"
                 onChange={galleryCardLayout => commit({ galleryCardLayout })}

@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react'
-import { ArrowsClockwise, Eye, EyeSlash, MusicNotes, Stack } from '@phosphor-icons/react'
+import { useState } from 'react'
+import { ArrowsClockwise, Eye, EyeSlash } from '@phosphor-icons/react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { COLOR_BUCKETS, GALLERY_CARD_LAYOUTS, RATING_FILTERS, SORT_MODES, SPEC_FILTERS, SUBSCRIBED_SORT_DIRECTIONS } from '../appConfig.js'
 import useEscapeLayer from '../hooks/useEscapeLayer.js'
@@ -24,10 +24,6 @@ export default function FilterPopover({
 
   useEscapeLayer(Boolean(open), 20, onClose)
 
-  const specOptions = useMemo(
-    () => SPEC_FILTERS.map(o => (o.value === 'audio' ? { ...o, icon: <MusicNotes size={12} weight="bold" /> } : o.value === 'layered' ? { ...o, icon: <Stack size={12} weight="bold" /> } : o)),
-    [],
-  )
   const activeBucket = COLOR_BUCKETS.find(b => b.value === (hoveredBucket ?? colorFilter))
 
   return (
@@ -48,7 +44,6 @@ export default function FilterPopover({
               layoutId="filter-aspect-pill"
               ariaLabel="卡片比例"
               options={GALLERY_CARD_LAYOUTS}
-              aspectIcons
               value={galleryCardLayout}
               className="grid w-full grid-cols-3"
               itemClassName="w-full px-1.5 text-[11.5px]"
@@ -84,7 +79,7 @@ export default function FilterPopover({
           </section>
           <section className="filter-popover__section">
             <h3 className="filter-popover__title">规格与特性</h3>
-            <ArcChipGroup label="规格与特性" options={specOptions} value={specFilter} fallbackValue="all" columns={3} onValueChange={specNext => onUpdateFilters({ specFilter: specNext })} />
+            <ArcChipGroup label="规格与特性" options={SPEC_FILTERS} value={specFilter} fallbackValue="all" columns={3} onValueChange={specNext => onUpdateFilters({ specFilter: specNext })} />
           </section>
           <section className="filter-popover__section">
             <h3 className="filter-popover__title">内容分级</h3>
