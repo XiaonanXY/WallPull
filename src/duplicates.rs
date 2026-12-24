@@ -108,9 +108,9 @@ where
     }
 
     let mut clusters: HashMap<usize, Vec<&VisualFingerprint<'_>>> = HashMap::new();
-    for i in 0..valid.len() {
+    for (i, item) in valid.iter().enumerate() {
         let root = uf_find(&mut parent, i);
-        clusters.entry(root).or_default().push(&valid[i]);
+        clusters.entry(root).or_default().push(item);
     }
 
     let mut groups = Vec::new();
@@ -275,7 +275,7 @@ pub fn classify_color_bucket_from_image(img: &DynamicImage) -> String {
     let mut total_luma = 0.0f32;
     let mut chroma_pixels = 0.0f32;
 
-    for rgb in data.chunks_exact(3) {
+    for rgb in data.as_chunks::<3>().0 {
         let r = rgb[0] as f32 / 255.0;
         let g = rgb[1] as f32 / 255.0;
         let b = rgb[2] as f32 / 255.0;
@@ -541,6 +541,7 @@ mod tests {
             audio_paths: None,
             color_bucket: Some("purple".to_string()),
             visual_fingerprint: Some(fp.clone()),
+            subscribed_at: 0,
         };
 
         let items = vec![make_item("101", "3840 × 2160"), make_item("102", "1920 × 1080")];
@@ -563,13 +564,17 @@ mod tests {
                 has_audio: false,
                 has_preview: false,
                 has_scene_layers: false,
+                can_run_original: false,
                 asset_count: 1,
                 content_rating: "Everyone".to_string(),
                 tags: Vec::new(),
                 customizable_count: 0,
                 is_archived_offline: false,
+                is_vault_only: false,
+                is_we_local_project: false,
                 is_slimmable_mp4: false,
                 color_bucket: w.color_bucket.clone(),
+                subscribed_at: 0,
             })
         });
         assert_eq!(res.groups.len(), 1);
@@ -607,6 +612,7 @@ mod tests {
                 luma_range: 80,
                 exact_digest: None,
             }),
+            subscribed_at: 0,
         };
         // A (d=0), B (d=0x3F = 6 bits), C (d=0x3FC = bits 2..9: dist(B,C)=4<=8, dist(A,C)=8.. wait 0x3FF has 10 bits from A and 4 bits from B)
         let items = vec![
@@ -633,13 +639,17 @@ mod tests {
                 has_audio: false,
                 has_preview: false,
                 has_scene_layers: false,
+                can_run_original: false,
                 asset_count: 1,
                 content_rating: "Everyone".to_string(),
                 tags: Vec::new(),
                 customizable_count: 0,
                 is_archived_offline: false,
+                is_vault_only: false,
+                is_we_local_project: false,
                 is_slimmable_mp4: false,
                 color_bucket: w.color_bucket.clone(),
+                subscribed_at: 0,
             })
         });
         assert_eq!(res.groups.len(), 1);

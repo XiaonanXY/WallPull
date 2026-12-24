@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 const MAX_PLAYING_VIDEOS = 16
 const entries = new Map()
@@ -13,8 +13,18 @@ const observer = typeof IntersectionObserver === 'undefined'
         entry.visible = change.isIntersecting && change.intersectionRatio >= 0.15
         entry.ratio = change.intersectionRatio
       })
-      updatePlaybackBudget()
+      schedulePlaybackBudget()
     }, { threshold: [0, 0.15, 0.5, 0.9] })
+
+let budgetQueued = false
+function schedulePlaybackBudget() {
+  if (budgetQueued) return
+  budgetQueued = true
+  queueMicrotask(() => {
+    budgetQueued = false
+    updatePlaybackBudget()
+  })
+}
 
 function updatePlaybackBudget() {
   const allowed = new Set(
@@ -32,34 +42,18 @@ function updatePlaybackBudget() {
   })
 }
 
-export default function useVideoPlaybackBudget(surfaceRef, priority = 0, identity = '') {
-  const [allowed, setAllowed] = useState(() => Boolean(identity))
+export default function useVideoPlaybackBudget(surfaceRef, priority = 0, identity = '', waitForVisibility = false) {
+  const [allowed, setAllowed] = useState(() => Boolean(identity) && !waitForVisibility)
   const priorityRef = useRef(priority)
   priorityRef.current = priority
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     const element = surfaceRef.current
     if (!element || !identity) {
       setAllowed(false)
       return undefined
     }
-    const initiallyVisible = observer === null
-      ? true
-      : typeof element.getBoundingClientRect === 'function'
-        ? (() => {
-            const rect = element.getBoundingClientRect()
-            const vw = globalThis.innerWidth || 0
-            const vh = globalThis.innerHeight || 0
-            return (
-              rect.width > 0 &&
-              rect.height > 0 &&
-              rect.bottom > 0 &&
-              rect.right > 0 &&
-              (vh <= 0 || rect.top < vh) &&
-              (vw <= 0 || rect.left < vw)
-            )
-          })()
-        : false
+    const initiallyVisible = observer === null ? true : !waitForVisibility
     const entry = {
       order: sequence++,
       priority: priorityRef.current,
@@ -69,13 +63,21 @@ export default function useVideoPlaybackBudget(surfaceRef, priority = 0, identit
     }
     entries.set(element, entry)
     observer?.observe(element)
-    updatePlaybackBudget()
+    schedulePlaybackBudget()
     return () => {
       observer?.unobserve(element)
       entries.delete(element)
-      updatePlaybackBudget()
+      schedulePlaybackBudget()
     }
-  }, [identity, surfaceRef])
+  }, [identity, surfaceRef, waitForVisibility])
+
+  useEffect(() => {
+    const element = surfaceRef.current
+    const entry = element ? entries.get(element) : null
+    if (!entry || entry.priority === priority) return
+    entry.priority = priority
+    schedulePlaybackBudget()
+  }, [priority, surfaceRef])
 
   return allowed
 }

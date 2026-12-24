@@ -1,10 +1,21 @@
 use crate::actions::{
-    archive_wallpapers_offline, check_latest_release, clean_track_title, convert_toolbox_media,
-    export_wallpaper_audio, export_wallpapers, format_byte_size, get_migration_status,
-    is_archived_offline, migrate_workshop_with_junction, open_explorer_path, open_external_url,
-    open_steam_workshop_page, open_wallpaper_folder, pick_toolbox_media_files,
-    recycle_workshop_wallpapers, resolve_archive_directory, resolve_primary_workshop_root,
-    resolve_target_items, slim_workshop_videos, unpack_external_packages,
+    SceneRecordOptions, archive_wallpapers_offline, capture_scene_snapshot_png, clean_track_title,
+    collect_offline_and_local_project_roots, convert_toolbox_media, decode_base64_bytes,
+    export_scene_directory_to, export_wallpaper_audio, export_wallpapers, format_byte_size,
+    get_migration_status, get_safe_file_name, import_local_scene_directory,
+    import_local_wallpaper_bytes, import_local_wallpaper_file, is_archived_offline,
+    is_dir_inside_offline_vault, is_dir_inside_we_local_projects,
+    migrate_workshop_with_junction, open_explorer_path, open_external_url,
+    open_steam_workshop_page, open_wallpaper_folder, pick_local_wallpaper_files,
+    pick_save_mp4_path, pick_toolbox_media_files, record_scene_to_video,
+    recycle_workshop_wallpapers, recycle_zombie_directories, resolve_archive_directory,
+    resolve_primary_workshop_root, resolve_target_items, restore_scene_pkg_backup,
+    slim_workshop_videos, unpack_external_packages, upgrade_scene_pkg_in_place,
+};
+use crate::live_scene::LiveScenes;
+use crate::boss_key::{
+    BossKeyRuntime, BossKeyStatus, DesktopWallpaperSnapshot, execute_activate_default_wallpaper,
+    execute_restore_previous_wallpaper,
 };
 use crate::clipboard::{copy_media_to_clipboard, copy_text_to_clipboard};
 use crate::duplicates::analyze_duplicates;
@@ -33,10 +44,10 @@ use crate::scanner::{
 };
 use crate::scene_studio::{SceneStudioSession, has_inspectable_2d_scene, open_studio_session};
 use crate::settings::{
-    append_managed_roots, cache_root, calculate_cache_size_bytes, clear_media_cache,
-    get_gpu_adapters, imported_wallpapers_root, load_settings_from, locate_workshop_roots,
-    preferred_tools_dir, resolve_configured_workshop_roots, sanitize_settings, save_settings_to,
-    settings_file_path,
+    SettingsSaver, append_managed_roots, cache_root, calculate_cache_size_bytes, clear_media_cache,
+    default_cache_root, get_gpu_adapters, imported_wallpapers_root, load_settings_from,
+    locate_workshop_roots, preferred_tools_dir, resolve_configured_workshop_roots,
+    sanitize_settings, set_custom_cache_override, settings_file_path,
 };
 use crate::tray_actions::{next_random_seed, pick_random_wallpaper};
 use crate::we_bridge::{
@@ -52,6 +63,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, SystemTime};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     CoTaskMemPWSTR, CoreWebView2EnvironmentOptions,
@@ -63,7 +75,8 @@ use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, ShowWindow, WM_APP, WM_CLOSE,
+    IsWindowVisible, IsZoomed, PostMessageW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, ShowWindow, WM_APP, WM_CLOSE,
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
@@ -126,6 +139,10 @@ pub enum UiCommand {
         path: Option<String>,
     },
     PickedExportDir {
+        request_id: Option<String>,
+        path: Option<String>,
+    },
+    PickedCacheDir {
         request_id: Option<String>,
         path: Option<String>,
     },
@@ -194,6 +211,38 @@ pub enum UiCommand {
         title: String,
         sender_alias: String,
     },
+    LocalWallpapersImported {
+        request_id: Option<String>,
+        items: Vec<WallpaperItem>,
+        metas: HashMap<String, ItemPrecomputedMeta>,
+        emit_import_result: bool,
+    },
+    ZombiesCleaned {
+        request_id: Option<String>,
+        count: usize,
+        freed: i64,
+        cleaned_keys: HashSet<String>,
+    },
+    ApplyCloudUpdateRestart {
+        exe_path: PathBuf,
+    },
+    BossKeyCompleted {
+        request_id: Option<String>,
+        entering_boss_mode: bool,
+        hidden_window: bool,
+        from_hotkey: bool,
+        result: Result<Option<Box<DesktopWallpaperSnapshot>>, String>,
+    },
+    SceneLiveChanged(u64),
+    SceneInPlaceUpdated {
+        request_id: Option<String>,
+        wallpaper_id: String,
+        items: Vec<WallpaperItem>,
+        metas: HashMap<String, ItemPrecomputedMeta>,
+        message: String,
+        apply_desktop: bool,
+        restored: bool,
+    },
     SelfTestTimeout,
     ExitExplicit,
 }
@@ -207,6 +256,8 @@ struct BridgeEnvelope<T: Serialize> {
     request_id: Option<String>,
     payload: T,
 }
+
+type StudioFrameSlot = Arc<Mutex<Option<(u64, Arc<Vec<u8>>)>>>;
 
 pub struct AppController {
     pub hwnd: HWND,
@@ -234,13 +285,23 @@ pub struct AppController {
     pub export_busy: Arc<AtomicBool>,
     pub toolbox_busy: Arc<AtomicBool>,
     pub toolbox_cancel: Arc<AtomicBool>,
+    pub update_busy: Arc<AtomicBool>,
+    pub update_cancel: Arc<AtomicBool>,
+    pub upscaler_dl_busy: Arc<AtomicBool>,
+    pub upscaler_dl_cancel: Arc<AtomicBool>,
+    pub ffmpeg_dl_busy: Arc<AtomicBool>,
+    pub ffmpeg_dl_cancel: Arc<AtomicBool>,
     pub active_scan_req: Option<String>,
     pub studio_session: Option<(String, Arc<SceneStudioSession>, Option<String>)>,
     pub studio_gen: Arc<AtomicU64>,
-    pub studio_preview_bytes: Arc<Mutex<Option<(u64, Arc<Vec<u8>>)>>>,
-    pub studio_baseline_bytes: Arc<Mutex<Option<(u64, Arc<Vec<u8>>)>>>,
+    pub studio_preview_bytes: StudioFrameSlot,
+    pub studio_baseline_bytes: StudioFrameSlot,
+    pub live_scenes: LiveScenes,
     pub localsend: Arc<LocalSendHub>,
+    pub settings_saver: SettingsSaver,
     pub last_random_desktop_id: Option<String>,
+    pub last_applied_desktop: Option<(WallpaperItem, Option<usize>, SystemTime)>,
+    pub boss_key: BossKeyRuntime,
     pub exiting_explicitly: bool,
     pub self_test: bool,
 }
@@ -250,12 +311,17 @@ impl AppController {
         let (tx, rx) = mpsc::channel();
         let settings = load_settings_from(&settings_file_path());
         set_custom_ffmpeg_override(settings.custom_ffmpeg_path.as_deref());
+        set_custom_cache_override(settings.custom_cache_directory.as_deref());
+        let settings_saver = SettingsSaver::new(settings_file_path(), None);
         let active_hw_accel = if settings.hardware_acceleration_mode == "cpu" {
             "cpu".to_string()
         } else {
             "gpu".to_string()
         };
         let gpu_adapters = get_gpu_adapters();
+        if !self_test {
+            crate::settings::sync_windows_gpu_preference(active_hw_accel != "cpu");
+        }
         let detected_roots = locate_workshop_roots(None);
 
         let watcher_roots = Arc::new(Mutex::new(Vec::new()));
@@ -345,7 +411,7 @@ impl AppController {
             );
         }
 
-        let app = Box::new(Self {
+        let mut app = Box::new(Self {
             hwnd,
             environment: None,
             controller: None,
@@ -371,18 +437,172 @@ impl AppController {
             export_busy: Arc::new(AtomicBool::new(false)),
             toolbox_busy: Arc::new(AtomicBool::new(false)),
             toolbox_cancel: Arc::new(AtomicBool::new(false)),
+            update_busy: Arc::new(AtomicBool::new(false)),
+            update_cancel: Arc::new(AtomicBool::new(false)),
+            upscaler_dl_busy: Arc::new(AtomicBool::new(false)),
+            upscaler_dl_cancel: Arc::new(AtomicBool::new(false)),
+            ffmpeg_dl_busy: Arc::new(AtomicBool::new(false)),
+            ffmpeg_dl_cancel: Arc::new(AtomicBool::new(false)),
             active_scan_req: None,
             studio_session: None,
             studio_gen: Arc::new(AtomicU64::new(0)),
             studio_preview_bytes: Arc::new(Mutex::new(None)),
             studio_baseline_bytes: Arc::new(Mutex::new(None)),
+            live_scenes: LiveScenes::default(),
             localsend,
+            settings_saver,
             last_random_desktop_id: None,
+            last_applied_desktop: None,
+            boss_key: BossKeyRuntime::load_persisted(self_test),
             exiting_explicitly: false,
             self_test,
         });
         app.sync_watcher_roots();
+        let _ = app.sync_boss_key_hotkey();
         app
+    }
+
+    pub fn is_boss_mode_active(&self) -> bool {
+        self.boss_key.active
+    }
+
+    pub fn sync_boss_key_hotkey(&mut self) -> BossKeyStatus {
+        self.boss_key.sync_registration(
+            self.hwnd,
+            self.self_test,
+            self.settings.boss_key_enabled,
+            &self.settings.boss_key_shortcut,
+        )
+    }
+
+    pub fn set_window_hidden_to_tray(&mut self, hidden: bool) {
+        if hidden {
+            self.live_scenes.clear();
+            self.post_json("window.visibility", json!({ "hidden": true }), None);
+            if let Some(ctrl) = &self.controller {
+                unsafe {
+                    let _ = ctrl.SetIsVisible(false);
+                }
+            }
+            if let Some(wv) = &self.webview
+                && let Ok(wv19) = wv.cast::<ICoreWebView2_19>()
+            {
+                unsafe {
+                    let _ = wv19
+                        .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+                }
+            }
+        } else {
+            if let Some(wv) = &self.webview
+                && let Ok(wv19) = wv.cast::<ICoreWebView2_19>()
+            {
+                unsafe {
+                    let _ = wv19
+                        .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+                }
+            }
+            if let Some(ctrl) = &self.controller {
+                unsafe {
+                    let _ = ctrl.SetIsVisible(true);
+                }
+            }
+            self.post_json("window.visibility", json!({ "hidden": false }), None);
+        }
+    }
+
+    fn clear_boss_key_on_manual_desktop(&mut self) {
+        if self.boss_key.active {
+            self.boss_key.clear_active_mode(self.self_test);
+            let st = self
+                .boss_key
+                .status_snapshot(self.settings.boss_key_enabled, &self.settings.boss_key_shortcut);
+            self.post_json(
+                "boss-key.status",
+                serde_json::to_value(st).unwrap_or_default(),
+                None,
+            );
+        }
+    }
+
+    fn note_manual_desktop_applied(&mut self, item: WallpaperItem, asset_index: Option<usize>) {
+        self.last_applied_desktop = Some((item, asset_index, SystemTime::now()));
+        self.clear_boss_key_on_manual_desktop();
+    }
+
+    pub fn trigger_boss_key(&mut self, from_hotkey: bool, request_id: Option<String>) {
+        if self
+            .boss_key
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let entering = !self.boss_key.active;
+        if !entering
+            && !self
+                .boss_key
+                .snapshot
+                .as_ref()
+                .is_some_and(DesktopWallpaperSnapshot::is_restorable)
+        {
+            self.boss_key.clear_active_mode(self.self_test);
+            self.boss_key.busy.store(false, Ordering::SeqCst);
+            let mut val = serde_json::to_value(self.boss_key.status_snapshot(
+                self.settings.boss_key_enabled,
+                &self.settings.boss_key_shortcut,
+            ))
+            .unwrap_or_default();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("justRestored".into(), json!(true));
+                obj.insert("silent".into(), json!(from_hotkey));
+                obj.insert("message".into(), json!("已退出老板键默认壁纸模式"));
+            }
+            self.post_json("boss-key.status", val, request_id.as_deref());
+            return;
+        }
+
+        let mut hidden_window = false;
+        if entering {
+            self.post_json("boss-key.pause-media", json!({}), None);
+            if from_hotkey
+                && self.settings.boss_key_hide_window
+                && !self.self_test
+                && unsafe { IsWindowVisible(self.hwnd).as_bool() }
+            {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.set_window_hidden_to_tray(true);
+                hidden_window = true;
+            }
+        }
+
+        let tx = self.tx.clone();
+        let hwnd = self.hwnd.0 as isize;
+        let snap_clone = self.boss_key.snapshot.clone();
+        let last_applied = self.last_applied_desktop.clone();
+        std::thread::spawn(move || {
+            let result = if entering {
+                execute_activate_default_wallpaper(snap_clone, last_applied)
+                    .map(|s| Some(Box::new(s)))
+            } else if let Some(ref snap) = snap_clone {
+                execute_restore_previous_wallpaper(snap).map(|_| None)
+            } else {
+                Ok(None)
+            };
+            send_ui(
+                &tx,
+                hwnd,
+                UiCommand::BossKeyCompleted {
+                    request_id,
+                    entering_boss_mode: entering,
+                    hidden_window,
+                    from_hotkey,
+                    result,
+                },
+            );
+        });
     }
 
     pub fn apply_random_desktop_from_tray(&mut self, favorites_only: bool) {
@@ -404,7 +624,13 @@ impl AppController {
             return;
         };
         self.last_random_desktop_id = Some(picked.id.clone());
-        let title = picked.title.clone();
+        self.note_manual_desktop_applied(picked.clone(), None);
+        let title = self
+            .settings
+            .custom_titles
+            .get(&picked.id)
+            .cloned()
+            .unwrap_or_else(|| picked.title.clone());
         let tx = self.tx.clone();
         let hwnd = self.hwnd.0 as isize;
         std::thread::spawn(move || {
@@ -421,6 +647,36 @@ impl AppController {
         });
     }
 
+    pub fn reap_live_scenes(&mut self) {
+        self.live_scenes.reap();
+    }
+
+    fn publish_live_scene(&mut self, key: u64) {
+        if let Some((id, poster)) = self.live_scenes.take_saved_poster(key) {
+            if let Some(w) = self.wallpapers.get(&id)
+                && let Some(m) = self
+                    .precomputed_meta
+                    .get_mut(&w.workshop_directory.to_ascii_lowercase())
+            {
+                m.live_poster_path = Some(poster.clone());
+            }
+            if let Some(preview_url) = self.try_build_media_url(&poster) {
+                self.post_json(
+                    "wallpapers.preview-updated",
+                    json!({ "id": id, "previewUrl": preview_url }),
+                    None,
+                );
+            }
+        }
+        for reply in self.live_scenes.replies(key) {
+            self.post_json(
+                "wallpapers.scene-live.result",
+                reply.payload,
+                reply.request_id.as_deref(),
+            );
+        }
+    }
+
     pub fn open_export_directory(&self) {
         let dir = PathBuf::from(&self.settings.export_directory);
         let _ = fs::create_dir_all(&dir);
@@ -431,13 +687,17 @@ impl AppController {
         self.scan_cancel.store(true, Ordering::SeqCst);
         self.export_cancel.store(true, Ordering::SeqCst);
         self.toolbox_cancel.store(true, Ordering::SeqCst);
+        self.update_cancel.store(true, Ordering::SeqCst);
+        self.upscaler_dl_cancel.store(true, Ordering::SeqCst);
         self.watcher_stop.store(true, Ordering::SeqCst);
+        self.live_scenes.shutdown();
+        self.boss_key.unregister(self.hwnd);
         self.localsend.stop();
-        if let Ok(guard) = self.watcher_cancel.lock() {
-            if let Some(c) = guard.as_ref() {
+        self.settings_saver.flush();
+        if let Ok(guard) = self.watcher_cancel.lock()
+            && let Some(c) = guard.as_ref() {
                 c.store(true, Ordering::SeqCst);
             }
-        }
     }
 
     pub fn notify_ui(&self, cmd: UiCommand) {
@@ -457,8 +717,8 @@ impl AppController {
                 size_of::<BOOL>() as u32,
             );
         }
-        if let Some(ctrl) = &self.controller {
-            if let Ok(ctrl2) = ctrl.cast::<ICoreWebView2Controller2>() {
+        if let Some(ctrl) = &self.controller
+            && let Ok(ctrl2) = ctrl.cast::<ICoreWebView2Controller2>() {
                 let color = if is_dark {
                     COREWEBVIEW2_COLOR {
                         A: 255,
@@ -478,7 +738,6 @@ impl AppController {
                     let _ = ctrl2.SetDefaultBackgroundColor(color);
                 }
             }
-        }
     }
 
     pub fn resize_webview(&self) {
@@ -531,11 +790,19 @@ impl AppController {
         let user_data_dir = wv_root.join(folder_name);
         let _ = fs::create_dir_all(&user_data_dir);
 
-        let browser_args = if self.active_hw_accel == "cpu" {
-            "--disable-gpu --disable-gpu-compositing --disable-gpu-vsync"
+        let browser_args_owned = if self.active_hw_accel == "cpu" {
+            "--disable-gpu --disable-gpu-compositing --disable-gpu-vsync".to_string()
         } else {
-            "--force_high_performance_gpu --enable-gpu-rasterization --ignore-gpu-blocklist"
+            // Bind WebView2 to the best physical discrete GPU via DXGI AdapterLuid
+            // while keeping v1.0.5's lean compositor flags (no --force-high-performance-gpu,
+            // no zero-copy/CanvasOopRasterization cross-adapter stalls, and no disabled occlusion throttling).
+            let luid_arg = crate::upscaler::select_best_gpu_adapter()
+                .1
+                .map(|(hi, lo)| format!(" --use-adapter-luid={hi},{lo}"))
+                .unwrap_or_default();
+            format!("--enable-gpu-rasterization{luid_arg} --ignore-gpu-blocklist")
         };
+        let browser_args = browser_args_owned.as_str();
 
         let env = create_wv_environment(&user_data_dir, browser_args).or_else(|_| {
             let fallback_dir = wv_root.join(format!("session-{}", std::process::id()));
@@ -548,7 +815,7 @@ impl AppController {
 
         unsafe {
             if let Ok(c4) = ctrl.cast::<ICoreWebView2Controller4>() {
-                let _ = c4.SetAllowExternalDrop(false);
+                let _ = c4.SetAllowExternalDrop(true);
             }
             if let Ok(settings) = webview.Settings() {
                 let _ = settings.SetAreDefaultContextMenusEnabled(false);
@@ -589,13 +856,19 @@ impl AppController {
 
         let studio_mem = self.studio_preview_bytes.clone();
         let studio_base = self.studio_baseline_bytes.clone();
+        let live_frames = self.live_scenes.frames.clone();
         let env_for_mem = env.clone();
         let mut wrr_token = 0i64;
         unsafe {
-            let _ = webview.AddWebResourceRequestedFilter(
+            for pat in [
                 w!("https://studio-mem.wallpapervault/*"),
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-            );
+                w!("https://live-scene.wallpapervault/*"),
+            ] {
+                let _ = webview.AddWebResourceRequestedFilter(
+                    pat,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                );
+            }
             let _ = webview.add_WebResourceRequested(
                 &WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
                     let Some(args) = args else {
@@ -609,6 +882,9 @@ impl AppController {
                         return Ok(());
                     }
                     let uri = CoTaskMemPWSTR::from(uri_pw).to_string();
+                    if live_frames.respond(&uri, &env_for_mem, &args) {
+                        return Ok(());
+                    }
                     if !uri.starts_with("https://studio-mem.wallpapervault/") {
                         return Ok(());
                     }
@@ -624,8 +900,8 @@ impl AppController {
                     let Some(bytes) = bytes_opt else {
                         return Ok(());
                     };
-                    if let Some(stream) = SHCreateMemStream(Some(bytes.as_slice())) {
-                        if let Ok(resp) = env_for_mem.CreateWebResourceResponse(
+                    if let Some(stream) = SHCreateMemStream(Some(bytes.as_slice()))
+                        && let Ok(resp) = env_for_mem.CreateWebResourceResponse(
                             &stream,
                             200,
                             w!("OK"),
@@ -633,7 +909,6 @@ impl AppController {
                         ) {
                             let _ = args.SetResponse(Some(&resp));
                         }
-                    }
                     Ok(())
                 })),
                 &mut wrr_token,
@@ -1024,7 +1299,7 @@ impl AppController {
                             .collect();
                         if next_favs.len() != self.settings.favorite_ids.len() {
                             self.settings.favorite_ids = next_favs;
-                            let _ = save_settings_to(&settings_file_path(), &self.settings);
+                            self.settings_saver.enqueue(self.settings.clone());
                         }
                     }
 
@@ -1073,6 +1348,11 @@ impl AppController {
                     );
                     self.spawn_cache_size_refresh();
                     self.post_json(
+                        "upscaler.status",
+                        serde_json::to_value(crate::upscaler::get_upscaler_status()).unwrap_or_default(),
+                        None,
+                    );
+                    self.post_json(
                         "wallpapers.action.result",
                         json!({ "message": summary, "recycled": recycled_count }),
                         request_id.as_deref(),
@@ -1082,7 +1362,8 @@ impl AppController {
                     if let Some(p) = path {
                         self.clear_dynamic_media_hosts();
                         self.settings.workshop_root = Some(p);
-                        let _ = save_settings_to(&settings_file_path(), &self.settings);
+                        self.settings_saver.enqueue(self.settings.clone());
+                        self.map_initial_media_roots();
                         self.sync_watcher_roots();
                         self.post_json("settings.value", &self.settings, request_id.as_deref());
                     }
@@ -1090,13 +1371,20 @@ impl AppController {
                 UiCommand::PickedExportDir { request_id, path } => {
                     if let Some(p) = path {
                         self.settings.export_directory = p;
-                        let _ = save_settings_to(&settings_file_path(), &self.settings);
+                        self.settings_saver.enqueue(self.settings.clone());
+                        self.map_initial_media_roots();
+                        self.sync_watcher_roots();
                         self.localsend.update_config(
                             self.settings.localsend_enabled,
                             &self.settings.localsend_alias,
                             &self.settings.export_directory,
                         );
                         self.post_json("settings.value", &self.settings, request_id.as_deref());
+                    }
+                }
+                UiCommand::PickedCacheDir { request_id, path } => {
+                    if let Some(p) = path {
+                        self.apply_custom_cache_dir(Some(p), request_id.as_deref());
                     }
                 }
                 UiCommand::PickedFfmpegPath { request_id, path } => {
@@ -1106,7 +1394,7 @@ impl AppController {
                             self.settings.custom_ffmpeg_path = Some(p);
                             self.settings = sanitize_settings(self.settings.clone());
                             set_custom_ffmpeg_override(self.settings.custom_ffmpeg_path.as_deref());
-                            let _ = save_settings_to(&settings_file_path(), &self.settings);
+                            self.settings_saver.enqueue(self.settings.clone());
                             let status = detect_ffmpeg_status(self.settings.custom_ffmpeg_path.as_deref());
                             self.post_json("settings.value", &self.settings, request_id.as_deref());
                             self.post_json("ffmpeg.status", &status, request_id.as_deref());
@@ -1341,15 +1629,13 @@ impl AppController {
                     detected,
                 } => {
                     self.detected_roots = detected.clone();
-                    for (i, root_path) in detected.iter().enumerate() {
-                        self.map_media_root(&format!("workshop-{i}.wallpapervault"), root_path);
-                    }
                     if let Some(first) = detected.first() {
                         self.settings.workshop_root = Some(first.clone());
-                        let _ = save_settings_to(&settings_file_path(), &self.settings);
+                        self.settings_saver.enqueue(self.settings.clone());
                         self.sync_watcher_roots();
                         self.post_json("settings.value", &self.settings, request_id.as_deref());
                     }
+                    self.map_initial_media_roots();
                     self.post_json(
                         "app.state",
                         json!({
@@ -1397,8 +1683,281 @@ impl AppController {
                 },
                 UiCommand::LanTrustUpdated(trusted) => {
                     self.settings.localsend_trusted_peers = trusted;
-                    let _ = save_settings_to(&settings_file_path(), &self.settings);
+                    self.settings_saver.enqueue(self.settings.clone());
                     self.post_json("localsend.status", self.localsend.status_snapshot(), None);
+                }
+                UiCommand::LocalWallpapersImported {
+                    request_id,
+                    items,
+                    metas,
+                    emit_import_result,
+                } => {
+                    let imported_root = clean_path_str(&imported_wallpapers_root());
+                    self.map_media_root("imported-vault.wallpapervault", &imported_root);
+                    self.precomputed_meta.extend(metas);
+                    let mut payloads = Vec::with_capacity(items.len());
+                    for item in &items {
+                        if let Some(p) = self.build_payload_item(item) {
+                            self.wallpapers.insert(item.id.clone(), item.clone());
+                            payloads.push(p);
+                        }
+                    }
+                    if !payloads.is_empty() {
+                        self.sync_watcher_roots();
+                        self.update_localsend_catalog();
+                        self.post_json(
+                            "wallpapers.item",
+                            json!({ "items": payloads, "prepend": true }),
+                            None,
+                        );
+                    }
+                    if emit_import_result {
+                        self.post_json(
+                            "wallpapers.import-local.result",
+                            json!({
+                                "items": payloads,
+                                "count": payloads.len(),
+                            }),
+                            request_id.as_deref(),
+                        );
+                    }
+                }
+                UiCommand::SceneInPlaceUpdated {
+                    request_id,
+                    wallpaper_id,
+                    items,
+                    metas,
+                    message,
+                    apply_desktop,
+                    restored,
+                } => {
+                    self.live_scenes.invalidate(&wallpaper_id);
+                    self.localsend.clear_runtime_caches();
+                    if self.studio_session.as_ref().is_some_and(|(cid, _, _)| {
+                        cid == &wallpaper_id || items.iter().any(|it| it.id == *cid)
+                    }) {
+                        self.close_studio_internal();
+                    }
+                    self.map_initial_media_roots();
+                    let mut removed_ids: Vec<String> = Vec::new();
+                    let mut invalidated_ids: Vec<String> = vec![wallpaper_id.clone()];
+                    if let Some(first_new) = items.first() {
+                        if first_new.id != wallpaper_id && self.wallpapers.remove(&wallpaper_id).is_some() {
+                            self.precomputed_meta.remove(&wallpaper_id);
+                            removed_ids.push(wallpaper_id.clone());
+                        }
+                        if !invalidated_ids.contains(&first_new.id) {
+                            invalidated_ids.push(first_new.id.clone());
+                        }
+                        self.precomputed_meta.extend(metas);
+                        let mut payloads = Vec::with_capacity(items.len());
+                        for item in &items {
+                            if let Some(p) = self.build_payload_item(item) {
+                                self.wallpapers.insert(item.id.clone(), item.clone());
+                                payloads.push(p);
+                            }
+                        }
+                        self.update_localsend_catalog();
+                        let mut ordered_items: Vec<&WallpaperItem> = self.wallpapers.values().collect();
+                        ordered_items.sort_by(|a, b| {
+                            a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.id.cmp(&b.id))
+                        });
+                        let ordered_ids: Vec<String> = ordered_items.into_iter().map(|w| w.id.clone()).collect();
+                        self.post_json(
+                            "wallpapers.sync",
+                            json!({
+                                "upserted": payloads,
+                                "removedIds": removed_ids,
+                                "orderedIds": ordered_ids,
+                                "addedCount": 0,
+                                "removedCount": 0,
+                            }),
+                            None,
+                        );
+                    }
+                    self.post_json("wallpapers.scene-live.invalidate", json!({ "ids": invalidated_ids }), None);
+                    self.post_json(
+                        "upscaler.status",
+                        serde_json::to_value(crate::upscaler::get_upscaler_status()).unwrap_or_default(),
+                        None,
+                    );
+                    let in_place = !restored;
+                    if apply_desktop {
+                        if let Some(scene_item) = items.first().cloned() {
+                            self.note_manual_desktop_applied(scene_item.clone(), None);
+                            let tx = self.tx.clone();
+                            let hwnd = self.hwnd.0 as isize;
+                            let msg = message.clone();
+                            let rq = request_id.clone();
+                            std::thread::spawn(move || match apply_wallpaper_item(&scene_item, None) {
+                                Ok(_) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                                    msg_type: "wallpapers.action.result".into(),
+                                    payload: json!({ "message": msg, "inPlaceScene": in_place, "restoredScene": restored }),
+                                    request_id: rq,
+                                }),
+                                Err(e) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                                    msg_type: "error".into(),
+                                    payload: json!({ "message": e }),
+                                    request_id: rq,
+                                }),
+                            });
+                        } else {
+                            self.post_json("wallpapers.action.result", json!({ "message": message, "inPlaceScene": in_place, "restoredScene": restored }), request_id.as_deref());
+                        }
+                    } else {
+                        self.post_json("wallpapers.action.result", json!({ "message": message, "inPlaceScene": in_place, "restoredScene": restored }), request_id.as_deref());
+                    }
+                }
+                UiCommand::ZombiesCleaned {
+                    request_id,
+                    count,
+                    freed,
+                    cleaned_keys,
+                } => {
+                    if !cleaned_keys.is_empty() {
+                        let deleted_ids: HashSet<String> = self
+                            .wallpapers
+                            .values()
+                            .filter(|w| {
+                                let k = crate::models::canonical_path_key(&w.workshop_directory);
+                                cleaned_keys.contains(&k)
+                            })
+                            .map(|w| w.id.clone())
+                            .collect();
+                        if !deleted_ids.is_empty() {
+                            self.wallpapers.retain(|id, _| !deleted_ids.contains(id));
+                            for k in &cleaned_keys {
+                                self.precomputed_meta.remove(k);
+                            }
+                            let remaining: Vec<WallpaperItem> =
+                                self.wallpapers.values().cloned().collect();
+                            let mut payloads = Vec::with_capacity(remaining.len());
+                            let (mut img_cnt, mut vid_cnt) = (0usize, 0usize);
+                            for item in &remaining {
+                                if let Some(p) = self.build_payload_item(item) {
+                                    if item.item_type == "video" {
+                                        vid_cnt += 1;
+                                    } else {
+                                        img_cnt += 1;
+                                    }
+                                    payloads.push(p);
+                                }
+                            }
+                            let disk_bytes = calculate_distinct_workshop_bytes(&remaining);
+                            self.update_localsend_catalog();
+                            self.post_json(
+                                "wallpapers.deleted",
+                                json!({
+                                    "deletedIds": deleted_ids.into_iter().collect::<Vec<_>>(),
+                                    "items": payloads,
+                                    "status": format!(
+                                        "解析完成 · {img_cnt} 张图片，{vid_cnt} 个视频 · 共占 {}",
+                                        format_byte_size(disk_bytes)
+                                    ),
+                                    "detectedWorkshopRoots": self.detected_roots,
+                                    "settings": self.settings,
+                                }),
+                                None,
+                            );
+                        }
+                    }
+                    let roots = self.all_workshop_roots();
+                    let items: Vec<WallpaperItem> = self.wallpapers.values().cloned().collect();
+                    let export_dir = self.settings.export_directory.clone();
+                    let tx = self.tx.clone();
+                    let hwnd = self.hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let report = crate::scanner::inspect_workshop_health(
+                            &roots,
+                            &items,
+                            &export_dir,
+                            false,
+                        );
+                        send_ui(
+                            &tx,
+                            hwnd,
+                            UiCommand::PostJson {
+                                msg_type: "wallpapers.health.result".into(),
+                                payload: serde_json::to_value(report).unwrap_or_default(),
+                                request_id: None,
+                            },
+                        );
+                        send_ui(
+                            &tx,
+                            hwnd,
+                            UiCommand::PostJson {
+                                msg_type: "app.toast".into(),
+                                payload: json!({
+                                    "message": format!(
+                                        "已清理 {count} 个 Steam 退订残留目录，释放 {}",
+                                        format_byte_size(freed)
+                                    ),
+                                }),
+                                request_id,
+                            },
+                        );
+                    });
+                }
+                UiCommand::ApplyCloudUpdateRestart { exe_path } => {
+                    crate::window::release_single_instance_mutex();
+                    self.shutdown_background_tasks();
+                    let _ = std::process::Command::new(&exe_path).spawn();
+                    self.exiting_explicitly = true;
+                    unsafe {
+                        let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                UiCommand::BossKeyCompleted {
+                    request_id,
+                    entering_boss_mode,
+                    hidden_window,
+                    from_hotkey,
+                    result,
+                } => {
+                    self.boss_key.busy.store(false, Ordering::SeqCst);
+                    match result {
+                        Ok(snap_opt) => {
+                            if entering_boss_mode {
+                                self.boss_key.active = true;
+                                self.boss_key.snapshot = snap_opt.map(|b| *b);
+                                self.boss_key.persist_state(self.self_test);
+                            } else {
+                                self.boss_key.clear_active_mode(self.self_test);
+                            }
+                            let mut val = serde_json::to_value(self.boss_key.status_snapshot(
+                                self.settings.boss_key_enabled,
+                                &self.settings.boss_key_shortcut,
+                            ))
+                            .unwrap_or_default();
+                            if let Some(obj) = val.as_object_mut() {
+                                if entering_boss_mode {
+                                    obj.insert("justActivated".into(), json!(true));
+                                    obj.insert("hiddenWindow".into(), json!(hidden_window));
+                                    obj.insert(
+                                        "message".into(),
+                                        json!("已切换为 Windows 默认壁纸（再次触发可恢复原壁纸）"),
+                                    );
+                                } else {
+                                    obj.insert("justRestored".into(), json!(true));
+                                    obj.insert("silent".into(), json!(from_hotkey));
+                                    obj.insert("message".into(), json!("已恢复之前的桌面壁纸"));
+                                }
+                            }
+                            self.post_json("boss-key.status", val, request_id.as_deref());
+                        }
+                        Err(msg) => {
+                            if hidden_window && !self.self_test {
+                                unsafe {
+                                    let _ = ShowWindow(self.hwnd, SW_SHOW);
+                                }
+                                self.set_window_hidden_to_tray(false);
+                            }
+                            self.post_json("error", json!({ "message": msg }), request_id.as_deref());
+                        }
+                    }
+                }
+                UiCommand::SceneLiveChanged(key) => {
+                    self.publish_live_scene(key);
                 }
                 UiCommand::SelfTestTimeout => {
                     if self.self_test {
@@ -1461,7 +2020,10 @@ impl AppController {
                     return Ok(());
                 }
                 let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
-                let ffmpeg_status = detect_ffmpeg_status(self.settings.custom_ffmpeg_path.as_deref());
+                let boss_status = self.boss_key.status_snapshot(
+                    self.settings.boss_key_enabled,
+                    &self.settings.boss_key_shortcut,
+                );
                 self.post_json(
                     "app.state",
                     json!({
@@ -1472,12 +2034,52 @@ impl AppController {
                         "gpuAdapters": self.gpu_adapters,
                         "activeHardwareAccelerationMode": self.active_hw_accel,
                         "cacheSizeBytes": 0,
+                        "defaultCacheDirectory": clean_path_str(&default_cache_root()),
+                        "activeCacheDirectory": clean_path_str(&cache_root()),
                         "maximized": maximized,
                         "appVersion": env!("CARGO_PKG_VERSION"),
-                        "ffmpegStatus": ffmpeg_status,
+                        "ffmpegStatus": Value::Null,
+                        "bossKeyStatus": boss_status,
                     }),
                     req_id.as_deref(),
                 );
+                // Probe FFmpeg off the UI thread so sleeping/offline drives in PATH never stall startup.
+                let (ff_tx, ff_hwnd, custom_ff) = (
+                    self.tx.clone(),
+                    self.hwnd.0 as isize,
+                    self.settings.custom_ffmpeg_path.clone(),
+                );
+                std::thread::spawn(move || {
+                    let st = detect_ffmpeg_status(custom_ff.as_deref());
+                    send_ui(
+                        &ff_tx,
+                        ff_hwnd,
+                        UiCommand::PostJson {
+                            msg_type: "ffmpeg.status".into(),
+                            payload: serde_json::to_value(st).unwrap_or_default(),
+                            request_id: None,
+                        },
+                    );
+                });
+                // Non-intrusive background GitHub release check (notifies only when a newer version exists).
+                let (upd_tx, upd_hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(4));
+                    if let Ok(info) =
+                        crate::updater::fetch_latest_release(env!("CARGO_PKG_VERSION"))
+                        && info.has_update
+                    {
+                        send_ui(
+                            &upd_tx,
+                            upd_hwnd,
+                            UiCommand::PostJson {
+                                msg_type: "app.update.info".into(),
+                                payload: json!({ "info": info, "silent": true }),
+                                request_id: None,
+                            },
+                        );
+                    }
+                });
                 self.spawn_cache_size_refresh();
                 self.focus_webview();
                 Ok(())
@@ -1505,15 +2107,34 @@ impl AppController {
                 }
                 Ok(())
             }
+            "boss-key.trigger.request" => {
+                self.trigger_boss_key(false, req_id);
+                Ok(())
+            }
+            "boss-key.suspend.request" => {
+                let suspended = payload
+                    .and_then(|p| p.get("suspended"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let st = self.boss_key.set_suspended(
+                    self.hwnd,
+                    self.self_test,
+                    suspended,
+                    self.settings.boss_key_enabled,
+                    &self.settings.boss_key_shortcut,
+                );
+                self.post_json(
+                    "boss-key.status",
+                    serde_json::to_value(st).unwrap_or_default(),
+                    req_id.as_deref(),
+                );
+                Ok(())
+            }
             "app.restart.request" => {
-                crate::window::release_single_instance_mutex();
-                self.shutdown_background_tasks();
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).spawn();
-                }
-                self.exiting_explicitly = true;
-                unsafe {
-                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                if let Ok(exe_path) = std::env::current_exe() {
+                    self.notify_ui(UiCommand::ApplyCloudUpdateRestart { exe_path });
+                } else {
+                    self.notify_ui(UiCommand::ExitExplicit);
                 }
                 Ok(())
             }
@@ -1526,6 +2147,887 @@ impl AppController {
                     .and_then(|f| f.as_bool())
                     .unwrap_or(false);
                 self.start_scan(req_id.clone(), force);
+                Ok(())
+            }
+            "wallpapers.scene-live.open.request" => {
+                let p = payload.ok_or("缺少场景预览请求。")?;
+                let id = read_id(Some(p)).ok_or("缺少壁纸标识。")?;
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd.0 as isize;
+                let started = if self.self_test {
+                    Err("自检模式无法播放场景。".into())
+                } else {
+                    self.find_wallpaper(Some(&id)).and_then(|item| {
+                        self.live_scenes.open(item, p, req_id.clone(), move |k| {
+                            send_ui(&tx, hwnd, UiCommand::SceneLiveChanged(k));
+                        })
+                    })
+                };
+                match started {
+                    Ok(k) => self.publish_live_scene(k),
+                    Err(e) => self.post_json(
+                        "wallpapers.scene-live.result",
+                        json!({ "id": id, "lease": p["lease"], "status": "error", "message": e }),
+                        req_id.as_deref(),
+                    ),
+                }
+                Ok(())
+            }
+            "wallpapers.scene-live.resize.request" => {
+                self.live_scenes.resize(payload.ok_or("缺少场景预览尺寸。")?)
+            }
+            "wallpapers.scene-live.pointer.request" => {
+                self.live_scenes.pointer(payload.ok_or("缺少场景预览指针位置。")?)
+            }
+            "wallpapers.scene-live.close.request" => {
+                self.live_scenes.close(payload.ok_or("缺少场景预览标识。")?)
+            }
+            "wallpapers.scene.record-video" => {
+                let id = payload
+                    .and_then(|p| p.get("id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "缺少壁纸 ID。".to_string())?;
+                let item = self
+                    .wallpapers
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| "找不到该 2D 场景壁纸。".to_string())?;
+                if !crate::live_scene::is_runnable_scene_project(&item) {
+                    return Err("该壁纸不是可实时渲染的 2D 动态场景，无法录制动态视频。".to_string());
+                }
+                let destination = payload
+                    .and_then(|p| p.get("destination"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("save-as")
+                    .to_string();
+                let peer_for_ipad = if destination == "send-ipad" {
+                    let fp = payload.and_then(|p| p.get("peerFingerprint")).and_then(|v| v.as_str());
+                    let Some(peer) = self.localsend.find_peer(fp) else {
+                        self.localsend.refresh_discovery();
+                        return Err("未在局域网发现已打开的 WallPull iPad 设备，请先打开 iPad 端或改选导出到本机。".to_string());
+                    };
+                    Some(peer)
+                } else {
+                    None
+                };
+                if self
+                    .toolbox_busy
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return Err("当前有其他后台批处理任务正在进行中，请稍候。".to_string());
+                }
+                self.toolbox_cancel.store(false, Ordering::SeqCst);
+                let busy = self.toolbox_busy.clone();
+                let cancel = self.toolbox_cancel.clone();
+                let opts = SceneRecordOptions {
+                    duration_secs: payload
+                        .and_then(|p| p.get("durationSecs"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(8) as u32,
+                    fps: payload
+                        .and_then(|p| p.get("fps"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(60) as u32,
+                    resolution: payload
+                        .and_then(|p| p.get("resolution"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("1080p")
+                        .to_string(),
+                    include_audio: payload
+                        .and_then(|p| p.get("includeAudio"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                };
+                let export_dir = self.settings.export_directory.clone();
+                let use_hw = self.active_hw_accel == "gpu";
+                let ls = self.localsend.clone();
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd.0 as isize;
+                let rq = req_id.clone();
+                std::thread::spawn(move || {
+                    struct BusyReset(Arc<AtomicBool>);
+                    impl Drop for BusyReset {
+                        fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+                    }
+                    let _busy_guard = BusyReset(busy);
+                    let out_path = if destination == "save-as" {
+                        let Some(chosen) = pick_save_mp4_path(&format!("{} ({}fps)", item.title, opts.fps), &export_dir) else {
+                            send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "toolbox.idle".into(), payload: json!({}), request_id: rq });
+                            return;
+                        };
+                        chosen
+                    } else {
+                        let safe = get_safe_file_name(&format!("{}-{}fps", item.title, opts.fps), "scene-live");
+                        cache_root().join("scene_recordings").join(format!("{safe}.mp4"))
+                    };
+                    let rec = record_scene_to_video(&item, &opts, &out_path, &cancel, |p| {
+                        send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "toolbox.progress".into(), payload: serde_json::to_value(p).unwrap_or_default(), request_id: None });
+                    });
+                    match rec {
+                        Ok((w, h, bytes)) => {
+                            if destination == "import-library" {
+                                match import_local_wallpaper_file(&out_path) {
+                                    Ok((dir, _)) => {
+                                        let _ = fs::remove_file(&out_path);
+                                        let scanned = scan_single_imported_dir(&dir, use_hw);
+                                        let metas = compute_items_meta(&scanned, &export_dir);
+                                        send_ui(&tx, hwnd, UiCommand::LocalWallpapersImported { request_id: None, items: scanned, metas, emit_import_result: false });
+                                        let msg = format!("已录制 {w}×{h} {}fps 动态视频并收入本机壁纸库（{}）", opts.fps, format_byte_size(bytes as i64));
+                                        send_ui(&tx, hwnd, UiCommand::PostJson {
+                                            msg_type: "wallpapers.scene.record-video.result".into(),
+                                            payload: json!({
+                                                "wallpaperId": item.id, "title": item.title, "width": w, "height": h,
+                                                "fps": opts.fps, "fileSize": bytes, "destination": "import-library",
+                                                "outputPath": dir.to_string_lossy(), "message": msg,
+                                            }),
+                                            request_id: rq.clone(),
+                                        });
+                                        send_ui(&tx, hwnd, UiCommand::PostJson {
+                                            msg_type: "wallpapers.action.result".into(),
+                                            payload: json!({ "message": msg, "destination": dir.to_string_lossy() }),
+                                            request_id: rq,
+                                        });
+                                    }
+                                    Err(err) => send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "error".into(), payload: json!({ "message": err }), request_id: rq }),
+                                }
+                            } else if destination == "send-ipad" && let Some(peer) = peer_for_ipad {
+                                let transfer_file = OutgoingTransferFile {
+                                    id: format!("scene-rec-{}", item.workshop_id),
+                                    file_name: out_path.file_name().and_then(|n| n.to_str()).unwrap_or("scene.mp4").to_string(),
+                                    mime_type: "video/mp4".to_string(),
+                                    source: TransferSource::File(out_path.clone()),
+                                    wallpull_target: "vault".to_string(),
+                                    wallpull_kind: "video".to_string(),
+                                    wallpull_title: format!("{}（动态）", item.title),
+                                    wallpull_resolution: Some(format!("{w} × {h}")),
+                                    wallpull_item_id: None,
+                                    wallpull_has_scene_layers: false,
+                                    wallpull_content_rating: None,
+                                };
+                                let (tx_p, hwnd_p) = (tx.clone(), hwnd);
+                                let send_res = ls.send_files_to_peer_with_progress(&peer, &[transfer_file], move |p: SendProgressInfo| {
+                                    send_ui(&tx_p, hwnd_p, UiCommand::PostJson { msg_type: "localsend.progress".into(), payload: serde_json::to_value(p).unwrap_or_default(), request_id: None });
+                                });
+                                send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "localsend.progress".into(), payload: Value::Null, request_id: None });
+                                let _ = fs::remove_file(&out_path);
+                                match send_res {
+                                    Ok(_) => {
+                                        let msg = format!("已录制 {w}×{h} {}fps 动态视频并推送到 {}", opts.fps, peer.alias);
+                                        send_ui(&tx, hwnd, UiCommand::PostJson {
+                                            msg_type: "wallpapers.scene.record-video.result".into(),
+                                            payload: json!({
+                                                "wallpaperId": item.id, "title": item.title, "width": w, "height": h,
+                                                "fps": opts.fps, "fileSize": bytes, "destination": "send-ipad",
+                                                "peerAlias": peer.alias, "message": msg,
+                                            }),
+                                            request_id: rq.clone(),
+                                        });
+                                        send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "wallpapers.action.result".into(), payload: json!({ "message": msg }), request_id: rq });
+                                    }
+                                    Err(SendTransferError::PairingRequired) => {
+                                        send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "error".into(), payload: json!({ "message": format!("设备「{}」尚未完成配对，请先在局域网传图完成配对后再直传动态场景。", peer.alias) }), request_id: rq });
+                                    }
+                                    Err(SendTransferError::Message(m)) => send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "error".into(), payload: json!({ "message": m }), request_id: rq }),
+                                }
+                            } else {
+                                let msg = format!("动态场景视频已保存：{w}×{h} {}fps（{}）", opts.fps, format_byte_size(bytes as i64));
+                                send_ui(&tx, hwnd, UiCommand::PostJson {
+                                    msg_type: "wallpapers.scene.record-video.result".into(),
+                                    payload: json!({
+                                        "wallpaperId": item.id, "title": item.title, "width": w, "height": h,
+                                        "fps": opts.fps, "fileSize": bytes, "destination": "save-as",
+                                        "outputPath": out_path.to_string_lossy(), "message": msg,
+                                    }),
+                                    request_id: rq.clone(),
+                                });
+                                send_ui(&tx, hwnd, UiCommand::PostJson {
+                                    msg_type: "wallpapers.action.result".into(),
+                                    payload: json!({ "message": msg, "destination": out_path.to_string_lossy() }),
+                                    request_id: rq,
+                                });
+                            }
+                        }
+                        Err(m) if m == CANCELLED_ERR => {
+                            if destination != "save-as" { let _ = fs::remove_file(&out_path); }
+                            send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "toolbox.cancelled".into(), payload: json!({ "message": "已停止 2D 场景视频录制" }), request_id: rq });
+                        }
+                        Err(m) => {
+                            if destination != "save-as" { let _ = fs::remove_file(&out_path); }
+                            send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "error".into(), payload: json!({ "message": m }), request_id: rq });
+                        }
+                    }
+                });
+                Ok(())
+            }
+            "upscaler.status.request" => {
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd.0 as isize;
+                let rq = req_id.clone();
+                std::thread::spawn(move || {
+                    send_ui(&tx, hwnd, UiCommand::PostJson {
+                        msg_type: "upscaler.status".into(),
+                        payload: serde_json::to_value(crate::upscaler::get_upscaler_status()).unwrap_or_default(),
+                        request_id: rq,
+                    });
+                });
+                Ok(())
+            }
+            "upscaler.open-dir.request" => {
+                let d = crate::upscaler::upscaler_root();
+                fs::create_dir_all(&d).map_err(|e| format!("创建超分模型目录失败：{e}"))?;
+                open_explorer_path(&d.to_string_lossy())
+            }
+            "upscaler.import-custom.request" => {
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd.0 as isize;
+                let rq = req_id.clone();
+                std::thread::spawn(move || match crate::upscaler::import_custom_upscaler_models() {
+                    Ok((n, status)) => {
+                        send_ui(&tx, hwnd, UiCommand::PostJson {
+                            msg_type: "upscaler.status".into(),
+                            payload: serde_json::to_value(status).unwrap_or_default(),
+                            request_id: rq,
+                        });
+                        if n > 0 {
+                            send_ui(&tx, hwnd, UiCommand::PostJson {
+                                msg_type: "app.toast".into(),
+                                payload: json!({ "message": format!("已导入 {n} 个自定义超分模型文件") }),
+                                request_id: None,
+                            });
+                        }
+                    }
+                    Err(e) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                        msg_type: "error".into(),
+                        payload: json!({ "message": e }),
+                        request_id: rq,
+                    }),
+                });
+                Ok(())
+            }
+            "upscaler.download.request" => {
+                let targets: Vec<String> = payload
+                    .and_then(|p| p.get("targets"))
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                if targets.is_empty() {
+                    self.post_json("upscaler.download.error", json!({ "message": "请先选择要下载的超分引擎或模型。" }), req_id.as_deref());
+                    return Ok(());
+                }
+                if self.upscaler_dl_busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                    self.post_json("upscaler.download.error", json!({ "message": "正在下载超分引擎/模型，请等待当前任务完成或先取消。" }), req_id.as_deref());
+                    return Ok(());
+                }
+                self.upscaler_dl_cancel.store(false, Ordering::SeqCst);
+                let (busy, cancel, tx, hwnd, rq) = (
+                    self.upscaler_dl_busy.clone(),
+                    self.upscaler_dl_cancel.clone(),
+                    self.tx.clone(),
+                    self.hwnd.0 as isize,
+                    req_id.clone(),
+                );
+                std::thread::spawn(move || {
+                    struct BusyReset(Arc<AtomicBool>);
+                    impl Drop for BusyReset {
+                        fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+                    }
+                    let _busy_guard = BusyReset(busy);
+                    let res = crate::upscaler::download_upscaler_targets(&targets, &cancel, |p| {
+                        send_ui(&tx, hwnd, UiCommand::PostJson {
+                            msg_type: "upscaler.download.progress".into(),
+                            payload: serde_json::to_value(p).unwrap_or_default(),
+                            request_id: None,
+                        });
+                    });
+                    match res {
+                        Ok(status) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                            msg_type: "upscaler.download.result".into(),
+                            payload: json!({ "status": status }),
+                            request_id: rq,
+                        }),
+                        Err(m) if m == CANCELLED_ERR => send_ui(&tx, hwnd, UiCommand::PostJson {
+                            msg_type: "upscaler.download.cancelled".into(),
+                            payload: json!({ "message": "已取消模型下载" }),
+                            request_id: rq,
+                        }),
+                        Err(m) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                            msg_type: "upscaler.download.error".into(),
+                            payload: json!({ "message": m }),
+                            request_id: rq,
+                        }),
+                    }
+                });
+                Ok(())
+            }
+            "upscaler.download.cancel" => {
+                if self.upscaler_dl_busy.load(Ordering::SeqCst) {
+                    self.upscaler_dl_cancel.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            "upscaler.run.request" => {
+                let id = payload
+                    .and_then(|p| p.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "缺少壁纸 ID。".to_string())?;
+                let item = self.wallpapers.get(id).cloned().ok_or_else(|| "找不到该壁纸。".to_string())?;
+                let asset_idx = payload.and_then(|p| p.get("assetIndex")).and_then(Value::as_u64).map(|v| v as usize);
+                let is_video = item.item_type == "video";
+                let default_model = if is_video { "video2x:anime4k-fast" } else { "vulkan:realcugan-pro" };
+                let model_id = payload.and_then(|p| p.get("modelId")).and_then(Value::as_str).unwrap_or(default_model).to_string();
+                let scale = payload.and_then(|p| p.get("scale")).and_then(Value::as_u64).unwrap_or(if is_video { 2 } else { 4 }) as u32;
+                let denoise = payload.and_then(|p| p.get("denoise")).and_then(Value::as_i64).unwrap_or(if is_video { 0 } else { -1 }) as i32;
+
+                let upscaled_dir = cache_root().join("upscaled");
+                let _ = fs::create_dir_all(&upscaled_dir);
+                self.map_media_root("upscaled.wallpapervault", &upscaled_dir.to_string_lossy());
+
+                if is_video {
+                    if self.toolbox_busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                        return Err("当前有其他后台批处理任务正在进行中，请稍候。".to_string());
+                    }
+                    self.toolbox_cancel.store(false, Ordering::SeqCst);
+                    let (busy, cancel, tx, hwnd, rq) = (
+                        self.toolbox_busy.clone(),
+                        self.toolbox_cancel.clone(),
+                        self.tx.clone(),
+                        self.hwnd.0 as isize,
+                        req_id.clone(),
+                    );
+                    std::thread::spawn(move || {
+                        struct BusyReset(Arc<AtomicBool>);
+                        impl Drop for BusyReset {
+                            fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+                        }
+                        let _busy_guard = BusyReset(busy);
+                        if !item.workshop_directory.is_empty() && (!Path::new(&item.source_path).is_file() || asset_idx.is_some_and(|i| i > 0)) {
+                            crate::pkg::ensure_wallpaper_materialized(&item);
+                        }
+                        let src_path = PathBuf::from(resolve_wallpaper_asset_path(&item, asset_idx));
+                        if !src_path.is_file() {
+                            send_ui(&tx, hwnd, UiCommand::PostJson {
+                                msg_type: "error".into(),
+                                payload: json!({ "message": "找不到可超分修复的视频源文件。" }),
+                                request_id: rq,
+                            });
+                            return;
+                        }
+                        let res = crate::upscaler::run_ai_video_upscale(&src_path, &model_id, scale, denoise, &cancel, |p| {
+                            send_ui(&tx, hwnd, UiCommand::PostJson {
+                                msg_type: "toolbox.progress".into(),
+                                payload: serde_json::to_value(p).unwrap_or_default(),
+                                request_id: None,
+                            });
+                        });
+                        match res {
+                            Ok(info) => {
+                                let preview_url = format!("https://upscaled.wallpapervault/{}", encode_url_path(&info.cache_rel));
+                                let before_frame_url = info.before_frame_rel.as_deref()
+                                    .map(|r| format!("https://upscaled.wallpapervault/{}", encode_url_path(r)));
+                                let after_frame_url = info.after_frame_rel.as_deref()
+                                    .map(|r| format!("https://upscaled.wallpapervault/{}", encode_url_path(r)));
+                                send_ui(&tx, hwnd, UiCommand::PostJson {
+                                    msg_type: "upscaler.run.result".into(),
+                                    payload: json!({
+                                        "wallpaperId": item.id,
+                                        "outputPath": info.output_path,
+                                        "previewUrl": preview_url,
+                                        "isVideo": true,
+                                        "beforeFrameUrl": before_frame_url,
+                                        "afterFrameUrl": after_frame_url,
+                                        "width": info.width,
+                                        "height": info.height,
+                                        "origWidth": info.orig_width,
+                                        "origHeight": info.orig_height,
+                                        "fileSize": info.file_size,
+                                        "elapsedMs": info.elapsed_ms,
+                                        "engineLabel": info.engine_label,
+                                        "modelName": info.model_name,
+                                        "fps": info.fps,
+                                        "frameCount": info.frame_count,
+                                    }),
+                                    request_id: rq,
+                                });
+                            }
+                            Err(m) if m == CANCELLED_ERR => send_ui(&tx, hwnd, UiCommand::PostJson {
+                                msg_type: "toolbox.cancelled".into(),
+                                payload: json!({ "message": "已停止视频 AI 超分" }),
+                                request_id: rq,
+                            }),
+                            Err(m) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                                msg_type: "error".into(),
+                                payload: json!({ "message": m }),
+                                request_id: rq,
+                            }),
+                        }
+                    });
+                    return Ok(());
+                }
+
+                let is_live_scene_target = asset_idx.is_none() && crate::live_scene::is_runnable_scene_project(&item);
+                let is_scene_wallpaper = asset_idx.is_none() && item.original_type.eq_ignore_ascii_case("scene");
+                let scene_mode = payload.and_then(|p| p.get("sceneMode")).and_then(Value::as_str).unwrap_or("snapshot");
+                let has_scene_pkg = is_scene_wallpaper && Path::new(&item.workshop_directory).join("scene.pkg").is_file();
+
+                if has_scene_pkg && scene_mode == "scene-layers" {
+                    let fallback_orig_url = self.try_build_media_url(&item.preview_path);
+                    if self.toolbox_busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                        return Err("当前有其他后台批处理任务正在进行中，请稍候。".to_string());
+                    }
+                    self.toolbox_cancel.store(false, Ordering::SeqCst);
+                    let (busy, cancel, tx, hwnd, rq) = (
+                        self.toolbox_busy.clone(),
+                        self.toolbox_cancel.clone(),
+                        self.tx.clone(),
+                        self.hwnd.0 as isize,
+                        req_id.clone(),
+                    );
+                    std::thread::spawn(move || {
+                        struct BusyReset(Arc<AtomicBool>);
+                        impl Drop for BusyReset {
+                            fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+                        }
+                        let _busy_guard = BusyReset(busy);
+                        let res = crate::upscaler::run_ai_scene_upscale(&item, &model_id, scale, denoise, &cancel, |p| {
+                            send_ui(&tx, hwnd, UiCommand::PostJson {
+                                msg_type: "toolbox.progress".into(),
+                                payload: serde_json::to_value(p).unwrap_or_default(),
+                                request_id: None,
+                            });
+                        });
+                        match res {
+                            Ok(info) => {
+                                let before_url = info.before_frame_rel.as_deref()
+                                    .map(|r| format!("https://upscaled.wallpapervault/{}", encode_url_path(r)))
+                                    .or(fallback_orig_url.clone());
+                                let after_url = info.after_frame_rel.as_deref()
+                                    .map(|r| format!("https://upscaled.wallpapervault/{}", encode_url_path(r)))
+                                    .or(fallback_orig_url);
+                                send_ui(&tx, hwnd, UiCommand::PostJson {
+                                    msg_type: "upscaler.run.result".into(),
+                                    payload: json!({
+                                        "wallpaperId": item.id,
+                                        "outputPath": info.stage_dir,
+                                        "previewUrl": after_url,
+                                        "origPreviewUrl": before_url,
+                                        "isVideo": false,
+                                        "isScene": true,
+                                        "upscaledLayers": info.upscaled_layers,
+                                        "skippedLayers": info.skipped_layers,
+                                        "width": info.width,
+                                        "height": info.height,
+                                        "origWidth": info.orig_width,
+                                        "origHeight": info.orig_height,
+                                        "fileSize": info.pkg_size,
+                                        "elapsedMs": info.elapsed_ms,
+                                        "engineLabel": info.engine_label,
+                                        "modelName": info.model_name,
+                                    }),
+                                    request_id: rq,
+                                });
+                            }
+                            Err(m) if m == CANCELLED_ERR => send_ui(&tx, hwnd, UiCommand::PostJson {
+                                msg_type: "toolbox.cancelled".into(),
+                                payload: json!({ "message": "已停止 2D 逐层超分" }),
+                                request_id: rq,
+                            }),
+                            Err(m) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                                msg_type: "error".into(),
+                                payload: json!({ "message": m }),
+                                request_id: rq,
+                            }),
+                        }
+                    });
+                    return Ok(());
+                }
+
+                let resolved_hint = resolve_wallpaper_asset_path(&item, asset_idx);
+                let live_poster = is_scene_wallpaper
+                    .then(|| crate::live_scene::existing_scene_live_poster(&item.workshop_id, Path::new(&item.workshop_directory)))
+                    .flatten();
+                let hint_src = if let Some(ref lp) = live_poster && Path::new(lp).is_file() {
+                    PathBuf::from(lp)
+                } else if is_scene_wallpaper && !item.preview_path.is_empty() && Path::new(&item.preview_path).is_file() {
+                    PathBuf::from(&item.preview_path)
+                } else if !resolved_hint.is_empty() {
+                    PathBuf::from(&resolved_hint)
+                } else {
+                    PathBuf::from(&item.preview_path)
+                };
+                let can_materialize_in_worker = !item.workshop_directory.is_empty() && Path::new(&item.workshop_directory).join("scene.pkg").is_file();
+                if !is_live_scene_target && !can_materialize_in_worker && !hint_src.is_file() {
+                    return Err("找不到可超分修复的图片文件。".to_string());
+                }
+                let fallback_orig_url = self.try_build_media_url(&hint_src.to_string_lossy());
+                if self.toolbox_busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                    return Err("当前有其他后台批处理任务正在进行中，请稍候。".to_string());
+                }
+                self.toolbox_cancel.store(false, Ordering::SeqCst);
+                let (busy, cancel, tx, hwnd, rq) = (
+                    self.toolbox_busy.clone(),
+                    self.toolbox_cancel.clone(),
+                    self.tx.clone(),
+                    self.hwnd.0 as isize,
+                    req_id.clone(),
+                );
+                std::thread::spawn(move || {
+                    struct BusyReset(Arc<AtomicBool>);
+                    impl Drop for BusyReset {
+                        fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+                    }
+                    let _busy_guard = BusyReset(busy);
+                    if !is_live_scene_target && !item.workshop_directory.is_empty() && !hint_src.is_file() {
+                        crate::pkg::ensure_wallpaper_materialized(&item);
+                    }
+                    let resolved = resolve_wallpaper_asset_path(&item, asset_idx);
+                    let fallback_src = if let Some(ref lp) = live_poster && Path::new(lp).is_file() {
+                        PathBuf::from(lp)
+                    } else if is_scene_wallpaper && !item.preview_path.is_empty() && Path::new(&item.preview_path).is_file() {
+                        PathBuf::from(&item.preview_path)
+                    } else if !resolved.is_empty() && Path::new(&resolved).is_file() {
+                        PathBuf::from(&resolved)
+                    } else {
+                        PathBuf::from(&item.preview_path)
+                    };
+                    if !is_live_scene_target && !fallback_src.is_file() {
+                        send_ui(&tx, hwnd, UiCommand::PostJson {
+                            msg_type: "error".into(),
+                            payload: json!({ "message": "找不到可超分修复的图片文件。" }),
+                            request_id: rq,
+                        });
+                        return;
+                    }
+                    let mut orig_preview_url = fallback_orig_url;
+                    let mut snap_to_clean_on_err: Option<PathBuf> = None;
+                    let src_path = if is_live_scene_target {
+                        send_ui(&tx, hwnd, UiCommand::PostJson {
+                            msg_type: "toolbox.progress".into(),
+                            payload: serde_json::to_value(crate::models::ToolboxProgressPayload {
+                                task_kind: "upscale".into(),
+                                message: "正在合成 2D 动态场景高清帧…".into(),
+                                current_index: 0, total_count: 100,
+                                file_percent: Some(2.0), overall_percent: Some(2.0),
+                                saved_bytes: None, eta_seconds: None, cancellable: true,
+                            }).unwrap_or_default(),
+                            request_id: None,
+                        });
+                        let snap_name = format!(
+                            ".scene_src_{}_{}.png",
+                            get_safe_file_name(&item.workshop_id, "scene"),
+                            SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
+                        );
+                        let snap_path = upscaled_dir.join(&snap_name);
+                        match capture_scene_snapshot_png(&item, 2560, 2560, &snap_path, &cancel) {
+                            Ok(_) => {
+                                orig_preview_url = Some(format!("https://upscaled.wallpapervault/{}", encode_url_path(&snap_name)));
+                                snap_to_clean_on_err = Some(snap_path.clone());
+                                snap_path
+                            }
+                            Err(e) if e == CANCELLED_ERR => {
+                                let _ = fs::remove_file(&snap_path);
+                                send_ui(&tx, hwnd, UiCommand::PostJson {
+                                    msg_type: "toolbox.cancelled".into(),
+                                    payload: json!({ "message": "已停止 AI 超分修复" }),
+                                    request_id: rq,
+                                });
+                                return;
+                            }
+                            Err(_) => {
+                                let _ = fs::remove_file(&snap_path);
+                                fallback_src
+                            }
+                        }
+                    } else {
+                        fallback_src
+                    };
+                    let res = crate::upscaler::run_ai_upscale(&src_path, &model_id, scale, denoise, &cancel, |p| {
+                        send_ui(&tx, hwnd, UiCommand::PostJson {
+                            msg_type: "toolbox.progress".into(),
+                            payload: serde_json::to_value(p).unwrap_or_default(),
+                            request_id: None,
+                        });
+                    });
+                    match res {
+                        Ok(info) => {
+                            let preview_url = format!("https://upscaled.wallpapervault/{}", encode_url_path(&info.cache_rel));
+                            send_ui(&tx, hwnd, UiCommand::PostJson {
+                                msg_type: "upscaler.run.result".into(),
+                                payload: json!({
+                                    "wallpaperId": item.id,
+                                    "outputPath": info.output_path,
+                                    "previewUrl": preview_url,
+                                    "origPreviewUrl": orig_preview_url,
+                                    "isVideo": false,
+                                    "width": info.width,
+                                    "height": info.height,
+                                    "origWidth": info.orig_width,
+                                    "origHeight": info.orig_height,
+                                    "fileSize": info.file_size,
+                                    "elapsedMs": info.elapsed_ms,
+                                    "engineLabel": info.engine_label,
+                                    "modelName": info.model_name,
+                                }),
+                                request_id: rq,
+                            });
+                        }
+                        Err(m) if m == CANCELLED_ERR => {
+                            if let Some(p) = snap_to_clean_on_err { let _ = fs::remove_file(p); }
+                            send_ui(&tx, hwnd, UiCommand::PostJson {
+                                msg_type: "toolbox.cancelled".into(),
+                                payload: json!({ "message": "已停止 AI 超分修复" }),
+                                request_id: rq,
+                            });
+                        }
+                        Err(m) => {
+                            if let Some(p) = snap_to_clean_on_err { let _ = fs::remove_file(p); }
+                            send_ui(&tx, hwnd, UiCommand::PostJson {
+                                msg_type: "error".into(),
+                                payload: json!({ "message": m }),
+                                request_id: rq,
+                            });
+                        }
+                    }
+                });
+                Ok(())
+            }
+            "upscaler.restore-scene.request" => {
+                let id = payload.and_then(|p| p.get("id")).and_then(Value::as_str).ok_or_else(|| "缺少壁纸 ID。".to_string())?;
+                let orig_item = self.wallpapers.get(id).cloned().ok_or_else(|| "找不到该 2D 壁纸。".to_string())?;
+                self.live_scenes.invalidate(&orig_item.id);
+                let (export_dir, use_hw, tx, hwnd, rq) = (
+                    self.settings.export_directory.clone(),
+                    self.active_hw_accel == "gpu",
+                    self.tx.clone(),
+                    self.hwnd.0 as isize,
+                    req_id.clone(),
+                );
+                std::thread::spawn(move || match restore_scene_pkg_backup(&orig_item, &export_dir) {
+                    Ok(ws_dir) => send_scene_in_place_updated(
+                        &tx, hwnd, &ws_dir, use_hw, &export_dir, rq, orig_item.id,
+                        format!("已将「{}」无损还原为原版 2D 场景包", orig_item.title), false, true,
+                    ),
+                    Err(e) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                        msg_type: "error".into(),
+                        payload: json!({ "message": e }),
+                        request_id: rq,
+                    }),
+                });
+                Ok(())
+            }
+            "upscaler.save-result.request" => {
+                let raw_out = payload.and_then(|p| p.get("outputPath")).and_then(Value::as_str).ok_or_else(|| "缺少超分结果路径。".to_string())?;
+                let out_path = validate_upscaled_output_path(raw_out, &cache_root().join("upscaled"))?;
+                let mode = payload.and_then(|p| p.get("mode")).and_then(Value::as_str).unwrap_or("save-as").to_string();
+                let title = payload.and_then(|p| p.get("title")).and_then(Value::as_str).unwrap_or("壁纸超分").to_string();
+                let existing_scene_item = payload
+                    .and_then(|p| p.get("id"))
+                    .and_then(Value::as_str)
+                    .and_then(|id| self.wallpapers.get(id))
+                    .filter(|w| w.original_type.eq_ignore_ascii_case("scene"))
+                    .cloned();
+                let is_scene_dir = out_path.is_dir() && out_path.join("scene.pkg").is_file();
+                if is_scene_dir
+                    && matches!(mode.as_str(), "replace-in-place" | "set-desktop")
+                    && let Some(ref s_item) = existing_scene_item
+                {
+                    self.live_scenes.invalidate(&s_item.id);
+                }
+                let is_video = !is_scene_dir && out_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+                let ext = if is_video { "mp4" } else { "png" };
+                let (export_dir, use_hw, tx, hwnd, rq) = (
+                    self.settings.export_directory.clone(),
+                    self.active_hw_accel == "gpu",
+                    self.tx.clone(),
+                    self.hwnd.0 as isize,
+                    req_id.clone(),
+                );
+                std::thread::spawn(move || {
+                    if is_scene_dir {
+                        match mode.as_str() {
+                            "open-folder" => {
+                                if let Err(e) = open_explorer_path(&out_path.join("scene.pkg").to_string_lossy()) {
+                                    send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "error".into(), payload: json!({ "message": e }), request_id: rq });
+                                }
+                            }
+                            "replace-in-place" => {
+                                let Some(orig_item) = existing_scene_item else {
+                                    send_ui(&tx, hwnd, UiCommand::PostJson {
+                                        msg_type: "error".into(),
+                                        payload: json!({ "message": "找不到要原地升级的原 2D 壁纸，请使用「另存为新壁纸」。" }),
+                                        request_id: rq,
+                                    });
+                                    return;
+                                };
+                                match upgrade_scene_pkg_in_place(&orig_item, &out_path, &export_dir) {
+                                    Ok(ws_dir) => send_scene_in_place_updated(
+                                        &tx, hwnd, &ws_dir, use_hw, &export_dir, rq, orig_item.id,
+                                        format!("已原地升级「{}」（原版已自动无损备份，Wallpaper Engine 同步生效）", orig_item.title), false, false,
+                                    ),
+                                    Err(e) => send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "error".into(), payload: json!({ "message": e }), request_id: rq }),
+                                }
+                            }
+                            "import-library" => match import_local_scene_directory(&out_path, &title) {
+                                Ok((dir, imported_title)) => {
+                                    let scanned = scan_single_imported_dir(&dir, use_hw);
+                                    let metas = compute_items_meta(&scanned, &export_dir);
+                                    send_ui(&tx, hwnd, UiCommand::LocalWallpapersImported { request_id: None, items: scanned, metas, emit_import_result: false });
+                                    send_ui(&tx, hwnd, UiCommand::PostJson {
+                                        msg_type: "wallpapers.action.result".into(),
+                                        payload: json!({ "message": format!("已将「{imported_title}」作为独立副本收入壁纸库"), "destination": dir.to_string_lossy() }),
+                                        request_id: rq,
+                                    });
+                                }
+                                Err(e) => send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "error".into(), payload: json!({ "message": e }), request_id: rq }),
+                            },
+                            "set-desktop" => {
+                                if let Some(orig_item) = existing_scene_item {
+                                    match upgrade_scene_pkg_in_place(&orig_item, &out_path, &export_dir) {
+                                        Ok(ws_dir) => send_scene_in_place_updated(
+                                            &tx, hwnd, &ws_dir, use_hw, &export_dir, rq, orig_item.id,
+                                            format!("已升级「{}」并设为 2D 动态桌面（原版已自动备份）", orig_item.title), true, false,
+                                        ),
+                                        Err(e) => send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "error".into(), payload: json!({ "message": e }), request_id: rq }),
+                                    }
+                                } else {
+                                    match import_local_scene_directory(&out_path, &title) {
+                                        Ok((dir, imported_title)) => {
+                                            let scanned = scan_single_imported_dir(&dir, use_hw);
+                                            let first_item = scanned.first().cloned();
+                                            let metas = compute_items_meta(&scanned, &export_dir);
+                                            send_ui(&tx, hwnd, UiCommand::LocalWallpapersImported { request_id: None, items: scanned, metas, emit_import_result: false });
+                                            if let Some(scene_item) = first_item {
+                                                match apply_wallpaper_item(&scene_item, None) {
+                                                    Ok(_) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                                                        msg_type: "app.toast".into(),
+                                                        payload: json!({ "message": format!("已将「{imported_title}」收入壁纸库并设为 2D 动态桌面") }),
+                                                        request_id: rq,
+                                                    }),
+                                                    Err(e) => send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "error".into(), payload: json!({ "message": e }), request_id: rq }),
+                                                }
+                                            } else {
+                                                send_ui(&tx, hwnd, UiCommand::PostJson {
+                                                    msg_type: "error".into(),
+                                                    payload: json!({ "message": "已收入壁纸库，但未能初始化该 2D 动态场景项。" }),
+                                                    request_id: rq,
+                                                });
+                                            }
+                                        }
+                                        Err(e) => send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "error".into(), payload: json!({ "message": e }), request_id: rq }),
+                                    }
+                                }
+                            }
+                            _ => {
+                                let mut dlg = rfd::FileDialog::new().set_title("选择导出 2D 超分动态场景包的目录");
+                                let exp = Path::new(&export_dir);
+                                if exp.is_dir() { dlg = dlg.set_directory(exp); }
+                                if let Some(dest_parent) = dlg.pick_folder() {
+                                    match export_scene_directory_to(&out_path, &dest_parent, &format!("{title} (2D超分)")) {
+                                        Ok(dest_dir) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                                            msg_type: "wallpapers.action.result".into(),
+                                            payload: json!({ "message": "2D 超分动态场景包已保存", "destination": dest_dir.to_string_lossy() }),
+                                            request_id: rq,
+                                        }),
+                                        Err(e) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                                            msg_type: "error".into(),
+                                            payload: json!({ "message": format!("保存 2D 场景包失败：{e}") }),
+                                            request_id: rq,
+                                        }),
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    match mode.as_str() {
+                        "open-folder" => {
+                            if let Err(e) = open_explorer_path(&out_path.to_string_lossy()) {
+                                send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "error".into(), payload: json!({ "message": e }), request_id: rq });
+                            }
+                        }
+                        "copy" => match copy_media_to_clipboard(&out_path, !is_video) {
+                            Ok(()) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                                msg_type: "app.toast".into(),
+                                payload: json!({ "message": if is_video { "已复制超分视频文件到剪贴板" } else { "已复制 4K 超分高清图到剪贴板" } }),
+                                request_id: rq,
+                            }),
+                            Err(e) => send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "error".into(), payload: json!({ "message": e }), request_id: rq }),
+                        },
+                        "set-desktop" => {
+                            let desk_dir = crate::settings::local_app_data_root().join("AppliedDesktop");
+                            let _ = fs::create_dir_all(&desk_dir);
+                            if let Ok(rd) = fs::read_dir(&desk_dir) {
+                                for e in rd.flatten() {
+                                    if e.file_name().to_str().is_some_and(|n| n.starts_with("upscaled-desktop-")) {
+                                        let _ = fs::remove_file(e.path());
+                                    }
+                                }
+                            }
+                            let stamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+                            let persistent_path = desk_dir.join(format!("upscaled-desktop-{stamp}.png"));
+                            let target_img = if fs::copy(&out_path, &persistent_path).is_ok() { persistent_path } else { out_path.clone() };
+                            match apply_custom_image(&target_img, &format!("{title} (AI 超分)")) {
+                                Ok(_) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                                    msg_type: "app.toast".into(),
+                                    payload: json!({ "message": "已将 AI 超分高清壁纸设为桌面" }),
+                                    request_id: rq,
+                                }),
+                                Err(e) => send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "error".into(), payload: json!({ "message": e }), request_id: rq }),
+                            }
+                        }
+                        "import-library" => {
+                            let safe = get_safe_file_name(&format!("{title} (AI超分)"), "upscaled");
+                            let stamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+                            let stage_dir = cache_root().join("upscaled").join(format!(".import-stage-{stamp}-{}", std::process::id()));
+                            let src_to_import = if fs::create_dir_all(&stage_dir).is_ok() {
+                                let named = stage_dir.join(format!("{safe}.{ext}"));
+                                if fs::copy(&out_path, &named).is_ok() { named } else { out_path.clone() }
+                            } else {
+                                out_path.clone()
+                            };
+                            let res = import_local_wallpaper_file(&src_to_import);
+                            let _ = fs::remove_dir_all(&stage_dir);
+                            match res {
+                                Ok((dir, _)) => {
+                                    let scanned = scan_single_imported_dir(&dir, use_hw);
+                                    let metas = compute_items_meta(&scanned, &export_dir);
+                                    send_ui(&tx, hwnd, UiCommand::LocalWallpapersImported { request_id: None, items: scanned, metas, emit_import_result: false });
+                                    send_ui(&tx, hwnd, UiCommand::PostJson {
+                                        msg_type: "wallpapers.action.result".into(),
+                                        payload: json!({ "message": format!("已将「{title}」超分高清版收入本机壁纸库"), "destination": dir.to_string_lossy() }),
+                                        request_id: rq,
+                                    });
+                                }
+                                Err(e) => send_ui(&tx, hwnd, UiCommand::PostJson { msg_type: "error".into(), payload: json!({ "message": e }), request_id: rq }),
+                            }
+                        }
+                        _ => {
+                            let safe = get_safe_file_name(&format!("{title}-4K"), "upscaled");
+                            let filter_label = if is_video { "MP4 超分视频" } else { "PNG 高清图" };
+                            let mut dlg = rfd::FileDialog::new().add_filter(filter_label, &[ext]).set_file_name(format!("{safe}.{ext}"));
+                            let exp = Path::new(&export_dir);
+                            if exp.is_dir() { dlg = dlg.set_directory(exp); }
+                            if let Some(dest) = dlg.save_file() {
+                                let final_dest = if dest.extension().is_some() { dest } else { dest.with_extension(ext) };
+                                match fs::copy(&out_path, &final_dest) {
+                                    Ok(_) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                                        msg_type: "wallpapers.action.result".into(),
+                                        payload: json!({
+                                            "message": if is_video { "AI 超分高清视频已保存" } else { "AI 超分高清图已保存" },
+                                            "destination": final_dest.to_string_lossy(),
+                                        }),
+                                        request_id: rq,
+                                    }),
+                                    Err(e) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                                        msg_type: "error".into(),
+                                        payload: json!({ "message": format!("保存超分文件失败：{e}") }),
+                                        request_id: rq,
+                                    }),
+                                }
+                            }
+                        }
+                    }
+                });
                 Ok(())
             }
             "wallpapers.open-folder.request" => {
@@ -1599,7 +3101,13 @@ impl AppController {
                     .and_then(|v| v.as_u64())
                     .map(|u| u as usize);
                 let w = self.find_wallpaper(id.as_deref())?;
-                let title = w.title.clone();
+                self.note_manual_desktop_applied(w.clone(), idx);
+                let title = self
+                    .settings
+                    .custom_titles
+                    .get(&w.id)
+                    .cloned()
+                    .unwrap_or_else(|| w.title.clone());
                 let tx = self.tx.clone();
                 let hwnd = self.hwnd.0 as isize;
                 let rq = req_id.clone();
@@ -1735,7 +3243,7 @@ impl AppController {
                 if ids.is_empty() {
                     Err("请先选择要清理的冗余壁纸。".to_string())
                 } else {
-                    let allowed: Vec<String> = append_managed_roots(
+                    let mut allowed: Vec<String> = append_managed_roots(
                         self.detected_roots
                             .iter()
                             .chain(
@@ -1747,6 +3255,14 @@ impl AppController {
                             .cloned()
                             .collect(),
                     );
+                    for extra in collect_offline_and_local_project_roots(
+                        &self.settings.export_directory,
+                        self.settings.workshop_root.as_deref(),
+                    ) {
+                        if !allowed.iter().any(|r| r.eq_ignore_ascii_case(&extra)) {
+                            allowed.push(extra);
+                        }
+                    }
                     let targets: Vec<WallpaperItem> = ids
                         .iter()
                         .filter_map(|id| self.wallpapers.get(id).cloned())
@@ -2061,7 +3577,14 @@ impl AppController {
             "wallpapers.we-properties.get" => {
                 let id = read_id(payload);
                 self.find_wallpaper(id.as_deref()).map(|w| {
-                    let extra = self.get_cached_extra(&w);
+                    let mut extra = self.get_cached_extra(&w);
+                    if let Some(saved) = crate::live_scene::load_scene_properties(&w.workshop_id) {
+                        for prop in &mut extra.properties {
+                            if let Some(val) = saved.get(&prop.key) {
+                                prop.default_value = val.clone();
+                            }
+                        }
+                    }
                     self.post_json(
                         "wallpapers.we-properties.value",
                         json!({
@@ -2072,6 +3595,32 @@ impl AppController {
                     );
                 })
             }
+            "wallpapers.we-properties.preview" => {
+                let id = read_id(payload);
+                let props_val = payload
+                    .and_then(|p| p.get("properties"))
+                    .filter(|v| v.is_object())
+                    .ok_or_else(|| "缺少要应用的壁纸属性参数。".to_string())?;
+                self.find_wallpaper(id.as_deref()).and_then(|w| {
+                    crate::live_scene::save_scene_properties(&w.workshop_id, props_val)?;
+                    if let Some(m) = self
+                        .precomputed_meta
+                        .get_mut(&w.workshop_directory.to_ascii_lowercase())
+                    {
+                        m.live_poster_path = crate::live_scene::existing_scene_live_poster(
+                            &w.workshop_id,
+                            Path::new(&w.workshop_directory),
+                        );
+                    }
+                    self.live_scenes.invalidate(&w.id);
+                    self.post_json(
+                        "wallpapers.scene-live.invalidate",
+                        json!({ "ids": [w.id] }),
+                        req_id.as_deref(),
+                    );
+                    Ok(())
+                })
+            }
             "wallpapers.we-properties.apply" => {
                 let id = read_id(payload);
                 let props_val = payload
@@ -2079,10 +3628,31 @@ impl AppController {
                     .filter(|v| v.is_object())
                     .ok_or_else(|| "缺少要同步的壁纸属性参数。".to_string())?;
                 self.find_wallpaper(id.as_deref()).and_then(|w| {
-                    apply_wallpaper_properties(&w, &props_val.to_string())?;
+                    crate::live_scene::save_scene_properties(&w.workshop_id, props_val)?;
+                    if let Some(m) = self
+                        .precomputed_meta
+                        .get_mut(&w.workshop_directory.to_ascii_lowercase())
+                    {
+                        m.live_poster_path = crate::live_scene::existing_scene_live_poster(
+                            &w.workshop_id,
+                            Path::new(&w.workshop_directory),
+                        );
+                    }
+                    self.live_scenes.invalidate(&w.id);
+                    self.post_json(
+                        "wallpapers.scene-live.invalidate",
+                        json!({ "ids": [w.id] }),
+                        None,
+                    );
+                    let synced = apply_wallpaper_properties(&w, &props_val.to_string())?;
+                    let msg = if synced {
+                        format!("已实时生效并同步「{}」的隐藏开关到 Wallpaper Engine", w.title)
+                    } else {
+                        format!("已在软件内保存并实时生效（「{}」当前未设为桌面，未更改桌面壁纸）", w.title)
+                    };
                     self.post_json(
                         "wallpapers.action.result",
-                        json!({ "message": format!("已向 Wallpaper Engine 同步「{}」的隐藏开关", w.title) }),
+                        json!({ "message": msg }),
                         req_id.as_deref(),
                     );
                     Ok(())
@@ -2094,6 +3664,72 @@ impl AppController {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 open_explorer_path(path)
+            }
+            "shell.open-folder.request" => {
+                let path = payload
+                    .and_then(|p| p.get("path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                open_explorer_path(path)
+            }
+            "wallpapers.open-workshop-dir.request" => {
+                let raw_path = payload
+                    .and_then(|p| p.get("path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let ws_id = payload
+                    .and_then(|p| p.get("workshopId"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
+                let mut allowed =
+                    resolve_configured_workshop_roots(self.settings.workshop_root.as_deref());
+                for extra in crate::actions::collect_offline_and_local_project_roots(
+                    &self.settings.export_directory,
+                    self.settings.workshop_root.as_deref(),
+                ) {
+                    if !allowed.iter().any(|r| r.eq_ignore_ascii_case(&extra)) {
+                        allowed.push(extra);
+                    }
+                }
+                let is_under_allowed = |cand: &Path| -> bool {
+                    if !cand.is_dir() {
+                        return false;
+                    }
+                    let ck = crate::models::canonical_path_key(&cand.to_string_lossy());
+                    allowed.iter().any(|r| {
+                        let rk = crate::models::canonical_path_key(r);
+                        (!rk.is_empty() && (ck == rk || ck.starts_with(&format!("{rk}\\"))))
+                            || fs::canonicalize(cand)
+                                .ok()
+                                .zip(fs::canonicalize(r).ok())
+                                .is_some_and(|(cc, rc)| cc.starts_with(&rc))
+                    })
+                };
+                let mut resolved = raw_path
+                    .map(PathBuf::from)
+                    .filter(|p| is_under_allowed(p));
+                if resolved.is_none()
+                    && let Some(id) = ws_id
+                {
+                    resolved = self
+                        .wallpapers
+                        .values()
+                        .find(|w| w.workshop_id == id)
+                        .map(|w| PathBuf::from(&w.workshop_directory))
+                        .filter(|p| is_under_allowed(p))
+                        .or_else(|| {
+                            allowed
+                                .iter()
+                                .map(|r| Path::new(r).join(id))
+                                .find(|p| p.is_dir())
+                        });
+                }
+                match resolved {
+                    Some(dir) => open_explorer_path(&clean_path_str(&dir)),
+                    None => Err("未找到对应的壁纸目录。".to_string()),
+                }
             }
             "shell.open-url.request" => {
                 let url = payload
@@ -2115,11 +3751,10 @@ impl AppController {
 
                 open_external_url(url)?;
                 let mut copied_ok = true;
-                if let Some(ref text) = copy_text {
-                    if copy_text_to_clipboard(text).is_err() {
+                if let Some(ref text) = copy_text
+                    && copy_text_to_clipboard(text).is_err() {
                         copied_ok = false;
                     }
-                }
                 if let Some(msg) = toast_message {
                     let final_msg = if copy_text.is_some() && !copied_ok {
                         format!(
@@ -2141,40 +3776,300 @@ impl AppController {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(env!("CARGO_PKG_VERSION"))
                     .to_string();
+                let silent = payload
+                    .and_then(|p| p.get("silent"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let tx = self.tx.clone();
                 let hwnd = self.hwnd.0 as isize;
                 let rq = req_id.clone();
-                std::thread::spawn(move || match check_latest_release(&current_version) {
-                    Ok((true, latest_tag, release_url)) => send_ui(
+                std::thread::spawn(move || {
+                    match crate::updater::fetch_latest_release(&current_version) {
+                        Ok(info) => send_ui(
+                            &tx,
+                            hwnd,
+                            UiCommand::PostJson {
+                                msg_type: "app.update.info".into(),
+                                payload: json!({ "info": info, "silent": silent }),
+                                request_id: rq,
+                            },
+                        ),
+                        Err(err_msg) => {
+                            if !silent {
+                                send_ui(
+                                    &tx,
+                                    hwnd,
+                                    UiCommand::PostJson {
+                                        msg_type: "error".into(),
+                                        payload: json!({ "message": err_msg }),
+                                        request_id: rq,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                });
+                Ok(())
+            }
+            "app.update.download.request" => {
+                let download_url = payload
+                    .and_then(|p| p.get("downloadUrl"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "当前版本未附带 Windows 可执行安装包，请前往 GitHub 发布页手动下载。"
+                            .to_string()
+                    })?
+                    .to_string();
+                let sha256_url = payload
+                    .and_then(|p| p.get("sha256Url"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let asset_size = payload
+                    .and_then(|p| p.get("assetSize"))
+                    .and_then(|v| v.as_u64());
+                if self
+                    .update_busy
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return Err("已有云更新正在下载中，请稍候。".to_string());
+                }
+                self.update_cancel.store(false, Ordering::SeqCst);
+                let busy = self.update_busy.clone();
+                let cancel = self.update_cancel.clone();
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd.0 as isize;
+                let rq = req_id.clone();
+                std::thread::spawn(move || {
+                    let res = crate::updater::download_and_apply_update(
+                        &download_url,
+                        sha256_url.as_deref(),
+                        asset_size,
+                        &cancel,
+                        |p| {
+                            send_ui(
+                                &tx,
+                                hwnd,
+                                UiCommand::PostJson {
+                                    msg_type: "app.update.progress".into(),
+                                    payload: serde_json::to_value(p).unwrap_or_default(),
+                                    request_id: None,
+                                },
+                            );
+                        },
+                    );
+                    busy.store(false, Ordering::SeqCst);
+                    match res {
+                        Ok(exe_path) => {
+                            send_ui(&tx, hwnd, UiCommand::ApplyCloudUpdateRestart { exe_path });
+                        }
+                        Err(m) if m == CANCELLED_ERR => send_ui(
+                            &tx,
+                            hwnd,
+                            UiCommand::PostJson {
+                                msg_type: "app.update.cancelled".into(),
+                                payload: json!({ "message": "已取消云更新下载" }),
+                                request_id: rq,
+                            },
+                        ),
+                        Err(m) => send_ui(
+                            &tx,
+                            hwnd,
+                            UiCommand::PostJson {
+                                msg_type: "app.update.error".into(),
+                                payload: json!({ "message": m }),
+                                request_id: rq,
+                            },
+                        ),
+                    }
+                });
+                Ok(())
+            }
+            "app.update.cancel.request" => {
+                if self.update_busy.load(Ordering::SeqCst) {
+                    self.update_cancel.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            "wallpapers.import-local.pick" => {
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd.0 as isize;
+                let use_hw = self.active_hw_accel == "gpu";
+                let export_dir = self.settings.export_directory.clone();
+                let rq = req_id.clone();
+                std::thread::spawn(move || {
+                    let paths = pick_local_wallpaper_files();
+                    if paths.is_empty() {
+                        send_ui(
+                            &tx,
+                            hwnd,
+                            UiCommand::PostJson {
+                                msg_type: "wallpapers.import-local.idle".into(),
+                                payload: json!({}),
+                                request_id: rq,
+                            },
+                        );
+                        return;
+                    }
+                    let jobs = paths
+                        .into_iter()
+                        .map(|p| {
+                            let name = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("wallpaper")
+                                .to_string();
+                            let ext = p
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(str::to_ascii_uppercase)
+                                .unwrap_or_default();
+                            let media_type =
+                                if crate::media::detect_media_type(&p) == Some("video") {
+                                    "video"
+                                } else {
+                                    "image"
+                                };
+                            (
+                                name,
+                                ext,
+                                media_type,
+                                Box::new(move || import_local_wallpaper_file(&p))
+                                    as Box<dyn FnOnce() -> Result<(PathBuf, String), String>>,
+                            )
+                        })
+                        .collect();
+                    run_local_import_batch(&tx, hwnd, use_hw, &export_dir, rq, jobs);
+                });
+                Ok(())
+            }
+            "wallpapers.import-local.drop" => {
+                let entries: Vec<(String, String)> = payload
+                    .and_then(|p| p.get("files"))
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|it| {
+                                Some((
+                                    it.get("name")?.as_str()?.to_string(),
+                                    it.get("dataBase64")?.as_str()?.to_string(),
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if entries.is_empty() {
+                    return Err("未检测到可导入的文件内容。".to_string());
+                }
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd.0 as isize;
+                let use_hw = self.active_hw_accel == "gpu";
+                let export_dir = self.settings.export_directory.clone();
+                let rq = req_id.clone();
+                std::thread::spawn(move || {
+                    let jobs = entries
+                        .into_iter()
+                        .map(|(name, b64)| {
+                            let ext = Path::new(&name)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(str::to_ascii_uppercase)
+                                .unwrap_or_default();
+                            let media_type = if matches!(
+                                ext.as_str(),
+                                "MP4" | "WEBM" | "MKV" | "MOV" | "AVI" | "M4V"
+                            ) {
+                                "video"
+                            } else {
+                                "image"
+                            };
+                            let n_clone = name.clone();
+                            (
+                                name,
+                                ext,
+                                media_type,
+                                Box::new(move || {
+                                    decode_base64_bytes(&b64)
+                                        .and_then(|bytes| import_local_wallpaper_bytes(&n_clone, &bytes))
+                                })
+                                    as Box<dyn FnOnce() -> Result<(PathBuf, String), String>>,
+                            )
+                        })
+                        .collect();
+                    run_local_import_batch(&tx, hwnd, use_hw, &export_dir, rq, jobs);
+                });
+                Ok(())
+            }
+            "wallpapers.health.scan" => {
+                let check_online = payload
+                    .and_then(|p| p.get("checkOnline"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let roots = self.all_workshop_roots();
+                let items: Vec<WallpaperItem> = self.wallpapers.values().cloned().collect();
+                let export_dir = self.settings.export_directory.clone();
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd.0 as isize;
+                let rq = req_id.clone();
+                std::thread::spawn(move || {
+                    let report = crate::scanner::inspect_workshop_health(
+                        &roots,
+                        &items,
+                        &export_dir,
+                        check_online,
+                    );
+                    send_ui(
                         &tx,
                         hwnd,
                         UiCommand::PostJson {
-                            msg_type: "app.toast".into(),
-                            payload: json!({
-                                "message": format!("发现新版本 {latest_tag}（当前 v{current_version}）"),
-                                "actionLabel": "前往下载",
-                                "actionUrl": release_url,
-                            }),
+                            msg_type: "wallpapers.health.result".into(),
+                            payload: serde_json::to_value(report).unwrap_or_default(),
                             request_id: rq,
                         },
-                    ),
-                    Ok((false, _latest_tag, _)) => send_ui(
-                        &tx,
-                        hwnd,
-                        UiCommand::PostJson {
-                            msg_type: "app.toast".into(),
-                            payload: json!({
-                                "message": format!("当前已是最新版本（v{current_version}）"),
-                            }),
-                            request_id: rq,
-                        },
-                    ),
-                    Err(err_msg) => send_ui(
+                    );
+                });
+                Ok(())
+            }
+            "wallpapers.health.clean-zombies" => {
+                let dirs: Vec<String> = payload
+                    .and_then(|p| p.get("dirs"))
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if dirs.is_empty() {
+                    return Err("请先选择要清理的残留僵尸目录。".to_string());
+                }
+                let export_dir = self.settings.export_directory.clone();
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd.0 as isize;
+                let rq = req_id.clone();
+                std::thread::spawn(move || match recycle_zombie_directories(&dirs, &export_dir) {
+                    Ok((count, freed, cleaned_keys)) => {
+                        send_ui(
+                            &tx,
+                            hwnd,
+                            UiCommand::ZombiesCleaned {
+                                request_id: rq,
+                                count,
+                                freed,
+                                cleaned_keys,
+                            },
+                        );
+                    }
+                    Err(e) => send_ui(
                         &tx,
                         hwnd,
                         UiCommand::PostJson {
                             msg_type: "error".into(),
-                            payload: json!({ "message": err_msg }),
+                            payload: json!({ "message": e }),
                             request_id: rq,
                         },
                     ),
@@ -2370,11 +4265,14 @@ impl AppController {
                 Ok(())
             }
             "settings.clear-cache.request" => {
+                self.live_scenes.clear();
+                self.post_json("settings.cache-clearing", serde_json::json!({}), req_id.as_deref());
                 self.clear_dynamic_media_hosts();
                 let tx = self.tx.clone();
                 let hwnd = self.hwnd.0 as isize;
                 let rq = req_id.clone();
                 std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
                     let (freed_mb, after_bytes) = clear_media_cache();
                     send_ui(
                         &tx,
@@ -2403,6 +4301,7 @@ impl AppController {
                 next.localsend_trusted_peers = self.settings.localsend_trusted_peers.clone();
                 self.settings = next;
                 let ffmpeg_changed = prev.custom_ffmpeg_path != self.settings.custom_ffmpeg_path;
+                let cache_changed = prev.custom_cache_directory != self.settings.custom_cache_directory;
                 let watcher_changed = prev.workshop_root != self.settings.workshop_root
                     || prev.export_directory != self.settings.export_directory;
                 let localsend_cfg_changed = prev.localsend_enabled != self.settings.localsend_enabled
@@ -2410,12 +4309,36 @@ impl AppController {
                     || prev.export_directory != self.settings.export_directory;
                 let favorites_changed = prev.favorite_ids != self.settings.favorite_ids;
                 let theme_changed = prev.theme_mode != self.settings.theme_mode;
+                let boss_key_changed = prev.boss_key_enabled != self.settings.boss_key_enabled
+                    || prev.boss_key_shortcut != self.settings.boss_key_shortcut;
+                let hw_accel_changed = prev.hardware_acceleration_mode != self.settings.hardware_acceleration_mode;
+
+                if hw_accel_changed && !self.self_test {
+                    crate::settings::sync_windows_gpu_preference(self.settings.hardware_acceleration_mode != "cpu");
+                }
+
+                if boss_key_changed {
+                    let st = self.sync_boss_key_hotkey();
+                    self.post_json(
+                        "boss-key.status",
+                        serde_json::to_value(st).unwrap_or_default(),
+                        None,
+                    );
+                }
 
                 if ffmpeg_changed {
                     set_custom_ffmpeg_override(self.settings.custom_ffmpeg_path.as_deref());
                 }
-                save_settings_to(&settings_file_path(), &self.settings)?;
+                if cache_changed {
+                    self.live_scenes.clear();
+                    set_custom_cache_override(self.settings.custom_cache_directory.as_deref());
+                    self.clear_dynamic_media_hosts();
+                    self.map_initial_media_roots();
+                    self.spawn_cache_size_refresh();
+                }
+                self.settings_saver.enqueue(self.settings.clone());
                 if watcher_changed {
+                    self.map_initial_media_roots();
                     self.sync_watcher_roots();
                 }
                 if localsend_cfg_changed {
@@ -2484,6 +4407,34 @@ impl AppController {
                 });
                 Ok(())
             }
+            "settings.pick-cache.request" => {
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd.0 as isize;
+                let rq = req_id.clone();
+                std::thread::spawn(move || {
+                    let picked = rfd::FileDialog::new()
+                        .pick_folder()
+                        .map(|p| p.to_string_lossy().into_owned());
+                    send_ui(
+                        &tx,
+                        hwnd,
+                        UiCommand::PickedCacheDir {
+                            request_id: rq,
+                            path: picked,
+                        },
+                    );
+                });
+                Ok(())
+            }
+            "settings.reset-cache-dir.request" | "settings.reset-cache.request" => {
+                self.apply_custom_cache_dir(None, req_id.as_deref());
+                Ok(())
+            }
+            "settings.open-cache-dir.request" => {
+                let dir = cache_root();
+                let _ = fs::create_dir_all(&dir);
+                open_explorer_path(&clean_path_str(&dir))
+            }
             "settings.detect-workshop.request" => {
                 let tx = self.tx.clone();
                 let hwnd = self.hwnd.0 as isize;
@@ -2521,7 +4472,7 @@ impl AppController {
             "localsend.rotate-pin.request" => {
                 let new_pin = self.localsend.rotate_pair_pin();
                 self.settings.localsend_pair_pin = new_pin.clone();
-                let _ = save_settings_to(&settings_file_path(), &self.settings);
+                self.settings_saver.enqueue(self.settings.clone());
                 self.post_json(
                     "localsend.status",
                     self.localsend.status_snapshot(),
@@ -2537,7 +4488,7 @@ impl AppController {
             "localsend.unpair-all.request" => {
                 let cleared = self.localsend.clear_trusted_peers();
                 self.settings.localsend_trusted_peers = cleared;
-                let _ = save_settings_to(&settings_file_path(), &self.settings);
+                self.settings_saver.enqueue(self.settings.clone());
                 self.post_json(
                     "localsend.status",
                     self.localsend.status_snapshot(),
@@ -2977,10 +4928,78 @@ impl AppController {
             "ffmpeg.clear-custom.request" => {
                 self.settings.custom_ffmpeg_path = None;
                 set_custom_ffmpeg_override(None);
-                save_settings_to(&settings_file_path(), &self.settings)?;
+                self.settings_saver.enqueue(self.settings.clone());
                 let status = detect_ffmpeg_status(None);
                 self.post_json("settings.value", &self.settings, req_id.as_deref());
                 self.post_json("ffmpeg.status", &status, req_id.as_deref());
+                Ok(())
+            }
+            "ffmpeg.download.request" => {
+                if self.ffmpeg_dl_busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                    self.post_json("ffmpeg.download.error", json!({ "message": "正在下载 FFmpeg 组件，请等待完成或先取消。" }), req_id.as_deref());
+                    return Ok(());
+                }
+                self.ffmpeg_dl_cancel.store(false, Ordering::SeqCst);
+                if self.settings.custom_ffmpeg_path.is_some()
+                    && !detect_ffmpeg_status(self.settings.custom_ffmpeg_path.as_deref()).available
+                {
+                    self.settings.custom_ffmpeg_path = None;
+                    set_custom_ffmpeg_override(None);
+                    self.settings_saver.enqueue(self.settings.clone());
+                    self.post_json("settings.value", &self.settings, None);
+                }
+                let custom_path = self.settings.custom_ffmpeg_path.clone();
+                let (busy, cancel, tx, hwnd, rq) = (
+                    self.ffmpeg_dl_busy.clone(),
+                    self.ffmpeg_dl_cancel.clone(),
+                    self.tx.clone(),
+                    self.hwnd.0 as isize,
+                    req_id.clone(),
+                );
+                std::thread::spawn(move || {
+                    struct BusyReset(Arc<AtomicBool>);
+                    impl Drop for BusyReset {
+                        fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+                    }
+                    let _busy_guard = BusyReset(busy);
+                    let res = crate::upscaler::download_and_install_ffmpeg(&cancel, custom_path.as_deref(), |p| {
+                        send_ui(&tx, hwnd, UiCommand::PostJson {
+                            msg_type: "ffmpeg.download.progress".into(),
+                            payload: serde_json::to_value(p).unwrap_or_default(),
+                            request_id: None,
+                        });
+                    });
+                    match res {
+                        Ok(status) => {
+                            send_ui(&tx, hwnd, UiCommand::PostJson {
+                                msg_type: "ffmpeg.status".into(),
+                                payload: serde_json::to_value(&status).unwrap_or_default(),
+                                request_id: None,
+                            });
+                            send_ui(&tx, hwnd, UiCommand::PostJson {
+                                msg_type: "ffmpeg.download.result".into(),
+                                payload: json!({ "status": status }),
+                                request_id: rq,
+                            });
+                        }
+                        Err(m) if m == CANCELLED_ERR => send_ui(&tx, hwnd, UiCommand::PostJson {
+                            msg_type: "ffmpeg.download.cancelled".into(),
+                            payload: json!({ "message": "已取消 FFmpeg 下载" }),
+                            request_id: rq,
+                        }),
+                        Err(m) => send_ui(&tx, hwnd, UiCommand::PostJson {
+                            msg_type: "ffmpeg.download.error".into(),
+                            payload: json!({ "message": m }),
+                            request_id: rq,
+                        }),
+                    }
+                });
+                Ok(())
+            }
+            "ffmpeg.download.cancel" => {
+                if self.ffmpeg_dl_busy.load(Ordering::SeqCst) {
+                    self.ffmpeg_dl_cancel.store(true, Ordering::SeqCst);
+                }
                 Ok(())
             }
             "media.png-action.request" => {
@@ -3287,8 +5306,8 @@ impl AppController {
         self.export_cancel = cancel.clone();
         let next_gen = self.export_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let mut targets = resolve_target_items(&ids, &self.wallpapers);
-        if targets.len() == 1 {
-            if let Some(idx) = asset_index {
+        if targets.len() == 1
+            && let Some(idx) = asset_index {
                 let has_multi = targets[0].asset_paths.as_ref().map(|a| a.len() > 1).unwrap_or(false);
                 if has_multi {
                     let chosen = resolve_wallpaper_asset_path(&targets[0], Some(idx));
@@ -3299,7 +5318,6 @@ impl AppController {
                     }
                 }
             }
-        }
         let tx = self.tx.clone();
         let hwnd = self.hwnd.0 as isize;
         let gen_ref = self.export_gen.clone();
@@ -3315,11 +5333,10 @@ impl AppController {
         self.scan_busy.store(true, Ordering::SeqCst);
         let next_gen = self.scan_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.scan_cancel.store(true, Ordering::SeqCst);
-        if let Ok(guard) = self.watcher_cancel.lock() {
-            if let Some(wc) = guard.as_ref() {
+        if let Ok(guard) = self.watcher_cancel.lock()
+            && let Some(wc) = guard.as_ref() {
                 wc.store(true, Ordering::SeqCst);
             }
-        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.scan_cancel = cancel.clone();
         self.active_scan_req = request_id.clone();
@@ -3346,11 +5363,16 @@ impl AppController {
 
         std::thread::spawn(move || {
             let detected = locate_workshop_roots(None);
-            let roots = append_managed_roots(if custom_roots.is_empty() {
+            let mut roots = append_managed_roots(if custom_roots.is_empty() {
                 detected.clone()
             } else {
                 custom_roots
             });
+            for extra in collect_offline_and_local_project_roots(&export_dir, detected.first().map(String::as_str)) {
+                if !roots.iter().any(|r| r.eq_ignore_ascii_case(&extra)) {
+                    roots.push(extra);
+                }
+            }
 
             let req_progress = request_id.clone();
             let req_batch = request_id.clone();
@@ -3490,16 +5512,14 @@ impl AppController {
                         return;
                     }
                     let shared_png = Arc::new(png_bytes);
-                    if let Ok(mut guard) = base_slot.lock() {
-                        if gen_ref.load(Ordering::SeqCst) == studio_gen {
+                    if let Ok(mut guard) = base_slot.lock()
+                        && gen_ref.load(Ordering::SeqCst) == studio_gen {
                             *guard = Some((studio_gen, shared_png.clone()));
                         }
-                    }
-                    if let Ok(mut guard) = mem_slot.lock() {
-                        if gen_ref.load(Ordering::SeqCst) == studio_gen {
+                    if let Ok(mut guard) = mem_slot.lock()
+                        && gen_ref.load(Ordering::SeqCst) == studio_gen {
                             *guard = Some((studio_gen, shared_png));
                         }
-                    }
                     if gen_ref.load(Ordering::SeqCst) != studio_gen {
                         return;
                     }
@@ -3551,8 +5571,8 @@ impl AppController {
             );
             return;
         };
-        if let Some(req_wp) = payload.and_then(|p| p.get("id")).and_then(|v| v.as_str()) {
-            if !req_wp.is_empty() && req_wp != cur_id {
+        if let Some(req_wp) = payload.and_then(|p| p.get("id")).and_then(|v| v.as_str())
+            && !req_wp.is_empty() && req_wp != cur_id {
                 self.post_json(
                     "wallpapers.scene-studio.preview",
                     json!({
@@ -3564,7 +5584,6 @@ impl AppController {
                 );
                 return;
             }
-        }
         let visible_set = read_layer_index_set(payload);
         let studio_gen = self.studio_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let sess = session.clone();
@@ -3675,11 +5694,10 @@ impl AppController {
     }
 
     fn cleanup_studio_session_keep_mem(&mut self) {
-        if let Some((_, _, last_prev)) = self.studio_session.take() {
-            if let Some(p) = last_prev {
+        if let Some((_, _, last_prev)) = self.studio_session.take()
+            && let Some(p) = last_prev {
                 let _ = fs::remove_file(p);
             }
-        }
         let cache_dir = cache_root().join("layer-studio");
         cleanup_studio_cache_dir(&cache_dir, None);
     }
@@ -3692,14 +5710,13 @@ impl AppController {
         if let Ok(mut guard) = self.studio_baseline_bytes.lock() {
             *guard = None;
         }
-        if let Some((_, _, last_prev)) = self.studio_session.take() {
-            if let Some(p) = last_prev {
+        if let Some((_, _, last_prev)) = self.studio_session.take()
+            && let Some(p) = last_prev {
                 let keep_it = keep_path.is_some_and(|kp| is_same_studio_path(Path::new(&p), kp));
                 if !keep_it {
                     let _ = fs::remove_file(p);
                 }
             }
-        }
         let cache_dir = cache_root().join("layer-studio");
         cleanup_studio_cache_dir(&cache_dir, keep_path);
     }
@@ -3719,11 +5736,24 @@ impl AppController {
         let archived = is_archived_offline(item, &self.settings.export_directory);
         let has_scene_layers = item.item_type == "image"
             && has_inspectable_2d_scene(&item.workshop_directory);
+        let ws_path = Path::new(&item.workshop_directory);
+        let is_vault_only = is_dir_inside_offline_vault(ws_path);
+        let is_we_local_project = is_dir_inside_we_local_projects(ws_path);
+        let can_run_original = crate::live_scene::is_runnable_scene_project(item);
+        let live_poster_path = if can_run_original {
+            crate::live_scene::existing_scene_live_poster(&item.workshop_id, ws_path)
+        } else {
+            None
+        };
         self.precomputed_meta.insert(
             key,
             ItemPrecomputedMeta {
                 has_scene_layers,
-                is_archived_offline: archived,
+                can_run_original,
+                is_archived_offline: archived || is_vault_only,
+                is_vault_only,
+                is_we_local_project,
+                live_poster_path,
                 extra: extra.clone(),
             },
         );
@@ -3732,11 +5762,6 @@ impl AppController {
 
     fn build_payload_item(&mut self, item: &WallpaperItem) -> Option<WallpaperPayloadItem> {
         let media_url = self.try_build_media_url(&item.source_path)?;
-        let preview_url = if item.has_preview {
-            self.try_build_media_url(&item.preview_path)
-        } else {
-            None
-        };
         let preview_video_url = item
             .preview_video_path
             .as_deref()
@@ -3775,15 +5800,42 @@ impl AppController {
         let meta = if let Some(cached) = self.precomputed_meta.get(&meta_key) {
             cached.clone()
         } else {
+            let ws_path = Path::new(&item.workshop_directory);
+            let is_vault_only = is_dir_inside_offline_vault(ws_path);
+            let is_we_local_project = is_dir_inside_we_local_projects(ws_path);
+            let can_run_original = crate::live_scene::is_runnable_scene_project(item);
+            let live_poster_path = if can_run_original {
+                crate::live_scene::existing_scene_live_poster(&item.workshop_id, ws_path)
+            } else {
+                None
+            };
             let computed = ItemPrecomputedMeta {
                 has_scene_layers: item.item_type == "image"
                     && has_inspectable_2d_scene(&item.workshop_directory),
-                is_archived_offline: is_archived_offline(item, &self.settings.export_directory),
+                can_run_original,
+                is_archived_offline: is_archived_offline(item, &self.settings.export_directory)
+                    || is_vault_only,
+                is_vault_only,
+                is_we_local_project,
+                live_poster_path,
                 extra: inspect_workshop_extra(&item.workshop_directory),
             };
             self.precomputed_meta.insert(meta_key, computed.clone());
             computed
         };
+
+        let poster_override = meta
+            .live_poster_path
+            .as_deref()
+            .filter(|p| Path::new(p).is_file())
+            .and_then(|p| self.try_build_media_url(p));
+        let preview_url = poster_override.or_else(|| {
+            if item.has_preview {
+                self.try_build_media_url(&item.preview_path)
+            } else {
+                None
+            }
+        });
 
         let has_audio = !audio_tracks.is_empty();
         let asset_count = asset_urls.len().max(1);
@@ -3810,15 +5862,46 @@ impl AppController {
             audio_tracks,
             has_audio,
             has_scene_layers: item.item_type == "image" && meta.has_scene_layers,
+            can_run_original: meta.can_run_original,
             asset_count,
             content_rating: meta.extra.content_rating,
             tags: meta.extra.tags,
             customizable_count: meta.extra.properties.len(),
             is_archived_offline: meta.is_archived_offline,
+            is_vault_only: meta.is_vault_only,
+            is_we_local_project: meta.is_we_local_project,
             is_slimmable_mp4: item.item_type == "video"
                 && item.source_path.to_ascii_lowercase().ends_with(".mp4"),
             color_bucket: item.color_bucket.clone(),
+            subscribed_at: item.subscribed_at,
         })
+    }
+
+    fn apply_custom_cache_dir(&mut self, next: Option<String>, req_id: Option<&str>) {
+        if self.toolbox_busy.load(Ordering::SeqCst) || self.export_busy.load(Ordering::SeqCst) {
+            self.post_json(
+                "error",
+                json!({ "message": "后台任务正在运行，请先等待完成或停止后再切换缓存目录。" }),
+                req_id,
+            );
+            return;
+        }
+        self.settings.custom_cache_directory = next;
+        self.settings = sanitize_settings(self.settings.clone());
+        set_custom_cache_override(self.settings.custom_cache_directory.as_deref());
+        self.settings_saver.enqueue(self.settings.clone());
+        self.clear_dynamic_media_hosts();
+        self.map_initial_media_roots();
+        self.spawn_cache_size_refresh();
+        self.post_json("settings.value", &self.settings, req_id);
+        self.post_json(
+            "cache.dir.updated",
+            json!({
+                "defaultCacheDirectory": clean_path_str(&default_cache_root()),
+                "activeCacheDirectory": clean_path_str(&cache_root()),
+            }),
+            req_id,
+        );
     }
 
     fn map_initial_media_roots(&mut self) {
@@ -3826,8 +5909,21 @@ impl AppController {
         if roots.is_empty() {
             roots = self.detected_roots.clone();
         }
-        for (idx, root_dir) in roots.iter().enumerate() {
-            self.map_media_root(&format!("workshop-{idx}.wallpapervault"), root_dir);
+        for extra in collect_offline_and_local_project_roots(
+            &self.settings.export_directory,
+            self.settings.workshop_root.as_deref(),
+        ) {
+            if !roots.iter().any(|r| r.eq_ignore_ascii_case(&extra)) {
+                roots.push(extra);
+            }
+        }
+        for root_dir in &roots {
+            let key = crate::models::canonical_path_key(root_dir);
+            if key.is_empty() {
+                continue;
+            }
+            let digest = hex::encode(Sha256::digest(key.as_bytes()));
+            self.map_media_root(&format!("root-{}.wallpapervault", &digest[..12]), root_dir);
         }
         let imported_dir = imported_wallpapers_root();
         let _ = fs::create_dir_all(&imported_dir);
@@ -3839,6 +5935,8 @@ impl AppController {
             ("video-previews", "video-previews.wallpapervault"),
             ("video-clips", "video-clips.wallpapervault"),
             ("layer-studio", "layer-studio.wallpapervault"),
+            ("scene-live-posters", "scene-live-posters.wallpapervault"),
+            ("upscaled", "upscaled.wallpapervault"),
         ] {
             let dir = cache.join(sub);
             let _ = fs::create_dir_all(&dir);
@@ -3853,13 +5951,12 @@ impl AppController {
         if norm.is_empty() {
             return;
         }
-        if let Some(existing) = self.mapped_hosts.get(host) {
-            if existing.eq_ignore_ascii_case(&norm) {
+        if let Some(existing) = self.mapped_hosts.get(host)
+            && existing.eq_ignore_ascii_case(&norm) {
                 return;
             }
-        }
-        if let Some(wv) = &self.webview {
-            if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+        if let Some(wv) = &self.webview
+            && let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
                 let res = unsafe {
                     wv3.SetVirtualHostNameToFolderMapping(
                         &HSTRING::from(host),
@@ -3871,7 +5968,6 @@ impl AppController {
                     self.mapped_hosts.insert(host.to_string(), norm);
                 }
             }
-        }
     }
 
     pub fn focus_webview(&self) {
@@ -3889,15 +5985,14 @@ impl AppController {
             .filter(|h| h.starts_with("media-"))
             .cloned()
             .collect();
-        if let Some(wv) = &self.webview {
-            if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+        if let Some(wv) = &self.webview
+            && let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
                 for host in &dyn_hosts {
                     unsafe {
                         let _ = wv3.ClearVirtualHostNameToFolderMapping(&HSTRING::from(host.as_str()));
                     }
                 }
             }
-        }
         for host in dyn_hosts {
             self.mapped_hosts.remove(&host);
         }
@@ -3930,6 +6025,21 @@ impl AppController {
         self.map_media_root(&host, &dir_str);
         let file_name = Path::new(&full_str).file_name()?.to_string_lossy();
         Some(format!("https://{host}/{}", urlencoding::encode(&file_name)))
+    }
+
+    fn all_workshop_roots(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for r in resolve_configured_workshop_roots(self.settings.workshop_root.as_deref())
+            .into_iter()
+            .chain(self.detected_roots.iter().cloned())
+        {
+            let k = crate::models::canonical_path_key(&r);
+            if !k.is_empty() && seen.insert(k) {
+                out.push(r);
+            }
+        }
+        out
     }
 
     fn sync_watcher_roots(&self) {
@@ -4242,11 +6352,10 @@ fn stamp_project_dir(project_dir: &Path) -> ProjectDirStamp {
                 continue;
             };
             entry_count += 1;
-            if let Ok(mt) = meta.modified() {
-                if let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) {
+            if let Ok(mt) = meta.modified()
+                && let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) {
                     max_mtime_nanos = max_mtime_nanos.max(dur.as_nanos());
                 }
-            }
             if meta.is_dir() {
                 if depth < 2 {
                     stack.push((p, depth + 1));
@@ -4437,6 +6546,25 @@ fn strip_root_case_insensitive<'a>(full_str: &'a str, root: &str) -> Option<&'a 
     }
     let next_idx = f_chars.next().map(|(i, _)| i).unwrap_or(full_str.len());
     Some(&full_str[next_idx..])
+}
+
+fn validate_upscaled_output_path(raw: &str, upscaled_root: &Path) -> Result<PathBuf, String> {
+    let root_canon = fs::canonicalize(upscaled_root).map_err(|_| "超分缓存目录无效。".to_string())?;
+    let cand = fs::canonicalize(Path::new(raw.trim())).map_err(|_| "超分结果文件已失效，请重新运行超分。".to_string())?;
+    if (!cand.is_file() && !cand.is_dir()) || !cand.starts_with(&root_canon) || cand == root_canon {
+        return Err("超分结果路径超出受控缓存目录，拒绝访问。".into());
+    }
+    Ok(PathBuf::from(clean_path_str(&cand)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_scene_in_place_updated(
+    tx: &mpsc::Sender<UiCommand>, hwnd_raw: isize, ws_dir: &Path, use_hw: bool, export_dir: &str,
+    request_id: Option<String>, wallpaper_id: String, message: String, apply_desktop: bool, restored: bool,
+) {
+    let items = scan_single_imported_dir(ws_dir, use_hw);
+    let metas = compute_items_meta(&items, export_dir);
+    send_ui(tx, hwnd_raw, UiCommand::SceneInPlaceUpdated { request_id, wallpaper_id, items, metas, message, apply_desktop, restored });
 }
 
 fn send_ui(tx: &mpsc::Sender<UiCommand>, hwnd_raw: isize, cmd: UiCommand) {
@@ -4718,6 +6846,82 @@ fn cleanup_studio_cache_dir(cache_dir: &Path, keep_path: Option<&Path>) {
     }
 }
 
+type LocalImportJob = (
+    String,
+    String,
+    &'static str,
+    Box<dyn FnOnce() -> Result<(PathBuf, String), String>>,
+);
+
+fn run_local_import_batch(
+    tx: &mpsc::Sender<UiCommand>,
+    hwnd: isize,
+    use_hw: bool,
+    export_dir: &str,
+    req_id: Option<String>,
+    jobs: Vec<LocalImportJob>,
+) {
+    let total = jobs.len();
+    let mut imported_items = Vec::new();
+    let mut all_metas = HashMap::new();
+    let mut first_err: Option<String> = None;
+    for (idx, (name, ext, media_type, task)) in jobs.into_iter().enumerate() {
+        send_ui(
+            tx,
+            hwnd,
+            UiCommand::PostJson {
+                msg_type: "wallpapers.import-local.progress".into(),
+                payload: json!({
+                    "current": idx + 1,
+                    "total": total,
+                    "fileName": name,
+                    "ext": ext,
+                    "mediaType": media_type,
+                    "percent": ((idx as f64) / (total as f64) * 100.0).round(),
+                }),
+                request_id: None,
+            },
+        );
+        match task() {
+            Ok((dir, _)) => {
+                let scanned = scan_single_imported_dir(&dir, use_hw);
+                let metas = compute_items_meta(&scanned, export_dir);
+                imported_items.extend(scanned);
+                all_metas.extend(metas);
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if imported_items.is_empty() {
+        send_ui(
+            tx,
+            hwnd,
+            UiCommand::PostJson {
+                msg_type: "error".into(),
+                payload: json!({
+                    "message": first_err.unwrap_or_else(|| "未导入任何有效壁纸文件。".to_string()),
+                }),
+                request_id: req_id,
+            },
+        );
+    } else {
+        send_ui(
+            tx,
+            hwnd,
+            UiCommand::LocalWallpapersImported {
+                request_id: req_id,
+                items: imported_items,
+                metas: all_metas,
+                emit_import_result: true,
+            },
+        );
+    }
+}
+
 #[allow(dead_code)]
 fn _unused_helpers_check() {
     let _ = find_executable("ffmpeg.exe");
@@ -4780,5 +6984,23 @@ mod tests {
         assert!(!keep_file.exists(), "cleanup with keep_path=None removes all studio pngs");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_upscaled_output_path_blocks_escape() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("wallpull_up_guard_{stamp}"));
+        let outside = std::env::temp_dir().join(format!("wallpull_up_out_{stamp}.png"));
+        let inside = root.join("ok.png");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&inside, b"ok").unwrap();
+        fs::write(&outside, b"bad").unwrap();
+
+        let validated = super::validate_upscaled_output_path(&inside.to_string_lossy(), &root).unwrap();
+        assert!(validated.ends_with("ok.png"));
+        assert!(super::validate_upscaled_output_path(&outside.to_string_lossy(), &root).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&outside);
     }
 }

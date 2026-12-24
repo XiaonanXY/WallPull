@@ -2,19 +2,25 @@ use crate::media::{
     detect_media_type, find_executable, pack_multi_size_ico_pure_rust, probe_or_fallback,
 };
 use crate::models::{
-    AppSettings, ToolboxProgressPayload, WallpaperItem, is_reparse_point, strip_verbatim_prefix,
+    AppSettings, ToolboxProgressPayload, WallpaperItem, canonical_path_key, is_metadata_reparse,
+    is_reparse_point, strip_verbatim_prefix,
 };
-use crate::pkg::{decode_tex_file_to_png, unpack_pkg_file};
+use crate::pkg::{decode_tex_file_to_png, ensure_wallpaper_materialized, unpack_pkg_file};
 use crate::process_runner::{
-    CANCELLED_ERR, os_args, remove_file_with_retry, run_ffmpeg_progress, run_output, run_status,
+    CANCELLED_ERR, assign_child_to_job, drain_pipe_bounded, os_args, remove_file_with_retry,
+    run_ffmpeg_progress, run_output, run_status,
 };
 use crate::scanner::rewrite_as_offline_project_json;
-use crate::settings::{calculate_directory_bytes, cache_root, resolve_configured_workshop_roots};
+use crate::settings::{
+    atomic_commit_file, cache_root, calculate_directory_bytes, imported_wallpapers_root,
+    resolve_configured_workshop_roots,
+};
 use crate::we_bridge::{
     is_wallpaper_engine_running, send_control_command, try_find_install_directory,
 };
 use image::ImageFormat;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
@@ -23,7 +29,7 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
@@ -84,12 +90,22 @@ pub fn format_byte_size(bytes: i64) -> String {
     }
 }
 
+pub(crate) fn is_windows_reserved_name(stem: &str) -> bool {
+    let base = stem.trim().trim_end_matches('.');
+    let head = base.split('.').next().unwrap_or(base).trim().to_ascii_uppercase();
+    matches!(
+        head.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
 pub fn get_safe_file_name(value: &str, fallback: &str) -> String {
     let safe: String = value
         .chars()
         .map(|c| {
-            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
-            {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
                 '_'
             } else {
                 c
@@ -104,7 +120,25 @@ pub fn get_safe_file_name(value: &str, fallback: &str) -> String {
     } else {
         safe
     };
-    base.chars().take(90).collect::<String>().trim().to_string()
+    let truncated = base
+        .chars()
+        .take(90)
+        .collect::<String>()
+        .trim()
+        .trim_end_matches('.')
+        .trim()
+        .to_string();
+    let final_name = if truncated.is_empty() {
+        fallback.trim().trim_end_matches('.').to_string()
+    } else {
+        truncated
+    };
+    let stem = final_name.split('.').next().unwrap_or(&final_name);
+    if is_windows_reserved_name(stem) {
+        format!("_{final_name}")
+    } else {
+        final_name
+    }
 }
 
 pub fn get_unique_destination_path(directory: &Path, file_name: &str) -> PathBuf {
@@ -244,93 +278,10 @@ pub fn extract_release_tag_from_location(location: &str) -> Option<(String, Stri
     Some((tag.to_string(), html_url))
 }
 
+#[cfg(test)]
 pub fn check_latest_release(current_version: &str) -> Result<(bool, String, String), String> {
-    const LATEST_WEB_URL: &str = "https://github.com/XiaonanXY/WallPull/releases/latest";
-    const LATEST_API_URL: &str = "https://api.github.com/repos/XiaonanXY/WallPull/releases/latest";
-    const FALLBACK_RELEASE_URL: &str = "https://github.com/XiaonanXY/WallPull/releases";
-
-    let user_agent = format!("WallPull/{current_version}");
-    let redirect_agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(Duration::from_secs(8))
-        .build();
-
-    let head_resp = redirect_agent
-        .head(LATEST_WEB_URL)
-        .set("User-Agent", &user_agent)
-        .call();
-
-    match head_resp {
-        Ok(resp) if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) => {
-            if let Some(loc) = resp.header("location") {
-                if let Some((tag_name, html_url)) = extract_release_tag_from_location(loc) {
-                    let has_update = is_newer_version(&tag_name, current_version);
-                    return Ok((has_update, tag_name, html_url));
-                }
-                let clean_loc = loc
-                    .trim()
-                    .split(['?', '#'])
-                    .next()
-                    .unwrap_or("")
-                    .trim_end_matches('/');
-                if clean_loc.ends_with("/releases") {
-                    return Err("暂未在 GitHub Releases 找到已发布版本，请稍后再试。".to_string());
-                }
-            }
-        }
-        Ok(_) => {}
-        Err(ureq::Error::Status(404, _)) => {
-            return Err("暂未在 GitHub Releases 找到已发布版本，请稍后再试。".to_string());
-        }
-        Err(ureq::Error::Transport(_)) => {
-            return Err("无法连接到 GitHub 检查更新，请检查网络或代理设置后重试。".to_string());
-        }
-        Err(ureq::Error::Status(_, _)) => {}
-    }
-
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(8))
-        .build();
-    let response = agent
-        .get(LATEST_API_URL)
-        .set("User-Agent", &user_agent)
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|err| match err {
-            ureq::Error::Status(403, _) => {
-                "GitHub API 当前触发频率限制，请稍后重试或点击「GitHub 链接」查看最新版本。".to_string()
-            }
-            ureq::Error::Status(404, _) => {
-                "暂未在 GitHub Releases 找到已发布版本，请稍后再试。".to_string()
-            }
-            ureq::Error::Status(code, _) => {
-                format!("检查更新失败（GitHub 返回状态码 {code}），请稍后再试。")
-            }
-            ureq::Error::Transport(_) => {
-                "无法连接到 GitHub 检查更新，请检查网络或代理设置后重试。".to_string()
-            }
-        })?;
-
-    let body: serde_json::Value = response
-        .into_json()
-        .map_err(|_| "解析 GitHub 版本响应失败，请稍后再试。".to_string())?;
-    let tag_name = body
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "GitHub 响应中缺少版本号信息。".to_string())?
-        .to_string();
-    let html_url = body
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
-        .unwrap_or(FALLBACK_RELEASE_URL)
-        .to_string();
-
-    let has_update = is_newer_version(&tag_name, current_version);
-    Ok((has_update, tag_name, html_url))
+    let info = crate::updater::fetch_latest_release(current_version)?;
+    Ok((info.has_update, info.latest_tag, info.html_url))
 }
 
 fn shell_open_url(url: &str) -> bool {
@@ -375,6 +326,7 @@ where
         if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
             return Err("导出任务已被新任务取消。".to_string());
         }
+        ensure_wallpaper_materialized(wallpaper);
         let type_folder = export_root.join(if wallpaper.item_type == "video" {
             "视频"
         } else {
@@ -500,7 +452,7 @@ fn convert_export_file(
 
     let ffmpeg = find_executable("ffmpeg.exe").ok_or_else(|| {
         format!(
-            "转换为 {} 格式需要 ffmpeg.exe，请将 ffmpeg.exe 放在软件同级 Tools 目录或系统 PATH 中。",
+            "转换为 {} 格式需要 FFmpeg，请在「设置 → 常规与目录」或工具箱顶部点击「一键下载安装」自动配置。",
             target_fmt.to_ascii_uppercase()
         )
     })?;
@@ -671,44 +623,155 @@ pub fn export_wallpaper_audio(
     Ok((exported, last_name))
 }
 
+pub(crate) const OFFLINE_VAULT_DIR_NAME: &str = "离线永久保险箱";
+
+pub fn is_offline_vault_root(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == OFFLINE_VAULT_DIR_NAME || n.eq_ignore_ascii_case("OfflineVault"))
+}
+
+pub fn is_dir_inside_offline_vault(project_dir: &Path) -> bool {
+    project_dir.parent().is_some_and(is_offline_vault_root)
+}
+
+pub fn is_dir_inside_we_local_projects(project_dir: &Path) -> bool {
+    let Some(parent) = project_dir.parent() else {
+        return false;
+    };
+    let Some(name) = parent.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    (name.eq_ignore_ascii_case("myprojects") || name.eq_ignore_ascii_case("backup"))
+        && parent
+            .parent()
+            .and_then(|gp| gp.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("projects"))
+}
+
+fn looks_like_we_scan_path(candidate: &Path) -> bool {
+    let norm = crate::models::canonical_path_key(&candidate.to_string_lossy());
+    norm.contains(r"\wallpaper_engine\projects")
+        || norm.contains(r"\projects\myprojects")
+        || norm.contains(r"\projects\defaultprojects")
+        || norm.contains(r"\projects\backup")
+        || norm.contains(r"\workshop\content\431960")
+}
+
+/// Resolves the isolated offline vault directory strictly outside Wallpaper Engine's auto-scan paths
+/// so archived backups never show up as duplicates inside Wallpaper Engine.
+pub fn resolve_vault_directory(export_directory: &str, we_install_dir: Option<&Path>) -> PathBuf {
+    let base_raw = if export_directory.trim().is_empty() {
+        crate::models::default_export_directory()
+    } else {
+        export_directory.trim().to_string()
+    };
+    let candidate = std::path::absolute(Path::new(&base_raw))
+        .unwrap_or_else(|_| PathBuf::from(&base_raw))
+        .join(OFFLINE_VAULT_DIR_NAME);
+    let inside_we_projects = we_install_dir.is_some_and(|we| {
+        let c_key = crate::models::canonical_path_key(&candidate.to_string_lossy());
+        let p_key = crate::models::canonical_path_key(&we.join("projects").to_string_lossy());
+        !p_key.is_empty() && (c_key == p_key || c_key.starts_with(&format!("{p_key}\\")))
+    });
+    if inside_we_projects || looks_like_we_scan_path(&candidate) {
+        return crate::settings::local_app_data_root().join("OfflineVault");
+    }
+    candidate
+}
+
+pub fn collect_offline_and_local_project_roots(
+    export_directory: &str,
+    hint_workshop_dir: Option<&str>,
+) -> Vec<String> {
+    let we_install = try_find_install_directory(hint_workshop_dir);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_if_dir = |p: PathBuf| {
+        if p.is_dir() {
+            let clean = crate::models::clean_path_str(&p);
+            let key = crate::models::canonical_path_key(&clean);
+            if !key.is_empty() && seen.insert(key) {
+                out.push(clean);
+            }
+        }
+    };
+    push_if_dir(resolve_vault_directory(export_directory, we_install.as_deref()));
+    push_if_dir(crate::settings::local_app_data_root().join("OfflineVault"));
+    if let Some(we) = we_install {
+        push_if_dir(we.join("projects").join("myprojects"));
+        push_if_dir(we.join("projects").join("backup"));
+    }
+    out
+}
+
+fn dir_has_completed_vault_payload(dir: &Path) -> bool {
+    if dir.join("project.json").is_file() {
+        return true;
+    }
+    fs::read_dir(dir).ok().is_some_and(|rd| {
+        rd.flatten().any(|f| {
+            let Some(fname) = f.file_name().to_str().map(ToString::to_string) else {
+                return false;
+            };
+            !fname.starts_with('.')
+                && !fname.ends_with(".part")
+                && f.metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+        })
+    })
+}
+
 pub fn collect_archived_workshop_ids(
     hint_workshop_dir: Option<&str>,
     export_directory: &str,
 ) -> HashSet<String> {
     let mut ids = HashSet::new();
-    if let Some(we_dir) = try_find_install_directory(hint_workshop_dir) {
-        let my_projects = we_dir.join("projects").join("myprojects");
+    let we_dir = try_find_install_directory(hint_workshop_dir);
+    if let Some(ref we) = we_dir {
+        let my_projects = we.join("projects").join("myprojects");
         if let Ok(entries) = fs::read_dir(&my_projects) {
             for e in entries.flatten() {
                 if !e.path().is_dir() {
                     continue;
                 }
-                if let Some(name) = e.file_name().to_str() {
-                    if let Some(rest) = name.strip_prefix("WallPull_") {
-                        if let Some((ws_id, _)) = rest.split_once('_') {
-                            if !ws_id.is_empty() {
-                                ids.insert(ws_id.to_string());
-                            }
-                        }
-                    }
+                if let Some(name) = e.file_name().to_str()
+                    && !name.starts_with('.')
+                    && !name.contains(".partial_")
+                    && dir_has_completed_vault_payload(&e.path())
+                    && let Some(rest) = name.strip_prefix("WallPull_")
+                    && let Some((ws_id, _)) = rest.split_once('_')
+                    && !ws_id.is_empty()
+                    && ws_id.bytes().all(|b| b.is_ascii_digit())
+                {
+                    ids.insert(ws_id.to_string());
                 }
             }
         }
     }
 
-    let vault_dir = Path::new(export_directory).join("离线永久保险箱");
-    if let Ok(entries) = fs::read_dir(&vault_dir) {
-        for e in entries.flatten() {
-            if !e.path().is_dir() {
-                continue;
-            }
-            if let Some(name) = e.file_name().to_str() {
-                if let Some(start) = name.rfind('[') {
-                    if let Some(rel_end) = name[start + 1..].find(']') {
+    let primary_vault = resolve_vault_directory(export_directory, we_dir.as_deref());
+    let fallback_vault = crate::settings::local_app_data_root().join("OfflineVault");
+    for vault_dir in [primary_vault, fallback_vault] {
+        if let Ok(entries) = fs::read_dir(&vault_dir) {
+            for e in entries.flatten() {
+                if !e.path().is_dir() {
+                    continue;
+                }
+                if let Some(name) = e.file_name().to_str()
+                    && !name.starts_with('.')
+                    && !name.contains(".partial_")
+                    && dir_has_completed_vault_payload(&e.path())
+                {
+                    if let Some(start) = name.rfind('[')
+                        && let Some(rel_end) = name[start + 1..].find(']')
+                    {
                         let ws_id = name[start + 1..start + 1 + rel_end].trim();
-                        if !ws_id.is_empty() {
+                        if ws_id.len() >= 6 && ws_id.bytes().all(|b| b.is_ascii_digit()) {
                             ids.insert(ws_id.to_string());
                         }
+                    } else if name.len() >= 6 && name.bytes().all(|b| b.is_ascii_digit()) {
+                        ids.insert(name.to_string());
                     }
                 }
             }
@@ -718,8 +781,9 @@ pub fn collect_archived_workshop_ids(
 }
 
 pub fn is_archived_offline(item: &WallpaperItem, export_directory: &str) -> bool {
-    collect_archived_workshop_ids(Some(&item.workshop_directory), export_directory)
-        .contains(&item.workshop_id)
+    is_dir_inside_offline_vault(Path::new(&item.workshop_directory))
+        || collect_archived_workshop_ids(Some(&item.workshop_directory), export_directory)
+            .contains(&item.workshop_id)
 }
 
 pub fn resolve_archive_directory(
@@ -732,46 +796,8 @@ pub fn resolve_archive_directory(
         .as_deref()
         .or_else(|| detected_roots.first().map(String::as_str))
         .or_else(|| items.first().map(|w| w.workshop_directory.as_str()));
-
-    let my_projects = try_find_install_directory(hint).and_then(|we_dir| {
-        if we_dir.join("projects").is_dir() {
-            Some(we_dir.join("projects").join("myprojects"))
-        } else {
-            None
-        }
-    });
-
-    let vault_dir = std::path::absolute(Path::new(&settings.export_directory))
-        .unwrap_or_else(|_| PathBuf::from(&settings.export_directory))
-        .join("离线永久保险箱");
-
-    if let Some(ref mp) = my_projects {
-        if let Ok(entries) = fs::read_dir(mp) {
-            if entries.flatten().any(|e| {
-                e.path().is_dir()
-                    && e.file_name()
-                        .to_str()
-                        .map(|n| n.starts_with("WallPull_"))
-                        .unwrap_or(false)
-            }) {
-                return mp.clone();
-            }
-        }
-    }
-
-    if let Ok(entries) = fs::read_dir(&vault_dir) {
-        if entries.flatten().any(|e| {
-            e.path().is_dir()
-                && e.file_name()
-                    .to_str()
-                    .map(|n| n.contains('[') && n.contains(']'))
-                    .unwrap_or(false)
-        }) {
-            return vault_dir;
-        }
-    }
-
-    my_projects.unwrap_or(vault_dir)
+    let we_install = try_find_install_directory(hint);
+    resolve_vault_directory(&settings.export_directory, we_install.as_deref())
 }
 
 pub fn archive_wallpapers_offline<FProgress>(
@@ -787,21 +813,10 @@ where
         return Err("请先选择或收藏至少一张要加入离线保险箱的壁纸。".to_string());
     }
     let hint = items.first().map(|w| w.workshop_directory.as_str());
-    let (archive_base, into_we) = if let Some(we_dir) = try_find_install_directory(hint) {
-        if we_dir.join("projects").is_dir() {
-            let dir = we_dir.join("projects").join("myprojects");
-            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            (dir, true)
-        } else {
-            let dir = Path::new(export_directory).join("离线永久保险箱");
-            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            (dir, false)
-        }
-    } else {
-        let dir = Path::new(export_directory).join("离线永久保险箱");
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        (dir, false)
-    };
+    let we_install = try_find_install_directory(hint);
+    let archive_base = resolve_vault_directory(export_directory, we_install.as_deref());
+    fs::create_dir_all(&archive_base).map_err(|e| e.to_string())?;
+    let into_we = false;
 
     let mut archived_ids = Vec::new();
     let total = items.len();
@@ -843,12 +858,11 @@ where
             }
             let src_pj = src_dir.join("project.json");
             let dst_pj = partial_dir.join("project.json");
-            if src_pj.is_file() {
-                if let Err(e) = rewrite_as_offline_project_json(&src_pj, &dst_pj, Some("[离线典藏] ")) {
+            if src_pj.is_file()
+                && let Err(e) = rewrite_as_offline_project_json(&src_pj, &dst_pj, Some("[离线典藏] ")) {
                     let _ = fs::remove_dir_all(&partial_dir);
                     return Err(e);
                 }
-            }
             if let Err(e) = fs::rename(&partial_dir, &dest_dir) {
                 let _ = fs::remove_dir_all(&partial_dir);
                 return Err(format!("写入离线典藏目录失败：{e}"));
@@ -979,14 +993,13 @@ fn cleanup_deleted_artifacts(
             if let Ok(entries) = fs::read_dir(&my_proj) {
                 for e in entries.flatten() {
                     let p = e.path();
-                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                        if deleted_ws_ids
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                        && deleted_ws_ids
                             .iter()
                             .any(|id| name.starts_with(&format!("WallPull_{id}_")))
                         {
                             let _ = try_send_to_recycle_bin(&p);
                         }
-                    }
                 }
             }
         }
@@ -995,14 +1008,13 @@ fn cleanup_deleted_artifacts(
         if let Ok(entries) = fs::read_dir(&vault_dir) {
             for e in entries.flatten() {
                 let p = e.path();
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if deleted_ws_ids
+                if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && deleted_ws_ids
                         .iter()
                         .any(|id| name.contains(&format!("[{id}]")))
                     {
                         let _ = try_send_to_recycle_bin(&p);
                     }
-                }
             }
         }
     }
@@ -1010,6 +1022,7 @@ fn cleanup_deleted_artifacts(
     let cache = cache_root();
     let scenes = cache.join("scenes");
     for id in deleted_ws_ids {
+        purge_deleted_scene_state(id);
         let s_dir = scenes.join(id);
         if s_dir.is_dir() {
             let _ = fs::remove_dir_all(s_dir);
@@ -1020,14 +1033,13 @@ fn cleanup_deleted_artifacts(
         if let Ok(entries) = fs::read_dir(&sub_dir) {
             for e in entries.flatten() {
                 let p = e.path();
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if deleted_ws_ids
+                if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && deleted_ws_ids
                         .iter()
                         .any(|id| name.starts_with(&format!("{id}-")))
                     {
                         let _ = fs::remove_file(p);
                     }
-                }
             }
         }
     }
@@ -1086,6 +1098,346 @@ pub fn try_send_to_recycle_bin(path: &Path) -> bool {
     };
     let res = unsafe { SHFileOperationW(&mut op) };
     res == 0 && !op.fAnyOperationsAborted.as_bool()
+}
+
+pub fn recycle_zombie_directories(
+    dirs: &[String],
+    export_directory: &str,
+) -> Result<(usize, i64, HashSet<String>), String> {
+    let mut recycled = 0usize;
+    let mut freed_bytes = 0i64;
+    let mut recycled_keys = HashSet::new();
+    let mut seen = HashSet::new();
+    let archived_ids =
+        collect_archived_workshop_ids(dirs.first().map(String::as_str), export_directory);
+    for raw in dirs {
+        let p = PathBuf::from(raw);
+        if !p.is_dir() {
+            continue;
+        }
+        // Safety guard: only allow recycling numeric folders directly inside a `431960` Steam workshop directory.
+        let is_numeric_name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        let parent_is_431960 =
+            p.parent().and_then(|par| par.file_name()).and_then(|n| n.to_str()) == Some("431960");
+        if !is_numeric_name || !parent_is_431960 {
+            continue;
+        }
+        let key = canonical_path_key(&p.to_string_lossy());
+        if key.is_empty() || !seen.insert(key.clone()) {
+            continue;
+        }
+        let bytes = calculate_directory_bytes(&p) as i64;
+        if try_send_to_recycle_bin(&p) {
+            recycled += 1;
+            freed_bytes += bytes;
+            recycled_keys.insert(key);
+            if let Some(ws_id) = p.file_name().and_then(|n| n.to_str())
+                && !archived_ids.contains(ws_id)
+            {
+                let digits: String = ws_id.chars().filter(char::is_ascii_digit).collect();
+                if !digits.is_empty() {
+                    let _ = fs::remove_dir_all(cache_root().join("scenes").join(&digits));
+                }
+            }
+        }
+    }
+    if recycled == 0 {
+        return Err("未能将选中的残留目录移入回收站，请检查目录是否被占用。".to_string());
+    }
+    Ok((recycled, freed_bytes, recycled_keys))
+}
+
+static LOCAL_IMPORT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn pick_local_wallpaper_files() -> Vec<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter(
+            "壁纸图片与视频",
+            &[
+                "png", "jpg", "jpeg", "webp", "bmp", "gif", "avif", "mp4", "webm", "mkv", "mov",
+                "avi", "m4v",
+            ],
+        )
+        .pick_files()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+pub fn decode_base64_bytes(input: &str) -> Result<Vec<u8>, String> {
+    let raw = input.trim();
+    let payload = raw.split_once(',').map_or(raw, |(_, after)| after);
+    let mut out = Vec::with_capacity(payload.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in payload.as_bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return Err("拖入文件内容编码无效。".to_string()),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn find_imported_by_sha(managed_root: &Path, sha_hex: &str) -> Option<(PathBuf, String)> {
+    let rd = fs::read_dir(managed_root).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(p.join("project.json")) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        if val
+            .get("wallpullSha256")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(sha_hex))
+        {
+            let title = val
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("本机壁纸")
+                .to_string();
+            return Some((p, title));
+        }
+    }
+    None
+}
+
+fn stream_file_sha256(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).map_err(|e| format!("无法读取文件：{e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("读取文件失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn persist_local_wallpaper_in_root(
+    managed_root: &Path,
+    file_name: &str,
+    sha_hex: &str,
+    write_payload: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(PathBuf, String), String> {
+    fs::create_dir_all(managed_root).map_err(|e| format!("无法创建本机导入目录：{e}"))?;
+    if let Some(existing) = find_imported_by_sha(managed_root, sha_hex) {
+        return Ok(existing);
+    }
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "avif" | "mp4" | "webm" | "mkv" | "mov"
+            | "avi" | "m4v"
+    ) {
+        return Err(format!(
+            "暂不支持将 .{ext} 导入壁纸库，请选择图片或视频文件。"
+        ));
+    }
+    let clean_name = get_safe_file_name(file_name, &format!("wallpaper.{ext}"));
+    let title = Path::new(&clean_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("本机壁纸")
+        .to_string();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let seq = LOCAL_IMPORT_SEQ.fetch_add(1, Ordering::Relaxed) % 1000;
+    let folder_id = format!("99{:013}{:03}", now_ms % 10_000_000_000_000, seq);
+    let project_dir = managed_root.join(folder_id);
+    let res: Result<(), String> = (|| {
+        fs::create_dir_all(&project_dir).map_err(|e| format!("创建导入目录失败：{e}"))?;
+        let final_path = get_unique_destination_path(&project_dir, &clean_name);
+        write_payload(&final_path)?;
+        let stored_rel = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&clean_name);
+        let media_type = if detect_media_type(&final_path) == Some("video") {
+            "video"
+        } else {
+            "image"
+        };
+        let pj = serde_json::to_vec_pretty(&serde_json::json!({
+            "title": title,
+            "file": stored_rel,
+            "type": media_type,
+            "contentrating": "Everyone",
+            "wallpullSource": "本机导入",
+            "wallpullSha256": sha_hex,
+        }))
+        .map_err(|e| e.to_string())?;
+        fs::write(project_dir.join("project.json"), pj)
+            .map_err(|e| format!("写入壁纸元数据失败：{e}"))
+    })();
+    if let Err(err) = res {
+        let _ = fs::remove_dir_all(&project_dir);
+        return Err(err);
+    }
+    Ok((project_dir, title))
+}
+
+pub fn import_local_wallpaper_file(src_path: &Path) -> Result<(PathBuf, String), String> {
+    let name = src_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wallpaper.png");
+    let sha_hex = stream_file_sha256(src_path)?;
+    persist_local_wallpaper_in_root(&imported_wallpapers_root(), name, &sha_hex, |dest| {
+        fs::copy(src_path, dest)
+            .map(|_| ())
+            .map_err(|e| format!("拷贝壁纸文件失败：{e}"))
+    })
+}
+
+pub fn import_local_wallpaper_bytes(
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<(PathBuf, String), String> {
+    if bytes.is_empty() {
+        return Err("拖入的文件内容为空。".to_string());
+    }
+    let sha_hex = hex::encode(Sha256::digest(bytes));
+    persist_local_wallpaper_in_root(&imported_wallpapers_root(), file_name, &sha_hex, |dest| {
+        fs::write(dest, bytes).map_err(|e| format!("写入壁纸文件失败：{e}"))
+    })
+}
+
+#[allow(dead_code)]
+pub fn import_local_scene_directory(
+    stage_dir: &Path,
+    display_title: &str,
+) -> Result<(PathBuf, String), String> {
+    let pkg_path = stage_dir.join("scene.pkg");
+    let pj_src = stage_dir.join("project.json");
+    if !pkg_path.is_file() || !pj_src.is_file() {
+        return Err("超分后的 2D 场景目录缺少 scene.pkg 或 project.json。".to_string());
+    }
+    let managed_root = imported_wallpapers_root();
+    fs::create_dir_all(&managed_root).map_err(|e| format!("无法创建本机导入目录：{e}"))?;
+    let sha_hex = stream_file_sha256(&pkg_path)?;
+    if let Some(existing) = find_imported_by_sha(&managed_root, &sha_hex) {
+        return Ok(existing);
+    }
+    let clean_title = display_title.trim();
+    let final_title = if clean_title.is_empty() {
+        "2D 动态壁纸 (AI超分)".to_string()
+    } else if clean_title.contains("AI超分") || clean_title.contains("2D超分") {
+        clean_title.to_string()
+    } else {
+        format!("{clean_title} (2D超分)")
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let seq = LOCAL_IMPORT_SEQ.fetch_add(1, Ordering::Relaxed) % 1000;
+    let folder_id = format!("99{:013}{:03}", now_ms % 10_000_000_000_000, seq);
+    let project_dir = managed_root.join(folder_id);
+    let res: Result<(), String> = (|| {
+        copy_dir_recursive(stage_dir, &project_dir)?;
+        let mut pj: serde_json::Value = fs::read(project_dir.join("project.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| serde_json::json!({ "file": "scene.json", "type": "scene" }));
+        if let Some(obj) = pj.as_object_mut() {
+            obj.remove("workshopid");
+            obj.remove("steamworkshopid");
+            obj.insert("title".into(), serde_json::Value::String(final_title.clone()));
+            obj.insert("type".into(), serde_json::Value::String("scene".into()));
+            obj.entry("file")
+                .or_insert_with(|| serde_json::Value::String("scene.json".into()));
+            obj.insert("wallpullSource".into(), serde_json::Value::String("本机导入".into()));
+            obj.insert("wallpullSha256".into(), serde_json::Value::String(sha_hex.clone()));
+        }
+        let pj_bytes = serde_json::to_vec_pretty(&pj).map_err(|e| e.to_string())?;
+        fs::write(project_dir.join("project.json"), pj_bytes)
+            .map_err(|e| format!("写入 2D 场景元数据失败：{e}"))
+    })();
+    if let Err(err) = res {
+        let _ = fs::remove_dir_all(&project_dir);
+        return Err(err);
+    }
+    Ok((project_dir, final_title))
+}
+
+#[allow(dead_code)]
+pub fn export_scene_directory_to(
+    stage_dir: &Path,
+    dest_parent: &Path,
+    folder_name: &str,
+) -> Result<PathBuf, String> {
+    let safe_name = get_safe_file_name(folder_name, "scene-upscaled");
+    let mut target = dest_parent.join(&safe_name);
+    let mut suffix = 2u32;
+    while target.exists() {
+        target = dest_parent.join(format!("{safe_name} ({suffix})"));
+        suffix += 1;
+    }
+    copy_dir_recursive(stage_dir, &target)?;
+    Ok(target)
+}
+
+#[allow(dead_code)]
+pub(crate) fn copy_scene_aux_files(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst_dir).map_err(|e| format!("创建场景暂存目录失败：{e}"))?;
+    let rd = fs::read_dir(src_dir).map_err(|e| format!("读取源场景目录失败：{e}"))?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if is_metadata_reparse(&meta) {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "scene.pkg" | "project.json")
+            || lower.starts_with("preview.")
+            || lower.starts_with('.')
+        {
+            continue;
+        }
+        let dst = dst_dir.join(name);
+        if meta.is_dir() {
+            copy_dir_recursive(&p, &dst)?;
+        } else if meta.is_file() {
+            fs::copy(&p, &dst).map_err(|e| format!("复制场景附属资源失败 ({name})：{e}"))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn resolve_primary_workshop_root(
@@ -1397,7 +1749,7 @@ where
         return Err("当前没有找到需要瘦身压制的大体积 MP4 视频壁纸。".to_string());
     }
     let ffmpeg = find_executable("ffmpeg.exe")
-        .ok_or_else(|| "未找到 ffmpeg.exe，无法进行 H.265 无损感瘦身压制。".to_string())?;
+        .ok_or_else(|| "未检测到 FFmpeg，请在「设置 → 常规与目录」或工具箱顶部点击「一键下载安装」自动配置。".to_string())?;
     let ffprobe = find_executable("ffprobe.exe");
 
     let mut slimmed = 0usize;
@@ -1468,11 +1820,10 @@ where
                 };
                 let eta_seconds = duration_secs.and_then(|dur| {
                     let remain = (dur - tick.out_time_secs).max(0.0);
-                    if let Some(sp) = tick.speed_factor {
-                        if sp > 0.01 {
+                    if let Some(sp) = tick.speed_factor
+                        && sp > 0.01 {
                             return Some((remain / sp).ceil() as u64);
                         }
-                    }
                     let frac = (tick.out_time_secs / dur).clamp(0.0, 1.0);
                     if frac >= 0.03 {
                         let elapsed = started.elapsed().as_secs_f64();
@@ -1640,10 +1991,10 @@ where
             continue;
         }
 
-        if matches!(fmt.as_str(), "png" | "jpg" | "webp") && !trim_transparency {
-            if let Ok(reader) = image::ImageReader::open(src) {
-                if let Ok(guessed) = reader.with_guessed_format() {
-                    if let Ok(img) = guessed.decode() {
+        if matches!(fmt.as_str(), "png" | "jpg" | "webp") && !trim_transparency
+            && let Ok(reader) = image::ImageReader::open(src)
+                && let Ok(guessed) = reader.with_guessed_format()
+                    && let Ok(img) = guessed.decode() {
                         let (ext, img_fmt) = match fmt.as_str() {
                             "jpg" => ("jpg", ImageFormat::Jpeg),
                             "webp" => ("webp", ImageFormat::WebP),
@@ -1660,12 +2011,9 @@ where
                             continue;
                         }
                     }
-                }
-            }
-        }
 
         let ffmpeg = find_executable("ffmpeg.exe").ok_or_else(|| {
-            "该高级音视频/特效格式转换需要 ffmpeg.exe，请放入同级 Tools 目录或配置系统 PATH。".to_string()
+            "未检测到 FFmpeg，请在「设置 → 常规与目录」或工具箱顶部点击「一键下载安装」自动配置。".to_string()
         })?;
         let duration_secs = probe_or_fallback(src, ffprobe.as_deref())
             .duration_seconds
@@ -1692,11 +2040,10 @@ where
                 };
                 let eta_seconds = duration_secs.and_then(|dur| {
                     let remain = (dur - tick.out_time_secs).max(0.0);
-                    if let Some(sp) = tick.speed_factor {
-                        if sp > 0.01 {
+                    if let Some(sp) = tick.speed_factor
+                        && sp > 0.01 {
                             return Some((remain / sp).ceil() as u64);
                         }
-                    }
                     let frac = (tick.out_time_secs / dur).clamp(0.0, 1.0);
                     if frac >= 0.03 {
                         let elapsed = started.elapsed().as_secs_f64();
@@ -1989,6 +2336,608 @@ fn copy_dir_recursive_inner(
     Ok((file_count, byte_count))
 }
 
+#[derive(Debug, Clone)]
+pub struct SceneRecordOptions {
+    pub duration_secs: u32,
+    pub fps: u32,
+    pub resolution: String,
+    pub include_audio: bool,
+}
+
+pub fn pick_save_mp4_path(suggested_stem: &str, default_dir: &str) -> Option<PathBuf> {
+    let base = get_safe_file_name(suggested_stem, "scene-wallpaper");
+    let mut dlg = rfd::FileDialog::new()
+        .add_filter("MP4 高清视频", &["mp4"])
+        .set_file_name(format!("{base}.mp4"));
+    let dir = Path::new(default_dir);
+    if dir.is_dir() { dlg = dlg.set_directory(dir); }
+    dlg.save_file().map(|p| if p.extension().is_some() { p } else { p.with_extension("mp4") })
+}
+
+struct LiveSceneRecorderChild {
+    worker: std::process::Child,
+    stdout: std::process::ChildStdout,
+    err_buf: std::sync::Arc<std::sync::Mutex<String>>,
+    err_handle: Option<std::thread::JoinHandle<()>>,
+    width: u32,
+    height: u32,
+}
+
+impl LiveSceneRecorderChild {
+    fn abort(&mut self) {
+        let _ = self.worker.kill();
+        let _ = self.worker.wait();
+        if let Some(jh) = self.err_handle.take() { let _ = jh.join(); }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_live_scene_recorder(
+    item: &WallpaperItem,
+    max_w: u32,
+    max_h: u32,
+    fps: u32,
+    frames: u32,
+    warmup: u32,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    label: &str,
+) -> Result<LiveSceneRecorderChild, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位场景{label}：{e}"))?;
+    let dir = Path::new(&item.workshop_directory);
+    if !dir.is_dir() { return Err("找不到该 2D 场景壁纸的项目目录。".to_string()); }
+    let assets = try_find_install_directory(dir.to_str()).map(|d| d.join("assets")).filter(|d| d.is_dir());
+    let props_file = crate::live_scene::scene_properties_path(&item.workshop_id).filter(|p| p.is_file());
+
+    let mut worker_cmd = Command::new(&exe);
+    worker_cmd
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg("--record-live-scene")
+        .arg(dir)
+        .arg("--width").arg(max_w.to_string())
+        .arg("--height").arg(max_h.to_string())
+        .arg("--fps").arg(fps.to_string())
+        .arg("--frames").arg(frames.to_string())
+        .arg("--warmup").arg(warmup.to_string());
+    if let Some(a) = &assets { worker_cmd.arg("--assets").arg(a); }
+    if let Some(p) = &props_file { worker_cmd.arg("--props-file").arg(p); }
+    let mut worker = worker_cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 2D 场景{label}失败：{e}"))?;
+    assign_child_to_job(&worker);
+    let (err_buf, mut err_handle) = drain_pipe_bounded(worker.stderr.take(), 4096);
+    let w_out_raw = worker.stdout.take().ok_or_else(|| format!("无法读取场景{label}流。"))?;
+    let (hdr, stdout) = match read_pipe_header_cancellable(w_out_raw, timeout, cancel) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = worker.kill();
+            let _ = worker.wait();
+            if let Some(h) = err_handle.take() { let _ = h.join(); }
+            if e == CANCELLED_ERR { return Err(e); }
+            let detail = err_buf.lock().ok().map(|g| g.clone()).unwrap_or_default();
+            return Err(if !detail.is_empty() { detail } else { format!("2D 场景{label}初始化失败：{e}") });
+        }
+    };
+    let width = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let height = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if width < 2 || height < 2 || width > 7680 || height > 7680 {
+        let _ = worker.kill();
+        let _ = worker.wait();
+        if let Some(h) = err_handle.take() { let _ = h.join(); }
+        return Err(format!("2D 场景{label}尺寸异常。"));
+    }
+    Ok(LiveSceneRecorderChild { worker, stdout, err_buf, err_handle, width, height })
+}
+
+fn read_pipe_header_cancellable(
+    mut out: std::process::ChildStdout,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<([u8; 8], std::process::ChildStdout), String> {
+    use std::io::Read;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("wallpull-scene-hdr".into())
+        .spawn(move || {
+            let mut hdr = [0u8; 8];
+            let res = out.read_exact(&mut hdr).map(|()| (hdr, out)).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    let started = std::time::Instant::now();
+    loop {
+        if cancel.load(Ordering::SeqCst) { return Err(CANCELLED_ERR.to_string()); }
+        if started.elapsed() > timeout { return Err("2D 场景渲染器初始化响应超时。".to_string()); }
+        match rx.recv_timeout(Duration::from_millis(80)) {
+            Ok(res) => return res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("2D 场景渲染管道意外关闭。".to_string()),
+        }
+    }
+}
+
+pub fn record_scene_to_video<FProgress: FnMut(ToolboxProgressPayload)>(
+    item: &WallpaperItem,
+    opts: &SceneRecordOptions,
+    output_mp4: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: FProgress,
+) -> Result<(u32, u32, u64), String> {
+    use std::io::{Read, Write};
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let ffmpeg = find_executable("ffmpeg.exe")
+        .ok_or_else(|| "未检测到 FFmpeg，请在「设置 → 常规与目录」或工具箱顶部点击「一键下载安装」自动配置。".to_string())?;
+    let duration_secs = opts.duration_secs.clamp(3, 30);
+    let fps = if opts.fps <= 30 { 30 } else { 60 };
+    let total_frames = duration_secs * fps;
+    let warmup_frames = fps;
+    let (max_w, max_h) = match opts.resolution.trim().to_ascii_lowercase().as_str() {
+        "1080p" => (1920u32, 1080u32),
+        "2k" => (2560u32, 1440u32),
+        "4k" | "original" => (3840u32, 2160u32),
+        _ => (1920u32, 1080u32),
+    };
+
+    on_progress(ToolboxProgressPayload {
+        task_kind: "scene-record".into(),
+        message: format!("正在初始化 2D 场景渲染器：{}…", item.title),
+        current_index: 0,
+        total_count: total_frames as usize,
+        file_percent: Some(0.0),
+        overall_percent: Some(2.0),
+        saved_bytes: None,
+        eta_seconds: None,
+        cancellable: true,
+    });
+
+    let LiveSceneRecorderChild {
+        mut worker, stdout: mut w_out, err_buf: worker_err_buf,
+        err_handle: worker_err_handle, width, height,
+    } = spawn_live_scene_recorder(
+        item, max_w, max_h, fps, total_frames, warmup_frames,
+        Duration::from_secs(30), cancel, "录制器",
+    )?;
+
+    if let Some(parent) = output_mp4.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建导出目录：{e}"))?;
+    }
+    let tmp_mp4 = output_mp4.with_file_name(format!(
+        ".wallpull_rec_{}_{}.mp4",
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let audio_path = if opts.include_audio {
+        ensure_wallpaper_materialized(item);
+        item.audio_paths.as_ref().and_then(|v| v.first()).map(PathBuf::from).filter(|p| p.is_file())
+    } else {
+        None
+    };
+
+    let mut ff_cmd = Command::new(&ffmpeg);
+    ff_cmd.creation_flags(CREATE_NO_WINDOW)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba"])
+        .arg("-s").arg(format!("{width}x{height}"))
+        .arg("-r").arg(fps.to_string())
+        .args(["-i", "pipe:0"]);
+
+    if let Some(ref audio) = audio_path {
+        let fade_start = (duration_secs as f64 - 0.75).max(0.2);
+        ff_cmd
+            .args(["-stream_loop", "-1", "-i"])
+            .arg(audio)
+            .args(["-map", "0:v:0", "-map", "1:a:0", "-t"])
+            .arg(duration_secs.to_string())
+            .args(["-af", &format!("afade=t=in:st=0:d=0.35,afade=t=out:st={fade_start:.2}:d=0.75")])
+            .args(["-c:a", "aac", "-b:a", "192k"]);
+    }
+
+    ff_cmd
+        .args(["-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+        .arg(&tmp_mp4);
+
+    let mut ff = match ff_cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = worker.kill();
+            let _ = worker.wait();
+            if let Some(h) = worker_err_handle { let _ = h.join(); }
+            return Err(format!("启动 FFmpeg 编码器失败：{e}"));
+        }
+    };
+    assign_child_to_job(&ff);
+
+    let (ff_err_buf, ff_err_handle) = drain_pipe_bounded(ff.stderr.take(), 4096);
+    let mut frame_buf = vec![0u8; (width as usize) * (height as usize) * 4];
+    let started = std::time::Instant::now();
+    let mut last_report = std::time::Instant::now() - Duration::from_secs(1);
+
+    let stream_res: Result<(), String> = (|| {
+        let mut ff_in = ff.stdin.take().ok_or("无法连接 FFmpeg 输入流。")?;
+        for idx in 0..total_frames {
+            if cancel.load(Ordering::SeqCst) { return Err(CANCELLED_ERR.to_string()); }
+            w_out.read_exact(&mut frame_buf).map_err(|e| format!("读取第 {} 帧渲染画面失败：{e}", idx + 1))?;
+            ff_in.write_all(&frame_buf).map_err(|e| format!("写入 FFmpeg 编码流失败：{e}"))?;
+            let done = idx + 1;
+            if done == total_frames || last_report.elapsed() >= Duration::from_millis(120) {
+                last_report = std::time::Instant::now();
+                let pct = ((done as f64 / total_frames as f64) * 96.0).clamp(2.0, 96.0);
+                let elapsed = started.elapsed().as_secs_f64();
+                let eta = if done >= 8 && elapsed > 0.3 {
+                    Some(((total_frames - done) as f64 / (done as f64 / elapsed)).ceil() as u64)
+                } else {
+                    None
+                };
+                on_progress(ToolboxProgressPayload {
+                    task_kind: "scene-record".into(),
+                    message: format!("正在渲染 {width}×{height} {fps}fps ({done}/{total_frames} 帧)"),
+                    current_index: done as usize,
+                    total_count: total_frames as usize,
+                    file_percent: Some(pct),
+                    overall_percent: Some(pct),
+                    saved_bytes: None,
+                    eta_seconds: eta,
+                    cancellable: true,
+                });
+            }
+        }
+        let _ = ff_in.flush();
+        Ok(())
+    })();
+
+    if let Err(err) = stream_res {
+        let _ = worker.kill();
+        let _ = ff.kill();
+        let _ = worker.wait();
+        let _ = ff.wait();
+        if let Some(h) = worker_err_handle { let _ = h.join(); }
+        if let Some(h) = ff_err_handle { let _ = h.join(); }
+        remove_file_with_retry(&tmp_mp4);
+        if err == CANCELLED_ERR { return Err(CANCELLED_ERR.to_string()); }
+        let detail = ff_err_buf.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        let w_detail = worker_err_buf.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        return Err(if !w_detail.is_empty() { w_detail } else if !detail.is_empty() { detail } else { err });
+    }
+
+    on_progress(ToolboxProgressPayload {
+        task_kind: "scene-record".into(),
+        message: "正在封装 MP4 视频文件…".into(),
+        current_index: total_frames as usize,
+        total_count: total_frames as usize,
+        file_percent: Some(98.0),
+        overall_percent: Some(98.0),
+        saved_bytes: None,
+        eta_seconds: Some(1),
+        cancellable: false,
+    });
+
+    let _ = worker.wait();
+    let ff_status = ff.wait().map_err(|e| format!("等待 FFmpeg 完成失败：{e}"))?;
+    if let Some(h) = worker_err_handle { let _ = h.join(); }
+    if let Some(h) = ff_err_handle { let _ = h.join(); }
+
+    if !ff_status.success() {
+        remove_file_with_retry(&tmp_mp4);
+        let detail = ff_err_buf.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        return Err(if !detail.is_empty() { format!("视频编码失败：{detail}") } else { "FFmpeg 视频编码失败。".to_string() });
+    }
+
+    let size = fs::metadata(&tmp_mp4).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        remove_file_with_retry(&tmp_mp4);
+        return Err("生成的视频文件为空。".to_string());
+    }
+    if let Err(err) = atomic_commit_file(&tmp_mp4, output_mp4) {
+        remove_file_with_retry(&tmp_mp4);
+        return Err(err);
+    }
+
+    Ok((width, height, size))
+}
+
+pub fn scene_backups_root() -> PathBuf {
+    crate::settings::local_app_data_root().join("SceneBackups")
+}
+
+pub fn scene_backup_pkg_path(workshop_id: &str) -> Option<PathBuf> {
+    let safe: String = workshop_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if safe.is_empty() {
+        return None;
+    }
+    Some(scene_backups_root().join(safe).join("scene.pkg.orig"))
+}
+
+pub fn existing_scene_backup_pkg(workshop_id: &str) -> Option<PathBuf> {
+    let p = scene_backup_pkg_path(workshop_id)?;
+    fs::metadata(&p).ok().filter(|m| m.is_file() && m.len() >= 64).map(|_| p)
+}
+
+pub fn list_backed_up_scene_ids() -> Vec<String> {
+    let mut ids: Vec<String> = fs::read_dir(scene_backups_root())
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let orig = e.path().join("scene.pkg.orig");
+            if fs::metadata(&orig).is_ok_and(|m| m.is_file() && m.len() >= 64) {
+                e.file_name().into_string().ok()
+            } else {
+                None
+            }
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn extract_bracket_id(name: &str) -> Option<&str> {
+    let start = name.rfind('[')?;
+    let rest = &name[start + 1..];
+    let end = rest.find(']')?;
+    let id = &rest[..end];
+    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn purge_deleted_scene_state(workshop_id: &str) {
+    invalidate_scene_disk_caches(workshop_id);
+    if let Some(pf) = crate::live_scene::scene_properties_path(workshop_id) {
+        let _ = fs::remove_file(pf);
+    }
+    if let Some(bak_dir) = scene_backup_pkg_path(workshop_id).and_then(|p| p.parent().map(Path::to_path_buf))
+        && bak_dir.is_dir()
+    {
+        let _ = fs::remove_dir_all(bak_dir);
+    }
+}
+
+fn atomic_copy_pkg_file(src: &Path, dst: &Path) -> Result<(), String> {
+    let expected = fs::metadata(src).map(|m| m.len()).map_err(|e| e.to_string())?;
+    let Some(parent) = dst.parent() else { return Err("无效目标路径".into()); };
+    let tmp = parent.join(format!(".scene.pkg.tmp_{}_{}", std::process::id(), TEMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+    let copied = fs::copy(src, &tmp).map_err(|e| e.to_string());
+    match copied {
+        Ok(written) if written == expected && expected > 0 => {
+            atomic_commit_file(&tmp, dst).inspect_err(|_| remove_file_with_retry(&tmp))
+        }
+        _ => {
+            remove_file_with_retry(&tmp);
+            Err("离线保险箱 scene.pkg 原子同步校验未通过".into())
+        }
+    }
+}
+
+fn sync_offline_vault_scene_pkg(workshop_dir: &Path, workshop_id: &str, target_pkg: &Path, export_dir: &str) {
+    if is_dir_inside_offline_vault(workshop_dir) || cfg!(test) {
+        return;
+    }
+    let we_inst = try_find_install_directory(workshop_dir.to_str());
+    let primary_vault = resolve_vault_directory(export_dir, we_inst.as_deref());
+    let fallback_vault = crate::settings::local_app_data_root().join("OfflineVault");
+    for vault in [primary_vault, fallback_vault] {
+        if let Ok(rd) = fs::read_dir(&vault) {
+            for e in rd.flatten() {
+                let vp = e.path();
+                if vp.is_dir()
+                    && e.file_name().to_str().and_then(extract_bracket_id) == Some(workshop_id)
+                    && vp.join("scene.pkg").is_file()
+                {
+                    let _ = atomic_copy_pkg_file(target_pkg, &vp.join("scene.pkg"));
+                }
+            }
+        }
+    }
+}
+
+fn invalidate_scene_disk_caches(workshop_id: &str) {
+    let digits: String = workshop_id.chars().filter(char::is_ascii_digit).collect();
+    if !digits.is_empty() {
+        let _ = fs::remove_dir_all(cache_root().join("scenes").join(&digits));
+    }
+    let safe_prefix: String = workshop_id
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if !safe_prefix.is_empty()
+        && let Ok(rd) = fs::read_dir(cache_root().join("scene-live-posters"))
+    {
+        let prefix = format!("{safe_prefix}-");
+        for entry in rd.flatten() {
+            if entry.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Atomically upgrades an existing 2D scene wallpaper's `scene.pkg` in-place while preserving a
+/// one-time lossless backup of the pristine original `scene.pkg` in `SceneBackups/<workshop_id>/scene.pkg.orig`.
+pub fn upgrade_scene_pkg_in_place(item: &WallpaperItem, stage_dir: &Path, export_dir: &str) -> Result<PathBuf, String> {
+    let staged_pkg = stage_dir.join("scene.pkg");
+    let staged_meta = fs::metadata(&staged_pkg).map_err(|e| format!("找不到超分后的 scene.pkg：{e}"))?;
+    if !staged_meta.is_file() || staged_meta.len() < 64 {
+        return Err("超分后的 scene.pkg 无效或已损坏。".to_string());
+    }
+    let workshop_dir = Path::new(&item.workshop_directory);
+    if !workshop_dir.is_dir() {
+        return Err("找不到原 2D 壁纸所在的目录。".to_string());
+    }
+    let target_pkg = workshop_dir.join("scene.pkg");
+    let target_meta = fs::symlink_metadata(&target_pkg).map_err(|e| format!("找不到原壁纸的 scene.pkg：{e}"))?;
+    if is_metadata_reparse(&target_meta) || !target_meta.is_file() {
+        return Err("原壁纸 scene.pkg 状态异常，已拒绝原地替换以保护数据安全。".to_string());
+    }
+
+    if existing_scene_backup_pkg(&item.workshop_id).is_none() {
+        let backup_pkg = scene_backup_pkg_path(&item.workshop_id)
+            .ok_or_else(|| "无法为当前壁纸生成备份标识。".to_string())?;
+        let backup_dir = backup_pkg.parent().ok_or("无效的备份目录路径。")?;
+        fs::create_dir_all(backup_dir).map_err(|e| format!("无法创建原版备份目录：{e}"))?;
+        let tmp_bak = backup_dir.join(format!("scene.pkg.orig.{}.tmp", std::process::id()));
+        let copied = fs::copy(&target_pkg, &tmp_bak).map_err(|e| format!("备份原版 scene.pkg 失败：{e}"))?;
+        if copied != target_meta.len() {
+            let _ = fs::remove_file(&tmp_bak);
+            return Err("备份原版 scene.pkg 字节校验不一致，已中止升级。".to_string());
+        }
+        if let Err(err) = atomic_commit_file(&tmp_bak, &backup_pkg) {
+            let _ = fs::remove_file(&tmp_bak);
+            return Err(format!("提交原版 scene.pkg 备份失败：{err}"));
+        }
+    }
+
+    let tmp_target = workshop_dir.join(format!(".scene.pkg.wallpull_up_{}.tmp", std::process::id()));
+    fs::copy(&staged_pkg, &tmp_target).map_err(|e| format!("写入新场景包临时文件失败：{e}"))?;
+    if let Err(err) = atomic_commit_file(&tmp_target, &target_pkg) {
+        let _ = fs::remove_file(&tmp_target);
+        return Err(format!("替换原壁纸 scene.pkg 失败（若壁纸正在运行占用，请先切换桌面壁纸后重试）：{err}"));
+    }
+
+    invalidate_scene_disk_caches(&item.workshop_id);
+    sync_managed_scene_project_sha_if_present(workshop_dir, &target_pkg);
+    let staged_preview = stage_dir.join("preview.jpg");
+    if staged_preview.is_file() {
+        if item.workshop_id.starts_with("99") && item.workshop_id.len() >= 15 {
+            let orig_prev = workshop_dir.join("preview.jpg");
+            if orig_prev.is_file()
+                && let Some(bak_dir) = scene_backup_pkg_path(&item.workshop_id).and_then(|p| p.parent().map(Path::to_path_buf))
+            {
+                let bak_prev = bak_dir.join("preview.jpg.orig");
+                if !bak_prev.is_file() {
+                    let _ = fs::copy(&orig_prev, &bak_prev);
+                }
+            }
+            let _ = fs::copy(&staged_preview, &orig_prev);
+        }
+        if let Some(poster_dst) = crate::live_scene::scene_live_poster_path(&item.workshop_id, workshop_dir) {
+            if let Some(parent) = poster_dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(&staged_preview, &poster_dst);
+        }
+    }
+    sync_offline_vault_scene_pkg(workshop_dir, &item.workshop_id, &target_pkg, export_dir);
+    Ok(workshop_dir.to_path_buf())
+}
+
+fn sync_managed_scene_project_sha_if_present(workshop_dir: &Path, target_pkg: &Path) {
+    let pj_path = workshop_dir.join("project.json");
+    let Ok(bytes) = fs::read(&pj_path) else { return };
+    let Ok(mut pj) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return };
+    if pj.get("wallpullSha256").is_none() {
+        return;
+    }
+    if let Ok(sha) = stream_file_sha256(target_pkg)
+        && let Some(obj) = pj.as_object_mut()
+    {
+        obj.insert("wallpullSha256".into(), serde_json::Value::String(sha));
+        if let Ok(updated) = serde_json::to_vec_pretty(&pj) {
+            let _ = fs::write(&pj_path, updated);
+        }
+    }
+}
+
+/// Atomically restores the pristine original `scene.pkg` from `SceneBackups/<workshop_id>/scene.pkg.orig`
+/// and removes the backup once verified.
+pub fn restore_scene_pkg_backup(item: &WallpaperItem, export_dir: &str) -> Result<PathBuf, String> {
+    let backup_pkg = existing_scene_backup_pkg(&item.workshop_id)
+        .ok_or_else(|| "未找到该 2D 壁纸的原版备份文件。".to_string())?;
+    let bak_len = fs::metadata(&backup_pkg).map(|m| m.len()).unwrap_or(0);
+    let workshop_dir = Path::new(&item.workshop_directory);
+    if !workshop_dir.is_dir() {
+        return Err("找不到该 2D 壁纸所在的目录。".to_string());
+    }
+    let target_pkg = workshop_dir.join("scene.pkg");
+    if let Ok(meta) = fs::symlink_metadata(&target_pkg)
+        && is_metadata_reparse(&meta)
+    {
+        return Err("目标 scene.pkg 为符号链接或重解析点，已拒绝覆盖。".to_string());
+    }
+    let tmp_restore = workshop_dir.join(format!(".scene.pkg.wallpull_restore_{}.tmp", std::process::id()));
+    let copied = fs::copy(&backup_pkg, &tmp_restore).map_err(|e| format!("读取原版备份失败：{e}"))?;
+    if copied != bak_len {
+        let _ = fs::remove_file(&tmp_restore);
+        return Err("原版备份读取长度不一致，已中止还原。".to_string());
+    }
+    if let Err(err) = atomic_commit_file(&tmp_restore, &target_pkg) {
+        let _ = fs::remove_file(&tmp_restore);
+        return Err(format!("还原原版 scene.pkg 失败：{err}"));
+    }
+    if let Some(bak_dir) = backup_pkg.parent() {
+        let bak_prev = bak_dir.join("preview.jpg.orig");
+        if bak_prev.is_file() {
+            let _ = fs::copy(&bak_prev, workshop_dir.join("preview.jpg"));
+        }
+        let _ = fs::remove_dir_all(bak_dir);
+    }
+    sync_offline_vault_scene_pkg(workshop_dir, &item.workshop_id, &target_pkg, export_dir);
+    invalidate_scene_disk_caches(&item.workshop_id);
+    sync_managed_scene_project_sha_if_present(workshop_dir, &target_pkg);
+    Ok(workshop_dir.to_path_buf())
+}
+
+pub fn capture_scene_snapshot_png(
+    item: &WallpaperItem,
+    max_w: u32,
+    max_h: u32,
+    dest_png: &Path,
+    cancel: &AtomicBool,
+) -> Result<(u32, u32), String> {
+    use std::io::Read;
+
+    let mut rec = spawn_live_scene_recorder(
+        item, max_w.clamp(320, 5120), max_h.clamp(240, 5120), 30, 1, 18,
+        Duration::from_secs(25), cancel, "快照渲染器",
+    )?;
+    let (width, height) = (rec.width, rec.height);
+    if cancel.load(Ordering::SeqCst) {
+        rec.abort();
+        return Err(CANCELLED_ERR.to_string());
+    }
+    let byte_len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    let mut rgba = vec![0u8; byte_len];
+    if let Err(e) = rec.stdout.read_exact(&mut rgba) {
+        rec.abort();
+        return Err(format!("读取 2D 场景帧数据失败：{e}"));
+    }
+    let _ = rec.worker.wait();
+    if let Some(h) = rec.err_handle.take() { let _ = h.join(); }
+
+    let mut rgb = vec![0u8; (width as usize) * (height as usize) * 3];
+    for (dst, px) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(rgba.as_chunks::<4>().0) {
+        *dst = [px[0], px[1], px[2]];
+    }
+    if let Some(parent) = dest_png.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let out_file = fs::File::create(dest_png).map_err(|e| format!("创建 2D 场景快照文件失败：{e}"))?;
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        std::io::BufWriter::with_capacity(256 * 1024, out_file),
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Sub,
+    );
+    image::ImageEncoder::write_image(encoder, &rgb, width, height, image::ColorType::Rgb8.into())
+        .map_err(|e| format!("保存 2D 场景快照失败：{e}"))?;
+    Ok((width, height))
+}
+
 pub fn resolve_target_items(
     ids: &[String],
     wallpapers: &std::collections::HashMap<String, WallpaperItem>,
@@ -1996,11 +2945,10 @@ pub fn resolve_target_items(
     let mut seen_ids = HashSet::new();
     let mut out = Vec::new();
     for id in ids {
-        if let Some(item) = wallpapers.get(id) {
-            if seen_ids.insert(item.id.clone()) {
+        if let Some(item) = wallpapers.get(id)
+            && seen_ids.insert(item.id.clone()) {
                 out.push(item.clone());
             }
-        }
     }
     out
 }
@@ -2090,5 +3038,22 @@ mod tests {
         assert!(!has_update);
         assert!(!tag.is_empty());
         assert!(url.contains("/releases/tag/"));
+    }
+
+    #[test]
+    fn get_safe_file_name_guards_reserved_names_and_trailing_dots() {
+        assert_eq!(get_safe_file_name("CON", "fb"), "_CON");
+        assert_eq!(get_safe_file_name("nul.txt", "fb"), "_nul.txt");
+        let dotted = format!("{}.trailing", "a".repeat(89));
+        assert!(!get_safe_file_name(&dotted, "fb").ends_with('.'));
+    }
+
+    #[test]
+    fn resolve_vault_directory_stays_outside_we_projects() {
+        let we = Path::new(r"E:\SteamLibrary\steamapps\common\wallpaper_engine");
+        let inside = r"E:\SteamLibrary\steamapps\common\wallpaper_engine\projects\myprojects";
+        let resolved = resolve_vault_directory(inside, Some(we));
+        assert!(!looks_like_we_scan_path(&resolved));
+        assert!(is_offline_vault_root(&resolved));
     }
 }

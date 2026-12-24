@@ -1,31 +1,58 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
-pub fn is_reparse_point(path: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
+#[inline]
+pub fn is_metadata_reparse(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
+pub fn is_reparse_point(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| is_metadata_reparse(&m))
+}
+
 pub fn strip_verbatim_prefix(s: &str) -> String {
-    let trimmed = s.trim();
-    if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+    } else if let Some(rest) = t.strip_prefix(r"\\?\") {
         rest.to_string()
     } else {
-        trimmed.to_string()
+        t.to_string()
     }
 }
 
 pub fn clean_path_str(p: &Path) -> String {
     let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
     strip_verbatim_prefix(&abs.to_string_lossy())
+}
+
+pub fn canonical_path_key(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        String::new()
+    } else {
+        clean_path_str(Path::new(t))
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase()
+    }
+}
+
+pub fn parse_resolution_dims(res: Option<&str>) -> Option<(i64, i64)> {
+    let mut parts = res?.split(['×', 'x', 'X']);
+    let w = parts.next()?.trim().parse::<i64>().ok()?;
+    let h = parts.next()?.trim().parse::<i64>().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+#[inline]
+#[allow(dead_code)]
+pub fn parse_pixel_count(res: Option<&str>) -> i64 {
+    parse_resolution_dims(res).map_or(0, |(w, h)| w.saturating_mul(h))
 }
 
 pub fn default_export_directory() -> String {
@@ -39,45 +66,30 @@ pub fn default_export_directory() -> String {
     "壁纸".to_string()
 }
 
-fn default_true() -> bool {
-    true
+macro_rules! def_str {
+    ($($name:ident => $val:expr),* $(,)?) => {
+        $(fn $name() -> String { $val.to_string() })*
+    };
 }
-fn default_card_mode() -> String {
-    "tilt".to_string()
-}
-fn default_spark_size() -> i64 {
-    100
-}
-fn default_spark_color() -> String {
-    "#7c3aed".to_string()
-}
-fn default_selection_border_mode() -> String {
-    "snake".to_string()
-}
-fn default_hw_accel_mode() -> String {
-    "gpu".to_string()
-}
-fn default_theme_mode() -> String {
-    "light".to_string()
-}
-fn default_nav_style() -> String {
-    "island".to_string()
-}
-fn default_toolbox_layout() -> String {
-    "bento".to_string()
-}
-fn default_localsend_alias() -> String {
-    "WallPull PC".to_string()
-}
-fn default_all() -> String {
-    "all".to_string()
-}
-fn default_sort_default() -> String {
-    "default".to_string()
-}
-fn default_gallery_card_layout() -> String {
-    "square".to_string()
-}
+
+fn default_true() -> bool { true }
+fn default_spark_size() -> i64 { 100 }
+def_str!(
+    default_card_mode => "tilt",
+    default_card_drag_mode => "spline",
+    default_spark_color => "#7c3aed",
+    default_selection_border_mode => "snake",
+    default_hw_accel_mode => "gpu",
+    default_theme_mode => "light",
+    default_nav_style => "island",
+    default_toolbox_layout => "sidebar",
+    default_localsend_alias => "WallPull PC",
+    default_all => "all",
+    default_sort_default => "default",
+    default_gallery_card_layout => "square",
+    default_gallery_2d_preview_mode => "all",
+    default_boss_key_shortcut => "Ctrl+Alt+B",
+);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +98,10 @@ pub struct TrustedLanPeer {
     pub alias: String,
     pub incoming_token: String,
     pub outgoing_token: String,
+    #[serde(default)]
+    pub last_ip: String,
+    #[serde(default)]
+    pub last_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +121,8 @@ pub struct AppSettings {
     pub hover_video_preview: bool,
     #[serde(default = "default_card_mode")]
     pub card_mode: String,
+    #[serde(default = "default_card_drag_mode")]
+    pub card_drag_mode: String,
     #[serde(default = "default_spark_size")]
     pub spark_size_percent: i64,
     #[serde(default = "default_spark_color")]
@@ -121,6 +139,12 @@ pub struct AppSettings {
     pub toolbox_layout: String,
     #[serde(default)]
     pub close_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub boss_key_enabled: bool,
+    #[serde(default = "default_boss_key_shortcut")]
+    pub boss_key_shortcut: String,
+    #[serde(default = "default_true")]
+    pub boss_key_hide_window: bool,
     #[serde(default)]
     pub show_archived_badge: bool,
     #[serde(default)]
@@ -147,8 +171,16 @@ pub struct AppSettings {
     pub localsend_trusted_peers: Vec<TrustedLanPeer>,
     #[serde(default)]
     pub custom_ffmpeg_path: Option<String>,
+    #[serde(default)]
+    pub custom_cache_directory: Option<String>,
     #[serde(default = "default_gallery_card_layout")]
     pub gallery_card_layout: String,
+    #[serde(default = "default_gallery_2d_preview_mode")]
+    pub gallery_2d_preview_mode: String,
+    #[serde(default)]
+    pub custom_titles: HashMap<String, String>,
+    #[serde(default)]
+    pub hidden_ids: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -161,6 +193,7 @@ impl Default for AppSettings {
             high_quality_video_previews: true,
             hover_video_preview: true,
             card_mode: default_card_mode(),
+            card_drag_mode: default_card_drag_mode(),
             spark_size_percent: default_spark_size(),
             spark_color: default_spark_color(),
             selection_border_mode: default_selection_border_mode(),
@@ -169,6 +202,9 @@ impl Default for AppSettings {
             navigation_style: default_nav_style(),
             toolbox_layout: default_toolbox_layout(),
             close_to_tray: false,
+            boss_key_enabled: true,
+            boss_key_shortcut: default_boss_key_shortcut(),
+            boss_key_hide_window: true,
             show_archived_badge: false,
             favorite_ids: Vec::new(),
             localsend_enabled: true,
@@ -182,7 +218,11 @@ impl Default for AppSettings {
             localsend_pair_pin: String::new(),
             localsend_trusted_peers: Vec::new(),
             custom_ffmpeg_path: None,
+            custom_cache_directory: None,
             gallery_card_layout: default_gallery_card_layout(),
+            gallery_2d_preview_mode: default_gallery_2d_preview_mode(),
+            custom_titles: HashMap::new(),
+            hidden_ids: Vec::new(),
         }
     }
 }
@@ -205,11 +245,7 @@ pub struct MediaInfo {
 
 impl MediaInfo {
     pub fn resolution(&self) -> Option<String> {
-        if self.width > 0 && self.height > 0 {
-            Some(format!("{} × {}", self.width, self.height))
-        } else {
-            None
-        }
+        (self.width > 0 && self.height > 0).then(|| format!("{} × {}", self.width, self.height))
     }
 }
 
@@ -275,6 +311,8 @@ pub struct WallpaperItem {
     pub color_bucket: Option<String>,
     #[serde(default)]
     pub visual_fingerprint: Option<CachedVisualFingerprint>,
+    #[serde(default)]
+    pub subscribed_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +324,8 @@ pub struct WallpaperScanEntry {
     pub message: String,
     #[serde(default)]
     pub item_count: usize,
+    #[serde(default)]
+    pub workshop_directory: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,6 +358,12 @@ pub struct WallpaperScanCacheProject {
     pub source_sig: Option<(u64, u64)>,
     #[serde(default)]
     pub pkg_sig: Option<(u64, u64)>,
+    #[serde(default)]
+    pub cached_scene_layers: Option<bool>,
+    #[serde(default)]
+    pub cached_runnable: Option<bool>,
+    #[serde(default)]
+    pub cached_extra: Option<WorkshopExtraMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,14 +416,14 @@ pub struct SceneLayerManifest {
     pub groups: Vec<SceneLayerGroup>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkshopPropertyOption {
     pub label: String,
     pub value: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkshopUserProperty {
     pub key: String,
@@ -391,18 +437,14 @@ pub struct WorkshopUserProperty {
     pub max: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkshopExtraMetadata {
     pub content_rating: String,
+    #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
     pub properties: Vec<WorkshopUserProperty>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ItemPrecomputedMeta {
-    pub has_scene_layers: bool,
-    pub is_archived_offline: bool,
-    pub extra: WorkshopExtraMetadata,
 }
 
 impl Default for WorkshopExtraMetadata {
@@ -413,6 +455,17 @@ impl Default for WorkshopExtraMetadata {
             properties: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ItemPrecomputedMeta {
+    pub has_scene_layers: bool,
+    pub can_run_original: bool,
+    pub is_archived_offline: bool,
+    pub is_vault_only: bool,
+    pub is_we_local_project: bool,
+    pub live_poster_path: Option<String>,
+    pub extra: WorkshopExtraMetadata,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -444,13 +497,17 @@ pub struct WallpaperPayloadItem {
     pub has_audio: bool,
     pub has_preview: bool,
     pub has_scene_layers: bool,
+    pub can_run_original: bool,
     pub asset_count: usize,
     pub content_rating: String,
     pub tags: Vec<String>,
     pub customizable_count: usize,
     pub is_archived_offline: bool,
+    pub is_vault_only: bool,
+    pub is_we_local_project: bool,
     pub is_slimmable_mp4: bool,
     pub color_bucket: Option<String>,
+    pub subscribed_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]

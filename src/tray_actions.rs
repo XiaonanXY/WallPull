@@ -33,8 +33,8 @@ pub fn pick_random_wallpaper<'a>(
 
     candidates.sort_by(|a, b| a.id.cmp(&b.id));
 
-    if candidates.len() >= 2 {
-        if let Some(prev) = last_id {
+    if candidates.len() >= 2
+        && let Some(prev) = last_id {
             let filtered: Vec<&WallpaperItem> = candidates
                 .iter()
                 .copied()
@@ -44,7 +44,6 @@ pub fn pick_random_wallpaper<'a>(
                 candidates = filtered;
             }
         }
-    }
 
     let idx = (seed as usize) % candidates.len();
     Some(candidates[idx])
@@ -74,6 +73,7 @@ mod tests {
             audio_paths: None,
             color_bucket: None,
             visual_fingerprint: None,
+            subscribed_at: 0,
         }
     }
 

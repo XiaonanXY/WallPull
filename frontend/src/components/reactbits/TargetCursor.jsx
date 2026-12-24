@@ -1,52 +1,49 @@
-'use client';
+import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { clamp, prefersReducedMotion } from '../../appConfig.js'
 
-import { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
-import './TargetCursor.css';
+const CORNER_ANGLES = [0, 90, 180, 270]
+const QUARTER = Math.PI / 2
 
-const CORNER_ANGLES = [0, 90, 180, 270];
-const QUARTER = Math.PI / 2;
-
-const spring = (state, goal, stiffness, damping, dt) => {
-  const steps = 2;
-  const h = dt / steps;
-  for (let i = 0; i < steps; i++) {
-    state.v += (stiffness * (goal - state.x) - damping * state.v) * h;
-    state.x += state.v * h;
+const spring = (s, goal, k, c, dt) => {
+  const h = dt / 2
+  for (let i = 0; i < 2; i += 1) {
+    s.v += (k * (goal - s.x) - c * s.v) * h
+    s.x += s.v * h
   }
-};
+}
 
-const resolveElement = value => (value && 'current' in value ? value.current : value) || null;
+function readTargetRect(el) {
+  if (!el || !el.isConnected) return null
+  return el.__wpProjectedRect || el.getBoundingClientRect()
+}
 
-const TargetCursor = ({
+export default function TargetCursor({
   targetSelector = '.cursor-target',
-  cursorColor = '#ffffff',
-  cursorColorOnTarget,
+  cursorColor = '#18181b',
+  haloColor = 'rgba(255, 255, 255, 0.85)',
   spinDuration = 2,
-  hoverDuration = 0.2,
+  hoverDuration = 0.14,
   parallaxOn = true,
   hideDefaultCursor = true,
-  size = 36,
-  cornerSize = 12,
-  thickness = 3,
-  padding = 6,
+  size = 30,
+  cornerSize = 10,
+  thickness = 2.5,
+  padding = 5,
   matchRadius = true,
   dotSize = 4,
-  blendMode = 'difference',
-  showLabel = true,
   clickEffect = true,
-  container
-}) => {
-  const [host, setHost] = useState(null);
-  const rootRef = useRef(null);
-  const cornerRefs = useRef([]);
-  const dotRef = useRef(null);
-  const labelRef = useRef(null);
-  const wakeRef = useRef(null);
-  const settings = {
+}) {
+  const [host, setHost] = useState(null)
+  const rootRef = useRef(null)
+  const reticleRef = useRef(null)
+  const rotorRef = useRef(null)
+  const cornerRefs = useRef([])
+  const dotRef = useRef(null)
+  const wakeRef = useRef(null)
+  const settingsRef = useRef(null)
+  settingsRef.current = {
     targetSelector,
-    cursorColor,
-    cursorColorOnTarget,
     spinDuration,
     hoverDuration: Math.max(0.05, hoverDuration),
     parallaxOn,
@@ -57,368 +54,483 @@ const TargetCursor = ({
     padding,
     matchRadius,
     dotSize: Math.max(0, dotSize),
-    showLabel,
     clickEffect,
-    container
-  };
-  const settingsRef = useRef(settings);
-  settingsRef.current = settings;
+  }
 
   useEffect(() => {
-    const finePointer = window.matchMedia('(hover: hover) and (pointer: fine)');
-    const update = () => setHost(finePointer.matches ? document.body : null);
-    update();
-    finePointer.addEventListener('change', update);
-    return () => finePointer.removeEventListener('change', update);
-  }, []);
+    const mq = window.matchMedia('(hover: hover) and (pointer: fine)')
+    const sync = () => setHost(mq.matches ? document.body : null)
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [])
 
   useEffect(() => {
-    const root = rootRef.current;
-    if (!host || !root) return undefined;
+    const root = rootRef.current
+    const reticle = reticleRef.current
+    const rotor = rotorRef.current
+    if (!host || !root || !reticle || !rotor) return undefined
 
-    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const style = document.createElement('style');
-    document.head.appendChild(style);
+    const style = document.createElement('style')
+    document.head.appendChild(style)
 
-    const pointer = { x: 0, y: 0, inside: false, seen: false, pressed: false };
-    const centerX = { x: 0, v: 0 };
-    const centerY = { x: 0, v: 0 };
-    const halfW = { x: 0, v: 0 };
-    const halfH = { x: 0, v: 0 };
-    const radius = { x: 0, v: 0 };
-    const turn = { x: 0, v: 0 };
-    const lock = { x: 0, v: 0 };
-    const press = { x: 0, v: 0 };
-    const presence = { x: 0, v: 0 };
-    let target = null;
-    let targetRadius = 0;
-    let quarter = 0;
-    let spinSpeed = 0;
-    let raf = 0;
-    let last = 0;
-    let lastLabel = '';
-    let lastColor = '';
-    let lastScope = null;
-    let alive = true;
-    let clickRaf = 0;
+    const pointer = { x: 0, y: 0, inside: false, seen: false, pressed: false, evTarget: null, dirtyHit: false }
+    const cx = { x: 0, v: 0 }
+    const cy = { x: 0, v: 0 }
+    const hw = { x: 0, v: 0 }
+    const hh = { x: 0, v: 0 }
+    const turn = { x: 0, v: 0 }
+    const press = { x: 0, v: 0 }
+    const pres = { x: 0, v: 0 }
 
-    const scopeOf = () => resolveElement(settingsRef.current.container);
+    let target = null
+    let cachedRect = null
+    let targetDynamic = false
+    let calmFrames = 0
+    let quarter = 0
+    let spinSpeed = 0
+    let raf = 0
+    let last = 0
+    let alive = true
+    let clickRaf = 0
+
+    let isCssSpinning = false
+    let cssSpinStart = 0
+    let cssSpinFromRad = 0
+    let cssSpinSpeed = 0
+
+    let lastRadiusKey = ''
+    let lastOpacity = ''
+    let dotScaleStr = '1.000'
+    let lastDotTf = ''
+    let lastReticleTf = ''
+    let lastCornerWH = ''
+
+    root.style.visibility = 'hidden'
+    reticle.style.opacity = '0'
+    if (dotRef.current) dotRef.current.style.opacity = '0'
+
+    const applyCornerRadius = rVal => {
+      const rKey = clamp(rVal, 0, settingsRef.current.cornerSize).toFixed(1)
+      if (rKey === lastRadiusKey) return
+      lastRadiusKey = rKey
+      for (let i = 0; i < 4; i += 1) {
+        if (cornerRefs.current[i]) cornerRefs.current[i].style.borderTopLeftRadius = `${rKey}px`
+      }
+    }
+
+    const paintCorners = (w, h) => {
+      const whKey = `${w.toFixed(1)},${h.toFixed(1)}`
+      if (whKey === lastCornerWH) return
+      lastCornerWH = whKey
+      const offsets = [[-w, -h], [w, -h], [w, h], [-w, h]]
+      for (let i = 0; i < 4; i += 1) {
+        const corner = cornerRefs.current[i]
+        if (!corner) continue
+        const [lx, ly] = offsets[i]
+        corner.style.transform = `translate3d(${lx.toFixed(2)}px, ${ly.toFixed(2)}px, 0) rotate(${CORNER_ANGLES[i]}deg)`
+      }
+    }
+
+    const paintReticle = (x, y) => {
+      const tf = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0)`
+      if (tf !== lastReticleTf) {
+        lastReticleTf = tf
+        reticle.style.transform = tf
+      }
+    }
+
+    const paintDot = () => {
+      if (!dotRef.current) return
+      const tf = `translate3d(${pointer.x}px, ${pointer.y}px, 0) translate(-50%, -50%) scale(${dotScaleStr})`
+      if (tf !== lastDotTf) {
+        lastDotTf = tf
+        dotRef.current.style.transform = tf
+      }
+    }
+
+    const stopCssSpin = () => {
+      if (!isCssSpinning) return
+      const elapsedSec = Math.max(0, (performance.now() - cssSpinStart) / 1000)
+      turn.x = cssSpinFromRad + elapsedSec * cssSpinSpeed
+      turn.v = cssSpinSpeed
+      spinSpeed = cssSpinSpeed
+      isCssSpinning = false
+      rotor.classList.remove('is-css-spinning')
+      rotor.style.transform = `rotate(${((turn.x * 180) / Math.PI).toFixed(2)}deg)`
+    }
+
+    const startCssSpin = (now, durationSec) => {
+      if (isCssSpinning || durationSec <= 0) return
+      const normRad = ((turn.x % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)
+      turn.x = normRad
+      cssSpinFromRad = normRad
+      cssSpinStart = now
+      cssSpinSpeed = (Math.PI * 2) / durationSec
+      rotor.style.transform = ''
+      rotor.style.setProperty('--tc-spin-from', `${((normRad * 180) / Math.PI).toFixed(2)}deg`)
+      rotor.style.setProperty('--tc-spin-dur', `${durationSec}s`)
+      rotor.classList.add('is-css-spinning')
+      isCssSpinning = true
+    }
+
+    const ro = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => {
+          if (target) {
+            cachedRect = readTargetRect(target)
+            wake()
+          }
+        })
+      : null
 
     const hideCursor = () => {
-      const s = settingsRef.current;
-      const scope = scopeOf();
-      if (scope !== lastScope) {
-        lastScope?.removeAttribute('data-target-cursor-scope');
-        scope?.setAttribute('data-target-cursor-scope', '');
-        lastScope = scope;
-      }
-      const selector = scope ? '[data-target-cursor-scope]' : 'html';
-      const rule =
-        s.hideDefaultCursor && pointer.inside ? `${selector}, ${selector} * { cursor: none !important; }` : '';
-      if (style.textContent !== rule) style.textContent = rule;
-    };
+      const rule = settingsRef.current.hideDefaultCursor && pointer.inside
+        ? 'html, html * { cursor: none !important; }'
+        : ''
+      if (style.textContent !== rule) style.textContent = rule
+    }
+
+    const isLensActive = () =>
+      document.documentElement.dataset.wpLensActive === '1' || Boolean(document.querySelector('[data-lens-active="true"]'))
 
     const findTarget = (x, y, element) => {
-      if (document.querySelector('[data-lens-active="true"]')) return null;
-
-      const s = settingsRef.current;
-      const node = element || document.elementFromPoint(x, y);
-      const found = node?.closest?.(s.targetSelector) || null;
-      const scope = scopeOf();
-      if (found && scope && !scope.contains(found)) return null;
-      return found;
-    };
+      if (isLensActive()) return null
+      const s = settingsRef.current
+      const node = element && element.nodeType === 1 ? element : document.elementFromPoint(x, y)
+      return node?.closest?.(s.targetSelector) || null
+    }
 
     const lockOn = next => {
-      if (next === target) return;
-      target = next;
+      if (next === target) return
+      if (target && ro) try { ro.unobserve(target) } catch { /* ignore */ }
+      if (next) stopCssSpin()
+      target = next
+      cachedRect = null
+      targetDynamic = Boolean(target?.matches?.('.holo-card__rotor, .fusion-magnet-inner, .wp-compare-knob'))
+      calmFrames = 0
       if (target) {
-        const angle = turn.x;
-        quarter = Math.round(angle / QUARTER);
-        const corner = parseFloat(getComputedStyle(target).borderTopLeftRadius) || 0;
-        targetRadius = corner;
-        spinSpeed = 0;
+        if (ro) try { ro.observe(target) } catch { /* ignore */ }
+        quarter = Math.round(turn.x / QUARTER)
+        const s = settingsRef.current
+        const tr = parseFloat(getComputedStyle(target).borderTopLeftRadius) || 0
+        applyCornerRadius(s.matchRadius ? Math.min(tr + Math.max(0, s.padding), s.cornerSize) : 0)
+        cachedRect = readTargetRect(target)
+        spinSpeed = 0
+      } else {
+        applyCornerRadius(Math.min(2, settingsRef.current.cornerSize / 4))
       }
-    };
+    }
 
     const frame = now => {
-      raf = 0;
-      const s = settingsRef.current;
-      const dt = last ? Math.min(0.05, (now - last) / 1000) : 1 / 60;
-      last = now;
+      raf = 0
+      const s = settingsRef.current
+      const dt = last ? Math.min(0.05, (now - last) / 1000) : 1 / 60
+      last = now
 
-      if (target && !target.isConnected) lockOn(null);
-      let rect = target ? target.getBoundingClientRect() : null;
+      if (pointer.dirtyHit) {
+        pointer.dirtyHit = false
+        lockOn(pointer.inside ? findTarget(pointer.x, pointer.y, pointer.evTarget) : null)
+      }
+      if (target && !target.isConnected) lockOn(null)
+
+      let rect = null
+      if (target) {
+        if (!cachedRect || targetDynamic) {
+          const nextRect = readTargetRect(target)
+          if (
+            nextRect && cachedRect &&
+            Math.abs(nextRect.left - cachedRect.left) < 0.08 &&
+            Math.abs(nextRect.top - cachedRect.top) < 0.08 &&
+            Math.abs(nextRect.width - cachedRect.width) < 0.08 &&
+            Math.abs(nextRect.height - cachedRect.height) < 0.08
+          ) {
+            calmFrames += 1
+          } else {
+            calmFrames = 0
+          }
+          cachedRect = nextRect
+        }
+        rect = cachedRect
+      }
       if (
-        target &&
-        rect &&
-        pointer.inside &&
-        !pointer.pressed &&
-        (rect.width <= 0 ||
-          rect.height <= 0 ||
-          pointer.x < rect.left - 8 ||
-          pointer.x > rect.right + 8 ||
-          pointer.y < rect.top - 8 ||
-          pointer.y > rect.bottom + 8)
+        target && rect && pointer.inside && !pointer.pressed &&
+        (rect.width <= 0 || rect.height <= 0 ||
+          pointer.x < rect.left - 8 || pointer.x > rect.right + 8 ||
+          pointer.y < rect.top - 8 || pointer.y > rect.bottom + 8)
       ) {
-        lockOn(findTarget(pointer.x, pointer.y, null));
-        rect = target ? target.getBoundingClientRect() : null;
+        lockOn(findTarget(pointer.x, pointer.y, null))
+        rect = target ? cachedRect || readTargetRect(target) : null
       }
-      const lensActive = Boolean(document.querySelector('[data-lens-active="true"]'));
-      const locked = !!rect && pointer.inside && !lensActive;
-      const snapW = 4.6 / s.hoverDuration;
-      const snapK = snapW * snapW;
-      const snapC = 2 * 0.62 * snapW;
 
-      spring(presence, pointer.inside && !lensActive ? 1 : 0, 260, 32, dt);
-      spring(lock, locked ? 1 : 0, snapK, 2 * snapW, dt);
-      spring(press, pointer.pressed && s.clickEffect ? 1 : 0, 900, 40, dt);
+      const ds = document.documentElement.dataset
+      const lensActive = isLensActive()
+      const springActive = ds.wpSpringDragging === '1' || ds.wpSpringActive === '1'
+      if (springActive && target) { lockOn(null); rect = null }
 
-      let goalX = pointer.x;
-      let goalY = pointer.y;
-      let goalW = s.size / 2;
-      let goalH = s.size / 2;
-      let goalR = Math.min(2, s.cornerSize / 4);
+      const locked = Boolean(rect && pointer.inside && !lensActive && !springActive)
+      const snapW = 4.6 / s.hoverDuration
+      const snapK = snapW * snapW
+      const snapC = 2 * 0.62 * snapW
+      spring(pres, pointer.inside && !lensActive ? 1 : 0, 260, 32, dt)
+      spring(press, pointer.pressed && s.clickEffect ? 1 : 0, 900, 40, dt)
+
+      let gx = pointer.x
+      let gy = pointer.y
+      let gw = s.size / 2
+      let gh = s.size / 2
+      const isCompareKnob = Boolean(target?.classList?.contains('wp-compare-knob'))
       if (locked) {
-        const cx = rect.left + rect.width / 2;
-        const cy = rect.top + rect.height / 2;
-        const lean = s.parallaxOn ? 0.08 : 0;
-        goalX = cx + (pointer.x - cx) * lean;
-        goalY = cy + (pointer.y - cy) * lean;
-        const odd = Math.abs(quarter) % 2 === 1;
-        const w = rect.width / 2 + s.padding;
-        const h = rect.height / 2 + s.padding;
-        goalW = odd ? h : w;
-        goalH = odd ? w : h;
-        goalR = s.matchRadius ? Math.min(targetRadius + Math.max(0, s.padding), s.cornerSize) : 0;
+        const rx = rect.left + rect.width / 2
+        const ry = rect.top + rect.height / 2
+        const lean = s.parallaxOn && !isCompareKnob && target.tagName !== 'INPUT' && target.tagName !== 'TEXTAREA' && rect.width <= 220 ? 0.06 : 0
+        gx = rx + clamp((pointer.x - rx) * lean, -3.5, 3.5)
+        gy = ry + clamp((pointer.y - ry) * lean, -3.5, 3.5)
+        const odd = Math.abs(quarter) % 2 === 1
+        const rw = rect.width / 2 + s.padding
+        const rh = rect.height / 2 + s.padding
+        gw = odd ? rh : rw
+        gh = odd ? rw : rh
       }
 
-      if (!pointer.inside && presence.x < 0.01) pointer.seen = false;
+      if (!pointer.inside && pres.x < 0.01) pointer.seen = false
       if (!pointer.seen) {
-        centerX.x = goalX;
-        centerY.x = goalY;
-        halfW.x = goalW;
-        halfH.x = goalH;
-        pointer.seen = pointer.inside;
+        cx.x = gx
+        cy.x = gy
+        hw.x = gw
+        hh.x = gh
+        pointer.seen = pointer.inside
       }
-
-      const follow = locked ? snapK : 2200;
-      const followC = locked ? snapC : 2 * Math.sqrt(2200);
-      spring(centerX, goalX, follow, followC, dt);
-      spring(centerY, goalY, follow, followC, dt);
-      spring(halfW, goalW, snapK, snapC, dt);
-      spring(halfH, goalH, snapK, snapC, dt);
-      spring(radius, goalR, snapK, 2 * snapW, dt);
 
       if (locked) {
-        spring(turn, quarter * QUARTER, snapK, snapC, dt);
+        stopCssSpin()
+        const tightFollow = isCompareKnob && pointer.pressed
+        const fk = tightFollow ? 2600 : snapK
+        const fc = tightFollow ? 2 * Math.sqrt(2600) : snapC
+        spring(cx, gx, fk, fc, dt)
+        spring(cy, gy, fk, fc, dt)
       } else {
-        const speed = s.spinDuration > 0 && !reduce ? (Math.PI * 2) / s.spinDuration : 0;
-        spinSpeed += (speed - spinSpeed) * (1 - Math.exp(-dt * 3));
-        turn.v = spinSpeed;
-        turn.x += spinSpeed * dt;
+        cx.x = gx
+        cx.v = 0
+        cy.x = gy
+        cy.v = 0
+      }
+      spring(hw, gw, snapK, snapC, dt)
+      spring(hh, gh, snapK, snapC, dt)
+
+      const reduced = prefersReducedMotion()
+      const wantIdleSpin = pointer.inside && !locked && !lensActive && !document.hidden && s.spinDuration > 0 && !reduced
+      const targetSpinSpeed = wantIdleSpin ? (Math.PI * 2) / s.spinDuration : 0
+
+      if (locked) {
+        spring(turn, quarter * QUARTER, snapK, snapC, dt)
+      } else if (!isCssSpinning) {
+        spinSpeed += (targetSpinSpeed - spinSpeed) * (1 - Math.exp(-dt * 6))
+        turn.v = spinSpeed
+        turn.x += spinSpeed * dt
       }
 
-      const squeeze = 1 - press.x * 0.14;
-      const cos = Math.cos(turn.x);
-      const sin = Math.sin(turn.x);
-      const w = Math.max(0, halfW.x) * squeeze;
-      const h = Math.max(0, halfH.x) * squeeze;
-      const local = [
-        [-w, -h],
-        [w, -h],
-        [w, h],
-        [-w, h]
-      ];
-      const r = Math.max(0, Math.min(radius.x, s.cornerSize));
-      const degrees = (turn.x * 180) / Math.PI;
-      let left = Infinity;
-      let top = Infinity;
-      cornerRefs.current.forEach((corner, i) => {
-        if (!corner) return;
-        const [lx, ly] = local[i];
-        const x = centerX.x + lx * cos - ly * sin;
-        const y = centerY.x + lx * sin + ly * cos;
-        left = Math.min(left, x);
-        top = Math.min(top, y);
-        corner.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0) rotate(${(CORNER_ANGLES[i] + degrees).toFixed(2)}deg)`;
-        corner.style.width = `${s.cornerSize}px`;
-        corner.style.height = `${s.cornerSize}px`;
-        corner.style.borderWidth = `${s.thickness}px 0 0 ${s.thickness}px`;
-        corner.style.borderTopLeftRadius = `${r.toFixed(2)}px`;
-      });
-
-      const dot = dotRef.current;
-      if (dot) {
-        const dotScale = 1 - press.x * 0.35;
-        dot.style.transform = `translate3d(${pointer.x}px, ${pointer.y}px, 0) translate(-50%, -50%) scale(${dotScale.toFixed(3)})`;
-        dot.style.width = `${s.dotSize}px`;
-        dot.style.height = `${s.dotSize}px`;
+      const sq = 1 - press.x * 0.14
+      const w = Math.max(0, hw.x) * sq
+      const h = Math.max(0, hh.x) * sq
+      paintReticle(cx.x, cy.x)
+      paintCorners(w, h)
+      if (!isCssSpinning) {
+        rotor.style.transform = `rotate(${((turn.x * 180) / Math.PI).toFixed(2)}deg)`
       }
 
-      const label = labelRef.current;
-      if (label) {
-        const text = s.showLabel && target ? target.getAttribute('data-cursor-label') || '' : '';
-        if (text && text !== lastLabel) label.textContent = text;
-        if (text) lastLabel = text;
-        const shown = text ? Math.max(0, Math.min(1, lock.x)) : 0;
-        label.style.transform = `translate3d(${left.toFixed(2)}px, ${(top - 8).toFixed(2)}px, 0) translateY(-100%) translateY(${((1 - shown) * 4).toFixed(2)}px)`;
-        label.style.opacity = shown.toFixed(3);
+      const nextScale = (1 - press.x * 0.35).toFixed(3)
+      if (nextScale !== dotScaleStr) {
+        dotScaleStr = nextScale
+        paintDot()
+      }
+      const opNum = clamp(pres.x, 0, 1)
+      const op = opNum.toFixed(3)
+      if (op !== lastOpacity) {
+        lastOpacity = op
+        const vis = opNum < 0.004 ? 'hidden' : 'visible'
+        root.style.visibility = vis
+        reticle.style.opacity = op
+        if (dotRef.current) dotRef.current.style.opacity = op
       }
 
-      const mix = s.cursorColorOnTarget ? Math.round(Math.max(0, Math.min(1, lock.x)) * 100) : 0;
-      const color = mix ? `color-mix(in oklab, ${s.cursorColorOnTarget} ${mix}%, ${s.cursorColor})` : s.cursorColor;
-      if (color !== lastColor) {
-        root.style.setProperty('--target-cursor-color', color);
-        lastColor = color;
-      }
-      root.style.opacity = Math.max(0, Math.min(1, presence.x)).toFixed(3);
+      const springsSettled =
+        Math.abs(cx.v) + Math.abs(cy.v) + Math.abs(hw.v) + Math.abs(hh.v) <= 0.08 &&
+        Math.abs(gx - cx.x) + Math.abs(gy - cy.x) <= 0.12 &&
+        Math.abs(gw - hw.x) + Math.abs(gh - hh.x) <= 0.12 &&
+        Math.abs(press.v) + Math.abs(pres.v) <= 0.004 &&
+        Math.abs((pointer.inside && !lensActive ? 1 : 0) - pres.x) <= 0.005
 
-      const resting =
-        !pointer.inside &&
-        presence.x < 0.002 &&
-        Math.abs(presence.v) < 0.002 &&
-        Math.abs(lock.x) < 0.002 &&
-        Math.abs(press.x) < 0.002;
-      const spinning = pointer.inside && !locked && spinSpeed > 0.0001;
+      // Hand off steady idle rotation to GPU compositor CSS @keyframes so main-thread rAF drops to 0 FPS!
+      if (wantIdleSpin && springsSettled && !pointer.pressed && !isCssSpinning) {
+        if (Math.abs(targetSpinSpeed - spinSpeed) <= 0.25) {
+          startCssSpin(now, s.spinDuration)
+        }
+      } else if (!wantIdleSpin && isCssSpinning) {
+        stopCssSpin()
+      }
+
+      const turnGoal = quarter * QUARTER
+      const needSpinRamp = wantIdleSpin && !isCssSpinning
       const moving =
-        Math.abs(centerX.v) + Math.abs(centerY.v) + Math.abs(halfW.v) + Math.abs(halfH.v) + Math.abs(turn.v) > 0.01 ||
-        Math.abs(goalX - centerX.x) + Math.abs(goalY - centerY.x) > 0.05 ||
-        Math.abs(lock.v) + Math.abs(press.v) + Math.abs(presence.v) > 0.001;
-      if (!resting && (spinning || moving || locked)) raf = requestAnimationFrame(frame);
-      else last = 0;
-    };
+        needSpinRamp ||
+        pointer.dirtyHit ||
+        (locked && targetDynamic && (pointer.pressed || calmFrames < 48)) ||
+        !springsSettled ||
+        (locked && (Math.abs(turn.v) > 0.01 || Math.abs(turnGoal - turn.x) > 0.004))
+
+      if (moving) raf = requestAnimationFrame(frame)
+      else last = 0
+    }
 
     const wake = () => {
-      if (!raf) raf = requestAnimationFrame(frame);
-    };
-    wakeRef.current = () => {
-      hideCursor();
-      wake();
-    };
+      calmFrames = 0
+      if (!raf && alive) raf = requestAnimationFrame(frame)
+    }
+    wakeRef.current = () => { hideCursor(); wake() }
 
-    const insideScope = (x, y, element) => {
-      const scope = scopeOf();
-      if (!scope) return true;
-      if (element && scope.contains(element)) return true;
-      const box = scope.getBoundingClientRect();
-      return x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
-    };
-
-    const onPointerMove = event => {
-      if (event.pointerType && event.pointerType !== 'mouse') return;
-      pointer.x = event.clientX;
-      pointer.y = event.clientY;
-      const inside = insideScope(pointer.x, pointer.y, event.target);
-      if (inside !== pointer.inside) {
-        pointer.inside = inside;
-        hideCursor();
-      }
-      lockOn(inside ? findTarget(pointer.x, pointer.y, event.target) : null);
-      wake();
-    };
-
-    const syncTargetAfterEvent = () => {
-      if (clickRaf) cancelAnimationFrame(clickRaf);
+    const syncAfterClick = () => {
+      cachedRect = null
+      if (clickRaf) cancelAnimationFrame(clickRaf)
       clickRaf = requestAnimationFrame(() => {
-        clickRaf = 0;
-        if (!alive || !pointer.inside) return;
-        lockOn(findTarget(pointer.x, pointer.y));
-        wake();
-      });
-    };
+        clickRaf = 0
+        if (!alive || !pointer.inside) return
+        cachedRect = null
+        lockOn(findTarget(pointer.x, pointer.y))
+        wake()
+      })
+    }
 
-    const onPointerDown = event => {
-      if (event.pointerType && event.pointerType !== 'mouse') return;
-      pointer.pressed = true;
-      syncTargetAfterEvent();
-      wake();
-    };
+    const onMove = e => {
+      if (e.pointerType && e.pointerType !== 'mouse') return
+      pointer.x = e.clientX
+      pointer.y = e.clientY
+      pointer.evTarget = e.target
+      const wasInside = pointer.inside
+      if (!wasInside) {
+        pointer.inside = true
+        lastOpacity = ''
+        hideCursor()
+      } else if (root.style.visibility === 'hidden' && !isLensActive()) {
+        lastOpacity = ''
+      }
+      paintDot()
+      // Fast path: while freely spinning on GPU compositor and not hitting a target, track cursor with 0 rAF spin cost.
+      if (isCssSpinning && wasInside && !pointer.pressed) {
+        const hit = findTarget(pointer.x, pointer.y, pointer.evTarget)
+        if (!hit && !target) {
+          cx.x = pointer.x
+          cy.x = pointer.y
+          paintReticle(cx.x, cy.x)
+          return
+        }
+        lockOn(hit)
+        wake()
+        return
+      }
+      pointer.dirtyHit = true
+      wake()
+    }
 
-    const onPointerUp = () => {
-      pointer.pressed = false;
-      syncTargetAfterEvent();
-      wake();
-    };
-
+    const onDown = e => {
+      if (e.pointerType && e.pointerType !== 'mouse') return
+      pointer.pressed = true
+      if (!pointer.inside) {
+        pointer.inside = true
+        lastOpacity = ''
+        hideCursor()
+      }
+      stopCssSpin()
+      syncAfterClick()
+      wake()
+    }
+    const onUp = () => {
+      pointer.pressed = false
+      syncAfterClick()
+      wake()
+    }
     const onLeave = () => {
-      pointer.inside = false;
-      pointer.pressed = false;
-      lockOn(null);
-      hideCursor();
-      wake();
-    };
+      pointer.inside = false
+      pointer.pressed = false
+      pointer.dirtyHit = false
+      pointer.evTarget = null
+      stopCssSpin()
+      lockOn(null)
+      hideCursor()
+      wake()
+    }
+    const onScrollResize = () => {
+      cachedRect = null
+      if (target?.__wpProjectedRect) target.__wpProjectedRect = null
+      if (pointer.inside) {
+        pointer.dirtyHit = true
+        pointer.evTarget = null
+        wake()
+      }
+    }
+    const onVisibility = () => { if (document.hidden) onLeave() }
 
-    const onScrollOrResize = () => {
-      if (!pointer.inside) return;
-      lockOn(findTarget(pointer.x, pointer.y));
-      wake();
-    };
-
-    window.addEventListener('pointermove', onPointerMove, { passive: true });
-    window.addEventListener('pointerdown', onPointerDown, { passive: true });
-    window.addEventListener('pointerup', onPointerUp, { passive: true });
-    window.addEventListener('scroll', onScrollOrResize, { passive: true, capture: true });
-    window.addEventListener('resize', onScrollOrResize, { passive: true });
-    document.documentElement.addEventListener('pointerleave', onLeave);
-    window.addEventListener('blur', onLeave);
+    const wListeners = [
+      ['pointermove', onMove, { passive: true, capture: true }],
+      ['pointerdown', onDown, { passive: true, capture: true }],
+      ['pointerup', onUp, { passive: true, capture: true }],
+      ['pointercancel', onUp, { passive: true, capture: true }],
+      ['scroll', onScrollResize, { passive: true, capture: true }],
+      ['resize', onScrollResize, { passive: true }],
+      ['wp-lens-active-change', wake, false],
+      ['blur', onLeave, false],
+    ]
+    wListeners.forEach(([ev, fn, opts]) => window.addEventListener(ev, fn, opts))
+    document.documentElement.addEventListener('pointerleave', onLeave)
+    document.addEventListener('visibilitychange', onVisibility)
 
     return () => {
-      alive = false;
-      cancelAnimationFrame(raf);
-      if (clickRaf) cancelAnimationFrame(clickRaf);
-      wakeRef.current = null;
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('pointerup', onPointerUp);
-      window.removeEventListener('scroll', onScrollOrResize, { capture: true });
-      window.removeEventListener('resize', onScrollOrResize);
-      document.documentElement.removeEventListener('pointerleave', onLeave);
-      window.removeEventListener('blur', onLeave);
-      lastScope?.removeAttribute('data-target-cursor-scope');
-      style.remove();
-    };
-  }, [host]);
+      alive = false
+      cancelAnimationFrame(raf)
+      if (clickRaf) cancelAnimationFrame(clickRaf)
+      ro?.disconnect()
+      wakeRef.current = null
+      wListeners.forEach(([ev, fn, opts]) => window.removeEventListener(ev, fn, opts?.capture ? { capture: true } : false))
+      document.documentElement.removeEventListener('pointerleave', onLeave)
+      document.removeEventListener('visibilitychange', onVisibility)
+      style.remove()
+    }
+  }, [host])
 
   useEffect(() => {
-    wakeRef.current?.();
-  }, [
-    targetSelector,
-    cursorColor,
-    cursorColorOnTarget,
-    spinDuration,
-    hoverDuration,
-    parallaxOn,
-    hideDefaultCursor,
-    size,
-    cornerSize,
-    thickness,
-    padding,
-    matchRadius,
-    dotSize,
-    showLabel,
-    clickEffect,
-    container,
-  ]);
+    wakeRef.current?.()
+  }, [targetSelector, spinDuration, hoverDuration, parallaxOn, hideDefaultCursor, size, cornerSize, padding, matchRadius, clickEffect])
 
-  if (!host) return null;
+  if (!host) return null
 
   return createPortal(
-    <div ref={rootRef} className="target-cursor" style={{ mixBlendMode: blendMode, opacity: 0 }} aria-hidden="true">
-      {CORNER_ANGLES.map((angle, i) => (
-        <span
-          key={angle}
-          ref={element => {
-            cornerRefs.current[i] = element;
-          }}
-          className="target-cursor__corner"
-        />
-      ))}
-      <span ref={dotRef} className="target-cursor__dot" />
-      <span ref={labelRef} className="target-cursor__label" />
+    <div
+      ref={rootRef}
+      className="target-cursor"
+      style={{ '--target-cursor-color': cursorColor, '--target-cursor-halo': haloColor }}
+      aria-hidden="true"
+    >
+      <div ref={reticleRef} className="target-cursor__reticle">
+        <div ref={rotorRef} className="target-cursor__rotor">
+          {CORNER_ANGLES.map((angle, i) => (
+            <span
+              key={angle}
+              ref={el => { cornerRefs.current[i] = el }}
+              className="target-cursor__corner"
+              style={{
+                width: `${cornerSize}px`,
+                height: `${cornerSize}px`,
+                borderWidth: `${thickness}px 0 0 ${thickness}px`,
+              }}
+            />
+          ))}
+        </div>
+      </div>
+      <span
+        ref={dotRef}
+        className="target-cursor__dot"
+        style={{ width: `${dotSize}px`, height: `${dotSize}px` }}
+      />
     </div>,
-    host
-  );
-};
-
-export default TargetCursor;
+    host,
+  )
+}

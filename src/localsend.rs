@@ -259,10 +259,14 @@ struct HubRuntimeState {
     studio_cache: Option<(String, Arc<SceneStudioSession>)>,
 }
 
+type EventCallbackSlot = Arc<Mutex<Option<Box<dyn Fn(LocalSendEvent) + Send + Sync>>>>;
+type InflightLockMap = OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
+type IosProbeCache = OnceLock<Mutex<HashMap<String, (u64, u64, IosMp4Action)>>>;
+
 pub struct LocalSendHub {
     state: Arc<RwLock<HubRuntimeState>>,
     stop: Arc<AtomicBool>,
-    event_cb: Arc<Mutex<Option<Box<dyn Fn(LocalSendEvent) + Send + Sync>>>>,
+    event_cb: EventCallbackSlot,
 }
 
 impl LocalSendHub {
@@ -290,6 +294,7 @@ impl LocalSendHub {
         hub
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_with_identity(
         enabled: bool,
         alias: &str,
@@ -335,7 +340,7 @@ impl LocalSendHub {
             studio_cache: None,
         }));
         let stop = Arc::new(AtomicBool::new(false));
-        let event_cb: Arc<Mutex<Option<Box<dyn Fn(LocalSendEvent) + Send + Sync>>>> =
+        let event_cb: EventCallbackSlot =
             Arc::new(Mutex::new(Some(Box::new(on_event))));
 
         let hub = Arc::new(Self {
@@ -348,6 +353,12 @@ impl LocalSendHub {
             hub.spawn_services();
         }
         hub
+    }
+
+    pub fn clear_runtime_caches(&self) {
+        if let Ok(mut g) = self.state.write() {
+            g.studio_cache = None;
+        }
     }
 
     pub fn rotate_pair_pin(&self) -> String {
@@ -533,7 +544,7 @@ impl LocalSendHub {
             by_id.insert(entry.id.clone(), entry.clone());
             entries.push(entry);
         }
-        entries.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        entries.sort_by_key(|a| a.title.to_lowercase());
         if let Ok(mut guard) = self.state.write() {
             guard.catalog = entries;
             guard.catalog_by_id = by_id;
@@ -607,11 +618,10 @@ impl LocalSendHub {
 
     pub fn find_peer(&self, fingerprint: Option<&str>) -> Option<LocalSendPeer> {
         let peers = self.peers_snapshot();
-        if let Some(fp) = fingerprint {
-            if let Some(found) = peers.iter().find(|p| p.fingerprint == fp) {
+        if let Some(fp) = fingerprint
+            && let Some(found) = peers.iter().find(|p| p.fingerprint == fp) {
                 return Some(found.clone());
             }
-        }
         peers.into_iter().find(|p| p.is_wallpull_ipad)
     }
 
@@ -687,29 +697,25 @@ impl LocalSendHub {
                     &body_bytes,
                     None,
                     Duration::from_millis(1600),
-                ) {
-                    if let Ok(peer_info) = serde_json::from_slice::<LocalSendDeviceInfo>(&resp_bytes) {
+                )
+                    && let Ok(peer_info) = serde_json::from_slice::<LocalSendDeviceInfo>(&resp_bytes) {
                         responded_info = Some((peer_info, "http"));
                     }
-                }
             } else {
                 let agent = build_lan_https_agent(Duration::from_millis(1600));
                 let url = format!("https://{ip}:{port}/api/localsend/v2/register");
-                if let Ok(payload) = serde_json::to_value(&info) {
-                    if let Ok(resp) = agent.post(&url).send_json(payload) {
-                        if let Ok(peer_info) = resp.into_json::<LocalSendDeviceInfo>() {
+                if let Ok(payload) = serde_json::to_value(&info)
+                    && let Ok(resp) = agent.post(&url).send_json(payload)
+                        && let Ok(peer_info) = resp.into_json::<LocalSendDeviceInfo>() {
                             responded_info = Some((peer_info, "https"));
                         }
-                    }
-                }
             }
 
             if let Some((peer_info, used_proto)) = responded_info {
-                if peer_info.fingerprint != my_fp && is_wallpull_device_info(&peer_info) {
-                    if upsert_peer(&self.state, peer_info, ip.to_string(), Some(port), Some(used_proto), false) {
+                if peer_info.fingerprint != my_fp && is_wallpull_device_info(&peer_info)
+                    && upsert_peer(&self.state, peer_info, ip.to_string(), Some(port), Some(used_proto), false) {
                         any_changed = true;
                     }
-                }
             } else {
                 failed_endpoints.insert((ip.to_string(), port));
             }
@@ -778,7 +784,7 @@ impl LocalSendHub {
             }
             let list: Vec<(Ipv4Addr, u16)> = candidates.into_iter().collect();
             let worker_count = 24usize;
-            let chunk_size = (list.len() + worker_count - 1) / worker_count;
+            let chunk_size = list.len().div_ceil(worker_count);
             let found_any = Arc::new(AtomicBool::new(false));
             std::thread::scope(|s| {
                 for chunk in list.chunks(chunk_size.max(1)) {
@@ -797,26 +803,22 @@ impl LocalSendHub {
                                 &body_bytes,
                                 None,
                                 Duration::from_millis(420),
-                            ) {
-                                if let Ok(peer_info) = serde_json::from_slice::<LocalSendDeviceInfo>(&resp_bytes) {
+                            )
+                                && let Ok(peer_info) = serde_json::from_slice::<LocalSendDeviceInfo>(&resp_bytes) {
                                     if peer_info.fingerprint != info_ref.fingerprint {
                                         upsert_peer(state_ref, peer_info, ip.to_string(), Some(port), Some("http"), false);
                                         found_ref.store(true, Ordering::SeqCst);
                                     }
                                     continue;
                                 }
-                            }
                             let url = format!("https://{ip}:{port}/api/localsend/v2/register");
-                            if let Ok(payload) = serde_json::to_value(info_ref) {
-                                if let Ok(resp) = https_agent.post(&url).send_json(payload) {
-                                    if let Ok(peer_info) = resp.into_json::<LocalSendDeviceInfo>() {
-                                        if peer_info.fingerprint != info_ref.fingerprint {
+                            if let Ok(payload) = serde_json::to_value(info_ref)
+                                && let Ok(resp) = https_agent.post(&url).send_json(payload)
+                                    && let Ok(peer_info) = resp.into_json::<LocalSendDeviceInfo>()
+                                        && peer_info.fingerprint != info_ref.fingerprint {
                                             upsert_peer(state_ref, peer_info, ip.to_string(), Some(port), Some("https"), false);
                                             found_ref.store(true, Ordering::SeqCst);
                                         }
-                                    }
-                                }
-                            }
                         }
                     });
                 }
@@ -889,6 +891,8 @@ impl LocalSendHub {
             alias: clean_alias(&remote_alias),
             incoming_token: client_token,
             outgoing_token: server_token,
+            last_ip: peer.ip.clone(),
+            last_port: peer.port,
         };
         let list = {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -958,11 +962,10 @@ impl LocalSendHub {
             if item.wallpull_has_scene_layers {
                 meta.insert("wallpullHasSceneLayers".into(), serde_json::Value::Bool(true));
             }
-            if let Some(rating) = &item.wallpull_content_rating {
-                if !rating.trim().is_empty() {
+            if let Some(rating) = &item.wallpull_content_rating
+                && !rating.trim().is_empty() {
                     meta.insert("wallpullContentRating".into(), serde_json::Value::String(rating.clone()));
                 }
-            }
             file_dtos.insert(
                 item.id.clone(),
                 serde_json::json!({
@@ -1154,8 +1157,8 @@ impl LocalSendHub {
             };
 
             if let Err(err) = res {
-                if peer.protocol.eq_ignore_ascii_case("http") {
-                    if let Ok(ip) = peer.ip.parse::<Ipv4Addr>() {
+                if peer.protocol.eq_ignore_ascii_case("http")
+                    && let Ok(ip) = peer.ip.parse::<Ipv4Addr>() {
                         let _ = lan_http_post_json(
                             ip,
                             peer.port,
@@ -1165,7 +1168,6 @@ impl LocalSendHub {
                             Duration::from_secs(3),
                         );
                     }
-                }
                 return Err(SendTransferError::Message(format!("发送到「{}」时中断：{err}", peer.alias)));
             }
             sent_count += 1;
@@ -1197,12 +1199,11 @@ impl LocalSendHub {
     fn invalidate_outgoing_trust(&self, fp: &str) {
         let updated = if let Ok(mut guard) = self.state.write() {
             let mut changed = false;
-            if let Some(t) = guard.trusted_peers.get_mut(fp) {
-                if !t.outgoing_token.is_empty() {
+            if let Some(t) = guard.trusted_peers.get_mut(fp)
+                && !t.outgoing_token.is_empty() {
                     t.outgoing_token.clear();
                     changed = true;
                 }
-            }
             if changed {
                 Some(guard.trusted_peers.values().cloned().collect::<Vec<_>>())
             } else {
@@ -1456,6 +1457,8 @@ fn handle_http_connection(
                 alias: clean_alias(&req.info.alias),
                 incoming_token: server_token.clone(),
                 outgoing_token: req.client_token.trim().to_string(),
+                last_ip: sender_ip.clone(),
+                last_port: req.info.port.unwrap_or(0),
             };
             let (my_fp, my_alias, trust_list) = {
                 let mut guard = hub.state.write().unwrap_or_else(|e| e.into_inner());
@@ -1585,11 +1588,10 @@ fn handle_http_connection(
             let tmp_dir = cache_root().join("localsend-tmp");
             let _ = fs::create_dir_all(&tmp_dir);
             let tmp_file = tmp_dir.join(format!("{}_{}.part", get_safe_file_name(&session_id, "s"), generate_token()));
-            if let Ok(mut guard) = hub.state.write() {
-                if let Some(sess) = guard.sessions.get_mut(&session_id) {
+            if let Ok(mut guard) = hub.state.write()
+                && let Some(sess) = guard.sessions.get_mut(&session_id) {
                     sess.temp_paths.push(tmp_file.clone());
                 }
-            }
 
             let sha_hex = match stream_body_to_file(
                 &mut stream,
@@ -1607,13 +1609,12 @@ fn handle_http_connection(
                 }
             };
 
-            if let Some(expected) = pending.dto.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if !expected.eq_ignore_ascii_case(&sha_hex) {
+            if let Some(expected) = pending.dto.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && !expected.eq_ignore_ascii_case(&sha_hex) {
                     let _ = fs::remove_file(&tmp_file);
                     write_json_error(&mut stream, 422, "Checksum mismatch (sha256)")?;
                     return Ok(());
                 }
-            }
 
             let meta_target = pending
                 .dto
@@ -1774,15 +1775,13 @@ fn handle_http_connection(
             );
         }
         ("POST", "/api/localsend/v2/cancel") => {
-            if let Some(session_id) = query.get("sessionId") {
-                if let Ok(mut guard) = hub.state.write() {
-                    if let Some(sess) = guard.sessions.remove(session_id) {
+            if let Some(session_id) = query.get("sessionId")
+                && let Ok(mut guard) = hub.state.write()
+                    && let Some(sess) = guard.sessions.remove(session_id) {
                         for p in sess.temp_paths {
                             let _ = fs::remove_file(p);
                         }
                     }
-                }
-            }
             write_status_empty(&mut stream, 200, "OK")?;
         }
         ("GET", "/api/localsend/v2/wallpull/catalog") => {
@@ -2045,16 +2044,14 @@ fn run_udp_multicast_loop(hub: Arc<LocalSendHub>) {
                         .map(|val| agent.post(&url).send_json(val).is_ok())
                         .unwrap_or(false)
                 };
-                if !sent_ok {
-                    if let Ok(payload) = serde_json::to_vec(&udp_reply_info) {
-                        if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
+                if !sent_ok
+                    && let Ok(payload) = serde_json::to_vec(&udp_reply_info)
+                        && let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
                             let _ = s.send_to(
                                 &payload,
                                 SocketAddrV4::new(LOCALSEND_MULTICAST_IP, LOCALSEND_DEFAULT_PORT),
                             );
                         }
-                    }
-                }
             });
         }
     }
@@ -2104,8 +2101,8 @@ pub fn list_lan_ipv4s() -> Vec<Ipv4Addr> {
     let rc = unsafe { gethostname(&mut host_buf) };
     if rc == 0 {
         let nul = host_buf.iter().position(|&b| b == 0).unwrap_or(host_buf.len());
-        if let Ok(hostname) = std::str::from_utf8(&host_buf[..nul]) {
-            if let Ok(addrs) = (hostname, 0u16).to_socket_addrs() {
+        if let Ok(hostname) = std::str::from_utf8(&host_buf[..nul])
+            && let Ok(addrs) = (hostname, 0u16).to_socket_addrs() {
                 for sa in addrs {
                     if let SocketAddr::V4(v4) = sa {
                         let ip = *v4.ip();
@@ -2115,18 +2112,15 @@ pub fn list_lan_ipv4s() -> Vec<Ipv4Addr> {
                     }
                 }
             }
-        }
     }
-    if let Ok(probe) = UdpSocket::bind("0.0.0.0:0") {
-        if probe.connect(("239.255.77.88", LOCALSEND_DEFAULT_PORT)).is_ok() {
-            if let Ok(SocketAddr::V4(v4)) = probe.local_addr() {
+    if let Ok(probe) = UdpSocket::bind("0.0.0.0:0")
+        && probe.connect(("239.255.77.88", LOCALSEND_DEFAULT_PORT)).is_ok()
+            && let Ok(SocketAddr::V4(v4)) = probe.local_addr() {
                 let ip = *v4.ip();
                 if is_usable_lan_ipv4(ip) {
                     set.insert(ip);
                 }
             }
-        }
-    }
     let mut list: Vec<Ipv4Addr> = set.into_iter().collect();
     list.sort_by_key(|ip| {
         let o = ip.octets();
@@ -2277,13 +2271,11 @@ fn upsert_peer(
     };
     let mut guard = state.write().unwrap_or_else(|e| e.into_inner());
     // Prevent unauthenticated LAN peer IP hijacking against an already-trusted peer fingerprint
-    if !auth_verified && guard.trusted_peers.contains_key(&peer.fingerprint) {
-        if let Some(prev) = guard.peers.get(&peer.fingerprint) {
-            if prev.ip != peer.ip || prev.port != peer.port {
+    if !auth_verified && guard.trusted_peers.contains_key(&peer.fingerprint)
+        && let Some(prev) = guard.peers.get(&peer.fingerprint)
+            && (prev.ip != peer.ip || prev.port != peer.port) {
                 return false;
             }
-        }
-    }
     if let Ok(parsed_ip) = ip.parse::<Ipv4Addr>() {
         if guard.known_endpoints.len() >= 16 {
             guard.known_endpoints.clear();
@@ -2308,18 +2300,17 @@ fn upsert_peer(
 }
 
 fn emit_event(
-    cb: &Arc<Mutex<Option<Box<dyn Fn(LocalSendEvent) + Send + Sync>>>>,
+    cb: &EventCallbackSlot,
     event: LocalSendEvent,
 ) {
-    if let Ok(guard) = cb.lock() {
-        if let Some(f) = guard.as_ref() {
+    if let Ok(guard) = cb.lock()
+        && let Some(f) = guard.as_ref() {
             f(event);
         }
-    }
 }
 
 fn inflight_lock_for(
-    map_cell: &OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    map_cell: &InflightLockMap,
     key: &str,
 ) -> Arc<Mutex<()>> {
     let map = map_cell.get_or_init(|| Mutex::new(HashMap::new()));
@@ -2405,7 +2396,7 @@ fn prune_older_clipboard_files(dir: &Path, keep: &Path, max_keep: usize) {
             Some((mtime, p))
         })
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (_, p) in files.into_iter().skip(max_keep.saturating_sub(1)) {
         let _ = fs::remove_file(p);
     }
@@ -2428,23 +2419,19 @@ fn get_or_build_lan_thumb(entry: &CatalogEntry) -> Result<Vec<u8>, String> {
     let stamp = source_cache_stamp(candidate_path);
     let cache_key = format!("{safe_id}_{stamp}");
     let cache_path = cache_dir.join(format!("{cache_key}.jpg"));
-    if cache_path.is_file() {
-        if let Ok(bytes) = fs::read(&cache_path) {
-            if !bytes.is_empty() {
+    if cache_path.is_file()
+        && let Ok(bytes) = fs::read(&cache_path)
+            && !bytes.is_empty() {
                 return Ok(bytes);
             }
-        }
-    }
 
     let key_lock = inflight_lock_for(&LOCKS, &cache_key);
     let _guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if cache_path.is_file() {
-        if let Ok(bytes) = fs::read(&cache_path) {
-            if !bytes.is_empty() {
+    if cache_path.is_file()
+        && let Ok(bytes) = fs::read(&cache_path)
+            && !bytes.is_empty() {
                 return Ok(bytes);
             }
-        }
-    }
 
     let (mtx, cv) = thumb_decode_sema();
     {
@@ -2508,11 +2495,10 @@ fn get_or_open_lan_studio_session(
 ) -> Result<Arc<SceneStudioSession>, String> {
     {
         let guard = hub.state.read().map_err(|e| e.to_string())?;
-        if let Some((cached_id, session)) = &guard.studio_cache {
-            if cached_id == item_id {
+        if let Some((cached_id, session)) = &guard.studio_cache
+            && cached_id == item_id {
                 return Ok(session.clone());
             }
-        }
     }
     let workshop_dir = {
         let guard = hub.state.read().map_err(|e| e.to_string())?;
@@ -2576,7 +2562,7 @@ fn render_studio_offline_groups(session: &SceneStudioSession) -> Vec<OfflineGrou
 
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -2773,7 +2759,7 @@ enum IosMp4Action {
 }
 
 fn inspect_mp4_for_ios(src_path: &Path) -> IosMp4Action {
-    static PROBE_CACHE: OnceLock<Mutex<HashMap<String, (u64, u64, IosMp4Action)>>> = OnceLock::new();
+    static PROBE_CACHE: IosProbeCache = OnceLock::new();
     let meta = fs::metadata(src_path).ok();
     let sig = meta.map(|m| {
         let mt = m
@@ -2786,25 +2772,21 @@ fn inspect_mp4_for_ios(src_path: &Path) -> IosMp4Action {
     });
     let key = src_path.to_string_lossy().into_owned();
     let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some((len, mt)) = sig {
-        if let Ok(guard) = cache.lock() {
-            if let Some(&(c_len, c_mt, act)) = guard.get(&key) {
-                if c_len == len && c_mt == mt {
+    if let Some((len, mt)) = sig
+        && let Ok(guard) = cache.lock()
+            && let Some(&(c_len, c_mt, act)) = guard.get(&key)
+                && c_len == len && c_mt == mt {
                     return act;
                 }
-            }
-        }
-    }
 
     let action = inspect_mp4_for_ios_uncached(src_path);
-    if let Some((len, mt)) = sig {
-        if let Ok(mut guard) = cache.lock() {
+    if let Some((len, mt)) = sig
+        && let Ok(mut guard) = cache.lock() {
             if guard.len() > 2048 {
                 guard.clear();
             }
             guard.insert(key, (len, mt, action));
         }
-    }
     action
 }
 
@@ -2938,18 +2920,16 @@ pub fn ensure_ios_compatible_mp4(
         if matches!(
             crate::process_runner::run_status(&ffmpeg, &args, None, Duration::from_secs(180), None),
             Ok(true)
-        ) {
-            if tmp.is_file() && fs::metadata(&tmp).map(|m| m.len() > 1024).unwrap_or(false) {
-                if commit_temp_file_strict(&tmp, &dest).is_ok() && dest.is_file() {
+        )
+            && tmp.is_file() && fs::metadata(&tmp).map(|m| m.len() > 1024).unwrap_or(false)
+                && commit_temp_file_strict(&tmp, &dest).is_ok() && dest.is_file() {
                     tmp_guard.disarm();
                     return Ok(dest);
                 }
-            }
-        }
         return Err("视频转码为 iPad 兼容格式失败（可能编码异常或超时），已中止发送以避免损坏文件入库。".to_string());
     }
 
-    Err("当前视频编码不被 iPad 原生支持，且电脑端未找到 ffmpeg.exe 转码组件。".to_string())
+    Err("当前视频编码不被 iPad 原生支持，且电脑端未检测到 FFmpeg；请在「设置 → 常规与目录」点击「一键下载安装」自动配置。".to_string())
 }
 
 fn ensure_lan_preview_video(entry: &CatalogEntry) -> Result<PathBuf, String> {
@@ -3019,14 +2999,12 @@ fn ensure_lan_preview_video(entry: &CatalogEntry) -> Result<PathBuf, String> {
         if matches!(
             crate::process_runner::run_status(&ffmpeg, &args, None, Duration::from_secs(45), None),
             Ok(true)
-        ) {
-            if tmp.is_file() && fs::metadata(&tmp).map(|m| m.len() > 1024).unwrap_or(false) {
-                if commit_temp_file_strict(&tmp, &dest).is_ok() && dest.is_file() {
+        )
+            && tmp.is_file() && fs::metadata(&tmp).map(|m| m.len() > 1024).unwrap_or(false)
+                && commit_temp_file_strict(&tmp, &dest).is_ok() && dest.is_file() {
                     tmp_guard.disarm();
                     return Ok(dest);
                 }
-            }
-        }
     }
     if let Some(p) = existing_prev {
         return Ok(p.to_path_buf());
@@ -3402,6 +3380,7 @@ fn lan_http_upload_bytes(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lan_http_upload_file_with_progress<F>(
     ip: Ipv4Addr,
     port: u16,
@@ -3452,37 +3431,32 @@ fn read_http_response(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), String> 
     let mut header_end: Option<usize> = None;
     let mut expected_content_len: Option<usize> = None;
     loop {
-        if let Some(end) = header_end {
-            if let Some(cl) = expected_content_len {
-                if raw.len() >= end + cl {
+        if let Some(end) = header_end
+            && let Some(cl) = expected_content_len
+                && raw.len() >= end + cl {
                     break;
                 }
-            }
-        }
         let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
         raw.extend_from_slice(&buf[..n]);
-        if header_end.is_none() {
-            if let Some(pos) = find_subsequence(&raw, b"\r\n\r\n") {
+        if header_end.is_none()
+            && let Some(pos) = find_subsequence(&raw, b"\r\n\r\n") {
                 let end = pos + 4;
                 header_end = Some(end);
                 let hdr_text = String::from_utf8_lossy(&raw[..pos]);
                 for line in hdr_text.lines().skip(1) {
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length") {
                             expected_content_len = v.trim().parse::<usize>().ok();
                         }
-                    }
                 }
-                if let Some(cl) = expected_content_len {
-                    if raw.len() >= end + cl {
+                if let Some(cl) = expected_content_len
+                    && raw.len() >= end + cl {
                         break;
                     }
-                }
             }
-        }
         if raw.len() > 8 * 1024 * 1024 {
             return Err("Response too large".to_string());
         }
@@ -3839,6 +3813,8 @@ mod tests {
                     alias: "Client".into(),
                     incoming_token: "test-auth-token-1234567890".into(),
                     outgoing_token: "test-out-token-1234567890".into(),
+                    last_ip: String::new(),
+                    last_port: 0,
                 },
             );
             let entry = CatalogEntry {
@@ -3959,6 +3935,8 @@ mod tests {
                     alias: "My iPad".into(),
                     incoming_token: "in-tok".into(),
                     outgoing_token: "out-tok".into(),
+                    last_ip: String::new(),
+                    last_port: 0,
                 },
             );
         }

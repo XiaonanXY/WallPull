@@ -5,9 +5,10 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::JobObjects::{
@@ -43,9 +44,9 @@ fn global_child_job() -> Option<HANDLE> {
     raw.map(|ptr| HANDLE(ptr as *mut std::ffi::c_void))
 }
 
-fn assign_child_to_job(child: &Child) {
+pub(crate) fn assign_child_to_job(child: &Child) {
     if let Some(job) = global_child_job() {
-        let proc_handle = HANDLE(child.as_raw_handle() as *mut std::ffi::c_void);
+        let proc_handle = HANDLE(child.as_raw_handle());
         unsafe {
             let _ = AssignProcessToJobObject(job, proc_handle);
         }
@@ -148,19 +149,17 @@ where
                         }
                     }
                     "total_size" => {
-                        if let Ok(sz) = val.trim().parse::<i64>() {
-                            if sz > 0 {
+                        if let Ok(sz) = val.trim().parse::<i64>()
+                            && sz > 0 {
                                 current.total_size_bytes = Some(sz);
                             }
-                        }
                     }
                     "speed" => {
                         let s = val.trim().trim_end_matches('x');
-                        if let Ok(sp) = s.parse::<f64>() {
-                            if sp > 0.0 {
+                        if let Ok(sp) = s.parse::<f64>()
+                            && sp > 0.0 {
                                 current.speed_factor = Some(sp);
                             }
-                        }
                     }
                     "progress" => {
                         let _ = tx.send(current);
@@ -182,13 +181,12 @@ where
         while let Ok(t) = rx.try_recv() {
             latest_tick = Some(t);
         }
-        if let Some(tick) = latest_tick {
-            if last_emit.elapsed() >= Duration::from_millis(75) {
+        if let Some(tick) = latest_tick
+            && last_emit.elapsed() >= Duration::from_millis(75) {
                 on_tick(tick);
                 latest_tick = None;
                 last_emit = Instant::now();
             }
-        }
 
         if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
             let _ = child.kill();
@@ -287,6 +285,34 @@ pub fn run_status(
             }
         }
     }
+}
+
+fn read_pipe_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut saved = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = reader.read(&mut chunk) {
+        if n == 0 { break; }
+        let room = cap.saturating_sub(saved.len());
+        if room > 0 { saved.extend_from_slice(&chunk[..n.min(room)]); }
+    }
+    saved
+}
+
+pub(crate) fn drain_pipe_bounded<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    cap: usize,
+) -> (Arc<Mutex<String>>, Option<JoinHandle<()>>) {
+    let buf = Arc::new(Mutex::new(String::new()));
+    let handle = pipe.map(|reader| {
+        let dst = buf.clone();
+        std::thread::spawn(move || {
+            let saved = read_pipe_bounded(reader, cap);
+            if let Ok(mut guard) = dst.lock() {
+                *guard = String::from_utf8_lossy(&saved).trim().to_string();
+            }
+        })
+    });
+    (buf, handle)
 }
 
 pub fn run_output(

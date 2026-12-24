@@ -8,14 +8,15 @@ use crate::media::{
 use crate::models::{
     ItemPrecomputedMeta, ResolvedMediaAsset, WallpaperItem, WallpaperScanCache,
     WallpaperScanCacheProject, WallpaperScanEntry, WallpaperScanReport, WallpaperScanResult,
-    WorkshopExtraMetadata, WorkshopPropertyOption, WorkshopUserProperty, clean_path_str,
-    is_reparse_point, strip_verbatim_prefix,
+    WorkshopExtraMetadata, WorkshopPropertyOption, WorkshopUserProperty, canonical_path_key,
+    clean_path_str, is_reparse_point, strip_verbatim_prefix,
 };
 use crate::pkg::extract_scene_assets_cancellable;
 use crate::scene_studio::has_inspectable_2d_scene;
 use crate::settings::{cache_root, locate_workshop_roots};
 use rayon::prelude::*;
 use regex::Regex;
+use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -137,14 +138,13 @@ fn parse_content_rating(root: &Value) -> String {
         Some("questionable") => "Questionable".to_string(),
         _ => "Everyone".to_string(),
     };
-    if normalized == "Everyone" {
-        if let Some(sex) = root.get("ratingsex").and_then(|v| v.as_str()) {
+    if normalized == "Everyone"
+        && let Some(sex) = root.get("ratingsex").and_then(|v| v.as_str()) {
             let trimmed = sex.trim();
             if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
                 normalized = "Questionable".to_string();
             }
         }
-    }
     normalized
 }
 
@@ -155,11 +155,10 @@ fn parse_tags(root: &Value) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for v in arr {
-        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            if seen.insert(s.to_ascii_lowercase()) {
+        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
+            && seen.insert(s.to_ascii_lowercase()) {
                 out.push(s.to_string());
             }
-        }
     }
     out
 }
@@ -190,15 +189,17 @@ fn parse_properties(root: &Value) -> Vec<WorkshopUserProperty> {
             continue;
         }
         let raw_text = obj.get("text").and_then(|v| v.as_str());
-        let is_generic_scheme = key.eq_ignore_ascii_case("schemecolor")
-            && raw_text
-                .map(|t| t.eq_ignore_ascii_case("ui_browse_properties_scheme_color"))
-                .unwrap_or(false);
-        let clean_label = if is_generic_scheme {
-            "主题配色".to_string()
-        } else {
-            clean_label(raw_text, key)
-        };
+        let is_scheme = key.eq_ignore_ascii_case("schemecolor")
+            || raw_text.is_some_and(|t| {
+                let s = t.trim();
+                s.eq_ignore_ascii_case("ui_browse_properties_scheme_color")
+                    || s.eq_ignore_ascii_case("scheme color")
+                    || s == "主题配色"
+            });
+        if is_scheme {
+            continue;
+        }
+        let clean_label = clean_label(raw_text, key);
         let default_value = obj.get("value").cloned().unwrap_or(Value::Null);
         let options = parse_options(obj);
         let min = obj.get("min").and_then(|v| v.as_f64());
@@ -209,7 +210,7 @@ fn parse_properties(root: &Value) -> Vec<WorkshopUserProperty> {
         raw_items.push((
             order,
             index,
-            is_generic_scheme,
+            false,
             WorkshopUserProperty {
                 key: key.clone(),
                 label: clean_label,
@@ -375,13 +376,28 @@ pub fn compute_items_meta(
                 .iter()
                 .any(|i| i.workshop_directory.eq_ignore_ascii_case(&dir) && i.item_type == "image")
                 && has_inspectable_2d_scene(&dir);
+            let can_run_original = items
+                .iter()
+                .any(|i| i.workshop_directory.eq_ignore_ascii_case(&dir) && crate::live_scene::is_runnable_scene_project(i));
+            let live_poster_path = if can_run_original {
+                crate::live_scene::existing_scene_live_poster(&ws_id, Path::new(&dir))
+            } else {
+                None
+            };
             let extra = inspect_workshop_extra(&dir);
             let archived = archived_ids.contains(&ws_id);
+            let dir_path = Path::new(&dir);
+            let is_vault_only = crate::actions::is_dir_inside_offline_vault(dir_path);
+            let is_we_local_project = crate::actions::is_dir_inside_we_local_projects(dir_path);
             (
                 dir.to_ascii_lowercase(),
                 ItemPrecomputedMeta {
                     has_scene_layers,
-                    is_archived_offline: archived,
+                    can_run_original,
+                    is_archived_offline: archived || is_vault_only,
+                    is_vault_only,
+                    is_we_local_project,
+                    live_poster_path,
                     extra,
                 },
             )
@@ -405,6 +421,496 @@ fn sanitize_item_paths(item: &mut WallpaperItem) {
         .audio_paths
         .take()
         .map(|v| v.into_iter().map(|s| strip_verbatim_prefix(&s)).collect());
+}
+
+const MIN_VALID_SUBSCRIBED_TS: u64 = 1_300_000_000;
+
+#[derive(Debug, PartialEq, Eq)]
+enum AcfTok<'a> {
+    Open,
+    Close,
+    Str(&'a str),
+}
+
+fn walk_acf_workshop(
+    text: &str,
+    mut on_id: impl FnMut(&str),
+    mut on_kv: impl FnMut(&str, &str, &str),
+) {
+    let bytes = text.as_bytes();
+    let (mut i, mut toks) = (0usize, Vec::new());
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'{' => {
+                toks.push(AcfTok::Open);
+                i += 1;
+            }
+            b'}' => {
+                toks.push(AcfTok::Close);
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                if i < bytes.len() {
+                    toks.push(AcfTok::Str(&text[start..i]));
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    let (mut idx, mut depth) = (0usize, 0usize);
+    let (mut pending, mut det_d, mut trk_d, mut cur_ws) =
+        (None::<&str>, None::<usize>, None::<usize>, None::<&str>);
+    while idx < toks.len() {
+        match toks[idx] {
+            AcfTok::Open => {
+                depth += 1;
+                if let Some(k) = pending.take() {
+                    if det_d.is_none() && k.eq_ignore_ascii_case("WorkshopItemDetails") {
+                        det_d = Some(depth);
+                        trk_d = Some(depth);
+                    } else if trk_d.is_none() && k.eq_ignore_ascii_case("WorkshopItemsInstalled") {
+                        trk_d = Some(depth);
+                    } else if trk_d.is_some_and(|sd| depth == sd + 1)
+                        && !k.is_empty()
+                        && k.bytes().all(|c| c.is_ascii_digit())
+                    {
+                        on_id(k);
+                        if det_d.is_some_and(|d| depth == d + 1) {
+                            cur_ws = Some(k);
+                        }
+                    }
+                }
+                idx += 1;
+            }
+            AcfTok::Close => {
+                if det_d.is_some_and(|d| depth == d + 1) {
+                    cur_ws = None;
+                }
+                if det_d == Some(depth) {
+                    det_d = None;
+                    cur_ws = None;
+                }
+                if trk_d == Some(depth) {
+                    trk_d = None;
+                }
+                depth = depth.saturating_sub(1);
+                pending = None;
+                idx += 1;
+            }
+            AcfTok::Str(k) => {
+                if let Some(AcfTok::Str(v)) = toks.get(idx + 1) {
+                    if let Some(ws) = cur_ws {
+                        on_kv(ws, k, v);
+                    }
+                    pending = None;
+                    idx += 2;
+                } else {
+                    pending = Some(k);
+                    idx += 1;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_steam_workshop_acf_text(content: &str) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    walk_acf_workshop(
+        content,
+        |_| {},
+        |ws_id, key, val| {
+            if (key.eq_ignore_ascii_case("timetouched")
+                || key.eq_ignore_ascii_case("timeupdated"))
+                && let Ok(ts) = val.parse::<u64>()
+                && ts >= MIN_VALID_SUBSCRIBED_TS
+            {
+                out.entry(ws_id.to_string())
+                    .and_modify(|prev: &mut u64| *prev = (*prev).min(ts))
+                    .or_insert(ts);
+            }
+        },
+    );
+    out
+}
+
+/// Parses all workshop IDs currently tracked by Steam (`WorkshopItemsInstalled` + `WorkshopItemDetails`).
+pub fn parse_steam_workshop_tracked_ids(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    walk_acf_workshop(
+        text,
+        |id| {
+            out.insert(id.to_string());
+        },
+        |_, _, _| {},
+    );
+    out
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZombieWorkshopFolder {
+    pub workshop_id: String,
+    pub title: String,
+    pub directory: String,
+    pub size_bytes: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelistedWallpaperAlert {
+    pub id: String,
+    pub workshop_id: String,
+    pub title: String,
+    pub directory: String,
+    pub size_bytes: i64,
+    pub is_archived: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkshopHealthReport {
+    pub acf_found: bool,
+    pub zombies: Vec<ZombieWorkshopFolder>,
+    pub zombie_total_bytes: i64,
+    pub delisted: Vec<DelistedWallpaperAlert>,
+    pub online_checked: bool,
+    pub online_note: String,
+}
+
+fn read_project_json_title(dir: &Path) -> Option<String> {
+    let raw = fs::read(dir.join("project.json")).ok()?;
+    let val: Value = serde_json::from_slice(&raw).ok()?;
+    val.get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub fn inspect_workshop_health(
+    workshop_roots: &[String],
+    current_wallpapers: &[WallpaperItem],
+    export_dir: &str,
+    check_steam_online: bool,
+) -> WorkshopHealthReport {
+    let mut acf_found = false;
+    let mut zombies = Vec::new();
+    let mut seen_zombie_dirs = HashSet::new();
+
+    for root in workshop_roots {
+        let root_path = Path::new(root);
+        let is_steam_431960 = root_path.file_name().and_then(|n| n.to_str()) == Some("431960");
+        if !is_steam_431960 || !root_path.is_dir() {
+            continue;
+        }
+        let Some(acf_path) = root_path
+            .parent()
+            .and_then(Path::parent)
+            .map(|p| p.join("appworkshop_431960.acf"))
+        else {
+            continue;
+        };
+        let Ok(acf_text) = fs::read_to_string(&acf_path) else {
+            continue;
+        };
+        let tracked = parse_steam_workshop_tracked_ids(&acf_text);
+        if tracked.is_empty() {
+            continue;
+        }
+        acf_found = true;
+
+        let Ok(entries) = fs::read_dir(root_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if name.starts_with("99") && name.len() >= 15 {
+                continue;
+            }
+            if tracked.contains(name) {
+                continue;
+            }
+            let key = canonical_path_key(&p.to_string_lossy());
+            if key.is_empty() || !seen_zombie_dirs.insert(key) {
+                continue;
+            }
+            let size_bytes = crate::settings::calculate_directory_bytes(&p) as i64;
+            let title = read_project_json_title(&p).unwrap_or_else(|| format!("残留目录 #{name}"));
+            zombies.push(ZombieWorkshopFolder {
+                workshop_id: name.to_string(),
+                title,
+                directory: strip_verbatim_prefix(&p.to_string_lossy()),
+                size_bytes,
+                reason: "已在 Steam 退订，但本地工坊目录未被自动清理".into(),
+            });
+        }
+    }
+    zombies.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
+    let zombie_total_bytes: i64 = zombies.iter().map(|z| z.size_bytes).sum();
+
+    let hint_ws_dir = current_wallpapers
+        .iter()
+        .find(|w| !w.workshop_directory.trim().is_empty())
+        .map(|w| w.workshop_directory.as_str());
+    let archived_ids = crate::actions::collect_archived_workshop_ids(hint_ws_dir, export_dir);
+
+    let mut by_ws: HashMap<String, &WallpaperItem> = HashMap::new();
+    for item in current_wallpapers {
+        let wid = item.workshop_id.as_str();
+        if wid.is_empty() || !wid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if wid.starts_with("99") && wid.len() >= 15 {
+            continue;
+        }
+        by_ws.entry(wid.to_string()).or_insert(item);
+    }
+
+    let mut delisted = Vec::new();
+    let mut online_checked = false;
+    let mut online_note = String::new();
+
+    if check_steam_online && !by_ws.is_empty() {
+        let ws_ids: Vec<String> = by_ws.keys().cloned().collect();
+        let mut agent_builder = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(6))
+            .timeout_read(Duration::from_secs(10));
+        if let Some(proxy_url) = crate::updater::detect_system_proxy()
+            && let Ok(proxy) = ureq::Proxy::new(&proxy_url)
+        {
+            agent_builder = agent_builder.proxy(proxy);
+        }
+        let agent = agent_builder.build();
+        let mut any_ok = false;
+        let mut any_err = false;
+        for chunk in ws_ids.chunks(100) {
+            let mut form: Vec<(String, String)> = Vec::with_capacity(1 + chunk.len());
+            form.push(("itemcount".into(), chunk.len().to_string()));
+            for (i, id) in chunk.iter().enumerate() {
+                form.push((format!("publishedfileids[{i}]"), id.clone()));
+            }
+            let refs: Vec<(&str, &str)> = form
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let Ok(resp) = agent
+                .post("https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/")
+                .send_form(&refs)
+            else {
+                any_err = true;
+                continue;
+            };
+            let Ok(doc) = resp.into_json::<Value>() else {
+                any_err = true;
+                continue;
+            };
+            let Some(details) = doc
+                .get("response")
+                .and_then(|r| r.get("publishedfiledetails"))
+                .and_then(Value::as_array)
+            else {
+                any_err = true;
+                continue;
+            };
+            any_ok = true;
+            for d in details {
+                let Some(wid) = d.get("publishedfileid").and_then(Value::as_str) else {
+                    continue;
+                };
+                let result_code = d.get("result").and_then(Value::as_i64).unwrap_or(1);
+                let banned = d.get("banned").and_then(Value::as_i64).unwrap_or(0) != 0;
+                let visibility = d.get("visibility").and_then(Value::as_i64).unwrap_or(0);
+                let reason = if result_code == 9 {
+                    Some("作者已从 Steam 创意工坊删除，本地为绝版副本")
+                } else if banned {
+                    Some("已被 Steam 创意工坊下架封禁，本地为绝版副本")
+                } else if result_code != 1 || visibility == 2 {
+                    Some("创意工坊页面已设为私密或不可访问，存在随时丢失风险")
+                } else {
+                    None
+                };
+                if let Some(reason_str) = reason
+                    && let Some(item) = by_ws.get(wid)
+                {
+                    delisted.push(DelistedWallpaperAlert {
+                        id: item.id.clone(),
+                        workshop_id: wid.to_string(),
+                        title: item.title.clone(),
+                        directory: item.workshop_directory.clone(),
+                        size_bytes: item.folder_size.max(item.file_size),
+                        is_archived: archived_ids.contains(wid),
+                        reason: reason_str.to_string(),
+                    });
+                }
+            }
+        }
+        online_checked = any_ok;
+        if !any_ok && any_err {
+            online_note = "连接 Steam 创意工坊接口超时，当前仅显示本地僵尸目录扫描结果。".into();
+        } else if any_ok && delisted.is_empty() {
+            online_note = format!(
+                "已联网核验 {} 项工坊壁纸，暂未发现已下架绝版项。",
+                ws_ids.len()
+            );
+        } else if any_ok {
+            online_note = format!(
+                "已联网核验 {} 项工坊壁纸，发现 {} 项已下架/私密绝版壁纸。",
+                ws_ids.len(),
+                delisted.len()
+            );
+        }
+    } else if !check_steam_online {
+        online_note =
+            "未启用联网绝版核验，点击「联网核验绝版壁纸」可检测作者已删库壁纸。".into();
+    }
+
+    delisted.sort_by(|a, b| {
+        a.is_archived
+            .cmp(&b.is_archived)
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+    });
+
+    WorkshopHealthReport {
+        acf_found,
+        zombies,
+        zombie_total_bytes,
+        delisted,
+        online_checked,
+        online_note,
+    }
+}
+
+fn load_steam_workshop_subscribed_times(roots: &[String]) -> HashMap<String, u64> {
+    let mut merged = HashMap::new();
+    let mut seen = HashSet::new();
+    for root in roots {
+        let p = Path::new(root);
+        let Some(workshop_dir) = p.parent().and_then(Path::parent) else {
+            continue;
+        };
+        let acf = workshop_dir.join("appworkshop_431960.acf");
+        let key = crate::models::canonical_path_key(&acf.to_string_lossy());
+        if !key.is_empty()
+            && seen.insert(key)
+            && let Ok(txt) = fs::read_to_string(&acf)
+        {
+            merged.extend(parse_steam_workshop_acf_text(&txt));
+        }
+    }
+    merged
+}
+
+fn resolve_subscribed_at(project_dir: &Path, acf_ts: Option<u64>) -> u64 {
+    let meta = fs::metadata(project_dir).ok();
+    let created = meta
+        .as_ref()
+        .and_then(|m| m.created().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .filter(|&s| s >= MIN_VALID_SUBSCRIBED_TS);
+    let modified = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .filter(|&s| s >= MIN_VALID_SUBSCRIBED_TS);
+    match (created, acf_ts.filter(|&s| s >= MIN_VALID_SUBSCRIBED_TS)) {
+        (Some(c), Some(a)) => c.min(a),
+        (Some(c), None) => c,
+        (None, Some(a)) => a,
+        (None, None) => modified.unwrap_or(0),
+    }
+}
+
+fn synthetic_local_workshop_id(entry_path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let norm = crate::models::canonical_path_key(&entry_path.to_string_lossy());
+    let hash = Sha256::digest(norm.as_bytes());
+    let n = u64::from_le_bytes(hash[..8].try_into().unwrap_or([0; 8])) % 100_000_000_000_000;
+    format!("99{n:014}")
+}
+
+fn resolve_non_workshop_folder_id(folder_name: &str, entry_path: &Path, is_vault: bool) -> String {
+    if folder_name.len() >= 6 && folder_name.bytes().all(|b| b.is_ascii_digit()) {
+        return folder_name.to_string();
+    }
+    if let Some(rest) = folder_name.strip_prefix("WallPull_")
+        && let Some((id, _)) = rest.split_once('_')
+        && !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return id.to_string();
+    }
+    if is_vault
+        && let Some(s) = folder_name.rfind('[')
+        && let Some(e) = folder_name[s + 1..].find(']')
+    {
+        let id = folder_name[s + 1..s + 1 + e].trim();
+        if id.len() >= 6 && id.bytes().all(|b| b.is_ascii_digit()) {
+            return id.to_string();
+        }
+    }
+    synthetic_local_workshop_id(entry_path)
+}
+
+/// Classifies a subdirectory under a scan root into `(workshop_id, priority)`.
+/// Lower priority wins: 0=Steam/Imported, 1=OfflineVault, 2=WE local backup, 3=broken 431960 dir.
+pub fn classify_scannable_project_dir(root_path: &Path, entry_path: &Path) -> Option<(String, u8)> {
+    let meta = fs::symlink_metadata(entry_path).ok()?;
+    if crate::models::is_metadata_reparse(&meta) || !meta.is_dir() {
+        return None;
+    }
+    let folder_name = entry_path.file_name()?.to_str()?.trim();
+    if folder_name.is_empty() || folder_name.starts_with('.') || folder_name.contains(".partial_") {
+        return None;
+    }
+    let root_name = root_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let has_pj = entry_path.join("project.json").is_file();
+    if root_name.eq_ignore_ascii_case("431960") {
+        if !folder_name.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some((folder_name.to_string(), if has_pj { 0 } else { 3 }));
+    }
+    if root_name.eq_ignore_ascii_case("ImportedWallpapers") {
+        if folder_name.bytes().all(|b| b.is_ascii_digit()) {
+            return Some((folder_name.to_string(), if has_pj { 0 } else { 3 }));
+        }
+        return has_pj.then(|| (resolve_non_workshop_folder_id(folder_name, entry_path, false), 0));
+    }
+    if !has_pj {
+        return None;
+    }
+    let is_vault = crate::actions::is_offline_vault_root(root_path);
+    let prio = if is_vault { 1 } else { 2 };
+    Some((resolve_non_workshop_folder_id(folder_name, entry_path, is_vault), prio))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -498,19 +1004,31 @@ where
     let mut backfill_indices: Vec<usize> = Vec::new();
     let mut upgrade_media_indices: Vec<(usize, String)> = Vec::new();
 
+    let acf_times = load_steam_workshop_subscribed_times(&roots);
+    let mut raw_candidates: Vec<(u8, String, String, String)> = Vec::new();
+    let mut seen_dir_keys: HashSet<String> = HashSet::new();
+
     for root in &roots {
-        let Ok(dir_entries) = fs::read_dir(root) else {
-            entries.push(WallpaperScanEntry {
-                workshop_id: Path::new(root)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("workshop")
-                    .to_string(),
-                title: root.clone(),
-                state: "failed".to_string(),
-                message: format!("无法读取创意工坊目录：{root}"),
-                item_count: 0,
-            });
+        let root_path = Path::new(root);
+        let Ok(dir_entries) = fs::read_dir(root_path) else {
+            let is_431960 = root_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("431960"));
+            if is_431960 || roots.len() == 1 {
+                entries.push(WallpaperScanEntry {
+                    workshop_id: root_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("workshop")
+                        .to_string(),
+                    title: root.clone(),
+                    state: "failed".to_string(),
+                    message: format!("无法读取创意工坊目录：{root}"),
+                    item_count: 0,
+                    workshop_directory: clean_path_str(root_path),
+                });
+            }
             continue;
         };
 
@@ -519,38 +1037,56 @@ where
                 break;
             }
             let p = entry.path();
-            if !p.is_dir() {
-                continue;
-            }
-            let Some(ws_id) = p.file_name().and_then(|n| n.to_str()).map(ToString::to_string)
-            else {
+            let Some((ws_id, priority)) = classify_scannable_project_dir(root_path, &p) else {
                 continue;
             };
-            if ws_id.is_empty() || !ws_id.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            discovered_projects += 1;
             let p_str = clean_path_str(&p);
             let key = normalize_project_key(&p_str);
-            live_projects.insert(key.clone(), (ws_id.clone(), p_str.clone()));
+            if key.is_empty() || !seen_dir_keys.insert(key.clone()) {
+                continue;
+            }
+            raw_candidates.push((priority, ws_id, p_str, key));
+        }
+    }
 
-            if !force_rescan {
-                if let Some(cached) = cached_map.get(&key) {
-                    if can_reuse_cached(cached, &ws_id, has_ffmpeg, &p_str) {
-                        if !cached.items.is_empty() && !is_cancelled(cancel) {
-                            for (item_idx, orig_it) in cached.items.iter().enumerate() {
-                                let mut it = orig_it.clone();
-                                let mkey = item_media_cache_key(&it, &p_str, item_idx);
+    raw_candidates.sort_by_key(|(prio, _, _, _)| *prio);
+    let mut seen_ws_ids: HashSet<String> = HashSet::with_capacity(raw_candidates.len());
+    let mut unique_dirs: Vec<(String, String, String)> = Vec::with_capacity(raw_candidates.len());
+    for (_, ws_id, p_str, key) in raw_candidates {
+        if !seen_ws_ids.insert(ws_id.clone()) {
+            continue;
+        }
+        live_projects.insert(key.clone(), (ws_id.clone(), p_str.clone()));
+        unique_dirs.push((ws_id, p_str, key));
+    }
+
+    for (ws_id, p_str, key) in unique_dirs {
+        if is_cancelled(cancel) {
+            break;
+        }
+        discovered_projects += 1;
+        let resolved_sub_ts = resolve_subscribed_at(Path::new(&p_str), acf_times.get(&ws_id).copied());
+
+        if !force_rescan
+            && let Some(cached) = cached_map.get(&key)
+                && can_reuse_cached(cached, &ws_id, has_ffmpeg, &p_str) {
+                    if !cached.items.is_empty() && !is_cancelled(cancel) {
+                        for (item_idx, orig_it) in cached.items.iter().enumerate() {
+                            let mut it = orig_it.clone();
+                            if resolved_sub_ts > 0 && it.subscribed_at != resolved_sub_ts {
+                                it.subscribed_at = resolved_sub_ts;
+                            }
+                            let mkey = item_media_cache_key(&it, &p_str, item_idx);
                                 let src_p = Path::new(&it.source_path);
                                 let mut needs_media_upgrade = false;
 
                                 if it.item_type == "image" {
-                                    let is_v3 = it
+                                    let is_v5 = it
                                         .preview_path
                                         .to_ascii_lowercase()
-                                        .ends_with("-img-thumb-v3.jpg")
+                                        .ends_with("-img-thumb-v5.jpg")
                                         && Path::new(&it.preview_path).is_file();
-                                    if !is_v3 {
+                                    if !is_v5 {
                                         if let Some(existing) = existing_image_thumbnail_path(src_p, &mkey) {
                                             it.preview_path = existing;
                                             it.has_preview = true;
@@ -575,7 +1111,7 @@ where
                                         it.preview_path.clear();
                                         it.has_preview = false;
                                     }
-                                    if !it.preview_path.to_ascii_lowercase().ends_with("-aspect-v4.jpg") {
+                                    if !it.preview_path.to_ascii_lowercase().ends_with("-aspect-v6.jpg") {
                                         if let Some(existing) = existing_video_preview_path(src_p, &mkey) {
                                             it.preview_path = existing;
                                             it.has_preview = true;
@@ -583,15 +1119,15 @@ where
                                             needs_media_upgrade = true;
                                         }
                                     }
-                                    let has_v2_clip = it
+                                    let has_v4_clip = it
                                         .preview_video_path
                                         .as_deref()
                                         .map(|vp| {
-                                            vp.to_ascii_lowercase().ends_with("-aspect-v2.mp4")
+                                            vp.to_ascii_lowercase().ends_with("-aspect-v4.mp4")
                                                 && Path::new(vp).is_file()
                                         })
                                         .unwrap_or(false);
-                                    if !has_v2_clip {
+                                    if !has_v4_clip {
                                         if let Some(existing_clip) = existing_video_preview_clip_path(src_p, &mkey) {
                                             it.preview_video_path = Some(existing_clip);
                                         } else if has_ffmpeg {
@@ -637,13 +1173,13 @@ where
                         };
                         reused_entry.message = "已复用上次解析结果".to_string();
                         reused_entry.item_count = cached.items.len();
+                        if reused_entry.workshop_directory.is_empty() {
+                            reused_entry.workshop_directory = p_str.clone();
+                        }
                         entries.push(reused_entry);
                         continue;
                     }
-                }
-            }
-            pending.push((ws_id, p_str, key));
-        }
+        pending.push((ws_id, p_str, key));
     }
 
     if !reused_batch_buf.is_empty() && !is_cancelled(cancel) {
@@ -696,8 +1232,8 @@ where
                             changed = true;
                         }
                     } else if it.item_type == "video" {
-                        if !it.preview_path.to_ascii_lowercase().ends_with("-aspect-v4.jpg") {
-                            if let Some(gp) = try_create_video_preview_cancellable(
+                        if !it.preview_path.to_ascii_lowercase().ends_with("-aspect-v6.jpg")
+                            && let Some(gp) = try_create_video_preview_cancellable(
                                 src_p,
                                 &mkey,
                                 ffmpeg_path.as_deref(),
@@ -708,14 +1244,12 @@ where
                                 it.has_preview = true;
                                 changed = true;
                             }
-                        }
                         if !it
                             .preview_video_path
                             .as_deref()
-                            .map(|vp| vp.to_ascii_lowercase().ends_with("-aspect-v2.mp4"))
+                            .map(|vp| vp.to_ascii_lowercase().ends_with("-aspect-v4.mp4"))
                             .unwrap_or(false)
-                        {
-                            if let Some(clip) = try_create_video_preview_clip_cancellable(
+                            && let Some(clip) = try_create_video_preview_clip_cancellable(
                                 src_p,
                                 &mkey,
                                 ffmpeg_path.as_deref(),
@@ -725,7 +1259,6 @@ where
                                 it.preview_video_path = Some(clip);
                                 changed = true;
                             }
-                        }
                     }
 
                     if changed && !is_cancelled(cancel) {
@@ -772,12 +1305,11 @@ where
             Some(p) => p.install(run_upgrades),
             None => run_upgrades(),
         };
-        if let Ok(mut buf) = upgrade_batch_buf.lock() {
-            if !buf.is_empty() && !is_cancelled(cancel) {
+        if let Ok(mut buf) = upgrade_batch_buf.lock()
+            && !buf.is_empty() && !is_cancelled(cancel) {
                 on_batch(&buf);
                 buf.clear();
             }
-        }
         if !is_cancelled(cancel) {
             for (idx, it) in upgraded {
                 items[idx] = it;
@@ -872,7 +1404,7 @@ where
                     if is_cancelled(cancel) {
                         return None;
                     }
-                    let (parsed_items, entry) = try_read_project(
+                    let (mut parsed_items, entry) = try_read_project(
                         ws_id,
                         Path::new(proj_dir),
                         parse_scenes,
@@ -881,6 +1413,12 @@ where
                         use_hw_decode,
                         cancel,
                     );
+                    let resolved_sub_ts = resolve_subscribed_at(Path::new(proj_dir), acf_times.get(ws_id).copied());
+                    if resolved_sub_ts > 0 {
+                        for it in &mut parsed_items {
+                            it.subscribed_at = resolved_sub_ts;
+                        }
+                    }
                     if is_cancelled(cancel) {
                         return None;
                     }
@@ -928,12 +1466,11 @@ where
             None => run_pending(),
         };
 
-        if let Ok(mut buf) = pending_batch_buf.lock() {
-            if !buf.is_empty() && !is_cancelled(cancel) {
+        if let Ok(mut buf) = pending_batch_buf.lock()
+            && !buf.is_empty() && !is_cancelled(cancel) {
                 on_batch(&buf);
                 buf.clear();
             }
-        }
 
         for (ws_id, parsed_items, entry) in outcomes {
             if !parsed_items.is_empty() && matches!(entry.state.as_str(), "success" | "warning") {
@@ -947,6 +1484,12 @@ where
     if !is_cancelled(cancel) && !pending.is_empty() {
         try_save_catalog(&items, &entries, &live_projects, &catalog_path);
     }
+    if !is_cancelled(cancel) && cache_path_override.is_none() && !seen_ws_ids.is_empty() {
+        let live_ids = seen_ws_ids;
+        let _ = std::thread::Builder::new()
+            .name("wallpull-cache-prune".into())
+            .spawn(move || crate::pkg::prune_stale_cache_entries(&live_ids));
+    }
 
     let mut titles_updated = false;
     if !is_cancelled(cancel)
@@ -957,15 +1500,14 @@ where
         let ids: Vec<String> = freshly_parsed_ids.iter().cloned().collect();
         let official_titles = get_official_titles(&ids, true);
         for item in &mut items {
-            if freshly_parsed_ids.contains(&item.workshop_id) {
-                if let Some(t) = official_titles.get(&item.workshop_id) {
+            if freshly_parsed_ids.contains(&item.workshop_id)
+                && let Some(t) = official_titles.get(&item.workshop_id) {
                     let trimmed = t.trim();
                     if !trimmed.is_empty() && item.title != trimmed {
                         item.title = trimmed.to_string();
                         titles_updated = true;
                     }
                 }
-            }
         }
     }
 
@@ -984,13 +1526,11 @@ where
     let aspect_bucket = |w: &WallpaperItem| -> i32 {
         if let Some(res) = w.resolution.as_deref() {
             let parts: Vec<&str> = res.split(['×', 'x', 'X']).collect();
-            if parts.len() == 2 {
-                if let (Ok(pw), Ok(ph)) = (parts[0].trim().parse::<f64>(), parts[1].trim().parse::<f64>()) {
-                    if pw > 0.0 && ph > 0.0 {
+            if parts.len() == 2
+                && let (Ok(pw), Ok(ph)) = (parts[0].trim().parse::<f64>(), parts[1].trim().parse::<f64>())
+                    && pw > 0.0 && ph > 0.0 {
                         return ((pw / ph) * 20.0).round() as i32;
                     }
-                }
-            }
         }
         if w.item_type == "video" { 36 } else { 20 }
     };
@@ -1100,6 +1640,7 @@ fn try_read_project(
                 state: "failed".to_string(),
                 message: "缺少 project.json".to_string(),
                 item_count: 0,
+                workshop_directory: clean_path_str(project_dir),
             },
         );
     }
@@ -1113,6 +1654,7 @@ fn try_read_project(
                 state: "failed".to_string(),
                 message: "读取 project.json 失败".to_string(),
                 item_count: 0,
+                workshop_directory: clean_path_str(project_dir),
             },
         );
     };
@@ -1125,6 +1667,7 @@ fn try_read_project(
                 state: "failed".to_string(),
                 message: "project.json JSON 格式损坏".to_string(),
                 item_count: 0,
+                workshop_directory: clean_path_str(project_dir),
             },
         );
     };
@@ -1160,6 +1703,7 @@ fn try_read_project(
                 state: "failed".to_string(),
                 message: "没有找到可解析的原图、原视频或场景包".to_string(),
                 item_count: 0,
+                workshop_directory: clean_path_str(project_dir),
             },
         );
     };
@@ -1183,6 +1727,7 @@ fn try_read_project(
                     state: "skipped".to_string(),
                     message: "场景解析已跳过".to_string(),
                     item_count: 0,
+                    workshop_directory: clean_path_str(project_dir),
                 },
             );
         }
@@ -1206,6 +1751,7 @@ fn try_read_project(
                     state: "skipped".to_string(),
                     message: "场景包含过多图层或没有可确定的主画面，未强行猜测".to_string(),
                     item_count: 0,
+                    workshop_directory: clean_path_str(project_dir),
                 },
             );
         }
@@ -1221,8 +1767,8 @@ fn try_read_project(
             asset.media_type = verified_type.clone();
             let mut has_prev = is_image_preview(Path::new(&asset.preview_path));
 
-            if verified_type == "video" {
-                if let Some(gp) = try_create_video_preview_cancellable(
+            if verified_type == "video"
+                && let Some(gp) = try_create_video_preview_cancellable(
                     Path::new(&asset.source_path),
                     &format!("{workshop_id}-scene-video-{}", index + 1),
                     ffmpeg,
@@ -1233,9 +1779,8 @@ fn try_read_project(
                     has_prev = true;
                     gen_scene_preview = true;
                 }
-            }
-            if verified_type == "image" {
-                if let Some(thumb) = create_image_thumbnail_cancellable(
+            if verified_type == "image"
+                && let Some(thumb) = create_image_thumbnail_cancellable(
                     Path::new(&asset.source_path),
                     &format!("{workshop_id}-scene-img-{}", index + 1),
                     ffmpeg,
@@ -1244,7 +1789,6 @@ fn try_read_project(
                     asset.preview_path = thumb;
                     has_prev = true;
                 }
-            }
             if verified_type == "video"
                 && asset
                     .preview_video_path
@@ -1302,6 +1846,7 @@ fn try_read_project(
                 state: "success".to_string(),
                 message: msg.to_string(),
                 item_count: count,
+                workshop_directory: clean_path_str(project_dir),
             },
         );
     }
@@ -1315,6 +1860,7 @@ fn try_read_project(
                 state: "failed".to_string(),
                 message: "原文件不是可识别的图片或视频".to_string(),
                 item_count: 0,
+                workshop_directory: clean_path_str(project_dir),
             },
         );
     };
@@ -1340,8 +1886,8 @@ fn try_read_project(
             .map(|p| clean_path_str(p))
     };
 
-    if effective_type == "image" {
-        if let Some(thumb) = create_image_thumbnail_cancellable(
+    if effective_type == "image"
+        && let Some(thumb) = create_image_thumbnail_cancellable(
             &source_path,
             &format!("{workshop_id}-direct-img"),
             ffmpeg,
@@ -1349,7 +1895,6 @@ fn try_read_project(
         ) {
             resolved_preview = Some(thumb);
         }
-    }
 
     let has_preview = effective_type == "image" || resolved_preview.is_some();
     let final_preview = resolved_preview.unwrap_or_else(|| src_str.clone());
@@ -1442,6 +1987,7 @@ fn try_read_project(
             state: state.to_string(),
             message: msg,
             item_count: 1,
+            workshop_directory: clean_path_str(project_dir),
         },
     )
 }
@@ -1492,6 +2038,7 @@ fn to_wallpaper_item(
         audio_paths: audio_paths.map(|v| v.into_iter().map(|s| strip_verbatim_prefix(&s)).collect()),
         color_bucket: None,
         visual_fingerprint: None,
+        subscribed_at: resolve_subscribed_at(project_dir, None),
     };
     enrich_item_visual_profile(&mut item);
     item
@@ -1530,22 +2077,20 @@ fn find_preview(project_dir: &Path) -> Option<PathBuf> {
         if matches!(
             ext.as_deref(),
             Some("jpg" | "jpeg" | "png" | "webp" | "gif")
-        ) {
-            if let Some(resolved) = resolve_existing_file(project_dir, name) {
+        )
+            && let Some(resolved) = resolve_existing_file(project_dir, name) {
                 matches.push(resolved);
             }
-        }
     }
     matches.sort_by_key(|a| a.to_string_lossy().to_ascii_lowercase());
     matches.into_iter().next()
 }
 
 fn find_primary_source(project_dir: &Path, original_type: &str) -> Option<PathBuf> {
-    if original_type == "scene" {
-        if let Some(scene) = resolve_existing_file(project_dir, "scene.pkg") {
+    if original_type == "scene"
+        && let Some(scene) = resolve_existing_file(project_dir, "scene.pkg") {
             return Some(scene);
         }
-    }
     let entries = fs::read_dir(project_dir).ok()?;
     let mut best: Option<(u64, PathBuf)> = None;
     for entry in entries.flatten() {
@@ -1577,11 +2122,12 @@ pub fn resolve_existing_file(root_dir: &Path, relative_path: &str) -> Option<Pat
     let root_canon = fs::canonicalize(root_dir).ok()?;
     let rel_norm = trimmed.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR);
     let cand = fs::canonicalize(root_canon.join(rel_norm)).ok()?;
-    if cand.starts_with(&root_canon) && cand.is_file() {
-        Some(PathBuf::from(strip_verbatim_prefix(&cand.to_string_lossy())))
-    } else {
-        None
+    if !cand.starts_with(&root_canon) || !cand.is_file() {
+        return None;
     }
+    // Preserve lexical path under `root_dir` so NTFS Junction migrations keep consistent roots.
+    let rel_inside = cand.strip_prefix(&root_canon).ok()?;
+    Some(PathBuf::from(clean_path_str(&root_dir.join(rel_inside))))
 }
 
 fn discover_project_audio(project_dir: &Path) -> Vec<String> {
@@ -1617,7 +2163,7 @@ fn discover_project_audio(project_dir: &Path) -> Vec<String> {
             }
         }
     }
-    list.sort_by(|a, b| b.0.cmp(&a.0));
+    list.sort_by_key(|a| std::cmp::Reverse(a.0));
     list.into_iter().take(6).map(|(_, p)| p).collect()
 }
 
@@ -1695,21 +2241,18 @@ fn can_reuse_cached(
         return false;
     }
     let proj_path = Path::new(project_dir);
-    if let Some(expected_pj) = cached.project_json_sig {
-        if file_sig(&proj_path.join("project.json")) != Some(expected_pj) {
+    if let Some(expected_pj) = cached.project_json_sig
+        && file_sig(&proj_path.join("project.json")) != Some(expected_pj) {
             return false;
         }
-    }
-    if let Some(expected_src) = cached.source_sig {
-        if file_sig(Path::new(&cached.items[0].source_path)) != Some(expected_src) {
+    if let Some(expected_src) = cached.source_sig
+        && file_sig(Path::new(&cached.items[0].source_path)) != Some(expected_src) {
             return false;
         }
-    }
-    if let Some(expected_pkg) = cached.pkg_sig {
-        if file_sig(&proj_path.join("scene.pkg")) != Some(expected_pkg) {
+    if let Some(expected_pkg) = cached.pkg_sig
+        && file_sig(&proj_path.join("scene.pkg")) != Some(expected_pkg) {
             return false;
         }
-    }
     cached.items.iter().all(|item| {
         item.workshop_id == workshop_id
             && Path::new(&item.source_path).is_file()
@@ -1775,6 +2318,9 @@ fn try_save_catalog(
             project_json_sig,
             source_sig,
             pkg_sig,
+            cached_scene_layers: None,
+            cached_runnable: None,
+            cached_extra: None,
         });
     }
 
@@ -1787,13 +2333,56 @@ fn try_save_catalog(
     };
     if let Ok(bytes) = serde_json::to_vec(&cache) {
         let tmp = catalog_path.with_extension(format!("{}.tmp", std::process::id()));
-        if fs::write(&tmp, bytes).is_ok() {
-            if fs::rename(&tmp, catalog_path).is_err() {
+        if fs::write(&tmp, bytes).is_ok()
+            && fs::rename(&tmp, catalog_path).is_err() {
                 let _ = fs::remove_file(catalog_path);
                 let _ = fs::rename(&tmp, catalog_path);
             }
-        }
         let _ = fs::remove_file(tmp);
+    }
+}
+
+#[cfg(test)]
+mod phase1_tests {
+    use super::*;
+
+    #[test]
+    fn acf_parser_handles_multiline_and_single_line_blocks() {
+        let acf = r#"
+        "AppWorkshop"
+        {
+            "WorkshopItemDetails"
+            {
+                "3009657615"
+                {
+                    "timeupdated" "1730000001"
+                }
+                "3572877776" { "timeupdated" "1730000002" "manifest" "99" }
+            }
+        }
+        "#;
+        let parsed = parse_steam_workshop_acf_text(acf);
+        assert_eq!(parsed.get("3009657615"), Some(&1730000001));
+        assert_eq!(parsed.get("3572877776"), Some(&1730000002));
+    }
+
+    #[test]
+    fn offline_vault_classification_assigns_expected_priority() {
+        let base = std::env::temp_dir().join(format!("wp_vault_cls_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let vault = base.join("离线永久保险箱");
+        let item = vault.join("测试壁纸 [3486806915]");
+        fs::create_dir_all(&item).unwrap();
+        fs::write(item.join("project.json"), b"{}").unwrap();
+        assert_eq!(
+            classify_scannable_project_dir(&vault, &item),
+            Some(("3486806915".to_string(), 1))
+        );
+        let partial = vault.join(".测试壁纸 [3486806915].partial_123");
+        fs::create_dir_all(&partial).unwrap();
+        fs::write(partial.join("project.json"), b"{}").unwrap();
+        assert_eq!(classify_scannable_project_dir(&vault, &partial), None);
+        let _ = fs::remove_dir_all(&base);
     }
 }
 
@@ -1922,14 +2511,14 @@ mod tests {
             assert!(!item.preview_path.starts_with(r"\\?\"));
             assert!(!item.workshop_directory.starts_with(r"\\?\"));
             assert!(
-                item.preview_path.to_ascii_lowercase().ends_with("-aspect-v4.jpg"),
+                item.preview_path.to_ascii_lowercase().ends_with("-aspect-v6.jpg"),
                 "expected clean extracted aspect-preserving frame for {ws_id}, got {}",
                 item.preview_path
             );
             let dims = image::image_dimensions(&item.preview_path).expect("valid preview jpg");
-            assert!(dims.0 > 0 && dims.1 > 0 && dims.0 <= 800 && dims.1 <= 800);
+            assert!(dims.0 > 0 && dims.1 > 0 && dims.0 <= 1920 && dims.1 <= 1920);
             let clip = item.preview_video_path.as_deref().expect("expected aspect clip");
-            assert!(clip.to_ascii_lowercase().ends_with("-aspect-v2.mp4"));
+            assert!(clip.to_ascii_lowercase().ends_with("-aspect-v4.mp4"));
             assert!(Path::new(clip).is_file());
         }
     }

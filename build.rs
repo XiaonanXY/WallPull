@@ -3,6 +3,8 @@ fn main() {
     println!("cargo:rerun-if-changed=Assets/TrayIcon.ico");
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=frontend/dist");
+    println!("cargo:rustc-link-arg-bins=/EXPORT:NvOptimusEnablement");
+    println!("cargo:rustc-link-arg-bins=/EXPORT:AmdPowerXpressRequestHighPerformance");
 
     let mut res = winresource::WindowsResource::new();
     res.set_icon_with_id("Assets/AppIcon.ico", "1");

@@ -1,7 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { LayoutGroup, animate, motion, useMotionValue, useReducedMotion, useTransform } from 'motion/react'
 import { arcMotion } from './arcMotion.js'
-import './ArcChipGroup.css'
 
 /** Width allocated to the animated checkmark glyph + gap inside a selected chip. */
 const CHECK_SLOT = 17

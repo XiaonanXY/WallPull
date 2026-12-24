@@ -34,6 +34,8 @@ export function getEffectiveThemeTarget(fallbackMode = 'light') {
   return fallbackMode === 'dark' ? 'dark' : 'light'
 }
 
+export function syncThemeRippleSpringSlots() {}
+
 export function flushThemeRippleSession() {
   if (activeWaves.length > 0) {
     finalizeRippleSession()
