@@ -53,7 +53,7 @@ void main(){
   if (cm <= 0.002) { gl_FragColor = vec4(0.0); return; }
   vec2 p = vUv * res;
   float d = sdf(p), ds = sdf(p - vec2(0.0, 8.0));
-  vec4 outCol = vec4(0.0, 0.0, 0.0, (1.0 - smoothstep(-6.0, 24.0, ds)) * mix(0.2, 0.34, dark));
+  vec4 outCol = vec4(0.0, 0.0, 0.0, (1.0 - smoothstep(-4.0, 18.0, ds)) * mix(0.12, 0.34, dark));
   if (d < 1.2) {
     float e = 1.5;
     vec2 n = normalize(vec2(sdf(p+vec2(e,0.0))-sdf(p-vec2(e,0.0)), sdf(p+vec2(0.0,e))-sdf(p-vec2(0.0,e))) + 1e-5);
@@ -61,12 +61,19 @@ void main(){
     float edge = pow(1.0 - clamp(-d/bevel, 0.0, 1.0), 2.35);
     vec2 off = n * edge * bevel * 0.86 * bend, q = p + off;
     vec4 mid = readTex(q);
-    vec4 g = vec4(readTex(q+off*fringe).r, mid.g, readTex(q-off*fringe).b, 1.0);
+    vec4 gR = readTex(q + off * fringe);
+    vec4 gB = readTex(q - off * fringe);
+    float safeA = max(mid.a, 0.004);
+    vec3 midRgb = mid.rgb / safeA;
+    float rCh = gR.a > 0.02 ? gR.r / gR.a : midRgb.r;
+    float bCh = gB.a > 0.02 ? gB.b / gB.a : midRgb.b;
+    vec4 g = vec4(rCh, midRgb.g, bCh, 1.0);
     vec2 L = normalize(vec2(-0.55, -0.85));
     float rim = smoothstep(0.0, 1.6, -d) * (1.0 - smoothstep(1.6, 4.6, -d));
     float light = rim*(0.2 + 0.78*max(dot(n,L),0.0)) + rim*max(dot(n,-L),0.0)*0.24 + edge*mix(0.045,0.08,dark);
     g.rgb = clamp(g.rgb * mix(1.025, 1.07, dark) + vec3(light), 0.0, 1.0);
-    outCol = mix(outCol, g, 1.0 - smoothstep(-0.7, 0.7, d));
+    float glassAlpha = (1.0 - smoothstep(-0.7, 0.7, d)) * smoothstep(0.02, 0.25, mid.a);
+    outCol = mix(outCol, g, glassAlpha);
   }
   gl_FragColor = vec4(outCol.rgb * cm, outCol.a * cm);
 }`
@@ -305,7 +312,25 @@ function drawTargetIntoStage(sctx, target, drawable, bubbleLeft, bubbleTop, boxS
     sctx.clip()
   }
   if (target.checkerBackdrop) paintCheckerboard(sctx, boxSize, boxSize)
-  try { sctx.drawImage(drawable.source, plan.sx, plan.sy, plan.sw, plan.sh, plan.dx, plan.dy, plan.dw, plan.dh) } catch { /* transient frame */ }
+  try {
+    if (!target.checkerBackdrop && (plan.dx > 0 || plan.dy > 0 || plan.dx + plan.dw < boxSize || plan.dy + plan.dh < boxSize)) {
+      const sxL = Math.min(Math.max(0, drawable.width - 1), plan.sx)
+      const sxR = Math.min(Math.max(0, drawable.width - 1), plan.sx + plan.sw - 1)
+      const syT = Math.min(Math.max(0, drawable.height - 1), plan.sy)
+      const syB = Math.min(Math.max(0, drawable.height - 1), plan.sy + plan.sh - 1)
+      const topGap = plan.dy > 0, botGap = plan.dy + plan.dh < boxSize
+      const leftGap = plan.dx > 0, rightGap = plan.dx + plan.dw < boxSize
+      if (topGap && leftGap) sctx.drawImage(drawable.source, sxL, syT, 1, 1, 0, 0, plan.dx + 1, plan.dy + 1)
+      if (topGap && rightGap) sctx.drawImage(drawable.source, sxR, syT, 1, 1, plan.dx + plan.dw - 1, 0, boxSize - (plan.dx + plan.dw) + 1, plan.dy + 1)
+      if (botGap && leftGap) sctx.drawImage(drawable.source, sxL, syB, 1, 1, 0, plan.dy + plan.dh - 1, plan.dx + 1, boxSize - (plan.dy + plan.dh) + 1)
+      if (botGap && rightGap) sctx.drawImage(drawable.source, sxR, syB, 1, 1, plan.dx + plan.dw - 1, plan.dy + plan.dh - 1, boxSize - (plan.dx + plan.dw) + 1, boxSize - (plan.dy + plan.dh) + 1)
+      if (topGap) sctx.drawImage(drawable.source, plan.sx, syT, plan.sw, 1, plan.dx - 0.5, 0, plan.dw + 1, plan.dy + 1)
+      if (botGap) sctx.drawImage(drawable.source, plan.sx, syB, plan.sw, 1, plan.dx - 0.5, plan.dy + plan.dh - 1, plan.dw + 1, boxSize - (plan.dy + plan.dh) + 1)
+      if (leftGap) sctx.drawImage(drawable.source, sxL, plan.sy, 1, plan.sh, 0, plan.dy - 0.5, plan.dx + 1, plan.dh + 1)
+      if (rightGap) sctx.drawImage(drawable.source, sxR, plan.sy, 1, plan.sh, plan.dx + plan.dw - 1, plan.dy - 0.5, boxSize - (plan.dx + plan.dw) + 1, plan.dh + 1)
+    }
+    sctx.drawImage(drawable.source, plan.sx, plan.sy, plan.sw, plan.sh, plan.dx, plan.dy, plan.dw, plan.dh)
+  } catch { /* transient frame */ }
   sctx.restore()
   return { plan, dynamic: drawable.dynamic }
 }
@@ -393,7 +418,8 @@ export default function WallpaperLensOverlay() {
 
       const settlingBounds = s.activatedAt > 0 && now - s.activatedAt < 220
       if (settlingBounds) s.cacheDirty = true
-      const targets = collectIntersectingTargets(s, { left: bubbleLeft, top: bubbleTop, width: boxSize, height: boxSize })
+      const hitSize = s.lensSize + 12
+      const targets = collectIntersectingTargets(s, { left: s.cx - hitSize * 0.5, top: s.cy - hitSize * 0.5, width: hitSize, height: hitSize })
       if (zoomPillRef.current) {
         zoomPillRef.current.style.visibility = targets.some(t => pointInRect(s.cx, s.cy + s.lensSize * 0.36, t.maskClip)) ? 'visible' : 'hidden'
       }
@@ -465,13 +491,15 @@ export default function WallpaperLensOverlay() {
 
             if (s.webglMode && glPipeRef.current) {
               const { g, prog, tex, maskTex, uniforms } = glPipeRef.current
-              const eps = 1.5 / Math.max(1, boxSize)
+              const eps = 2.0 / Math.max(1, boxSize)
               let minU = 0.002, minV = 0.002, maxU = 0.998, maxV = 0.998
               if (!multiTarget && !anyChecker && singlePlan) {
-                minU = clamp(singlePlan.dx / boxSize + eps, 0.002, 0.49)
-                minV = clamp(singlePlan.dy / boxSize + eps, 0.002, 0.49)
-                maxU = clamp((singlePlan.dx + singlePlan.dw) / boxSize - eps, Math.max(minU, 0.51), 0.998)
-                maxV = clamp((singlePlan.dy + singlePlan.dh) / boxSize - eps, Math.max(minV, 0.51), 0.998)
+                const rawMinU = clamp(singlePlan.dx / boxSize + eps, 0.001, 0.999)
+                const rawMaxU = clamp((singlePlan.dx + singlePlan.dw) / boxSize - eps, 0.001, 0.999)
+                const rawMinV = clamp(singlePlan.dy / boxSize + eps, 0.001, 0.999)
+                const rawMaxV = clamp((singlePlan.dy + singlePlan.dh) / boxSize - eps, 0.001, 0.999)
+                if (rawMinU <= rawMaxU) { minU = rawMinU; maxU = rawMaxU } else { minU = maxU = (rawMinU + rawMaxU) * 0.5 }
+                if (rawMinV <= rawMaxV) { minV = rawMinV; maxV = rawMaxV } else { minV = maxV = (rawMinV + rawMaxV) * 0.5 }
               }
               g.viewport(0, 0, targetPx, targetPx); g.clearColor(0, 0, 0, 0); g.clear(g.COLOR_BUFFER_BIT); g.useProgram(prog)
               g.activeTexture(g.TEXTURE0); g.bindTexture(g.TEXTURE_2D, tex)
@@ -500,7 +528,7 @@ export default function WallpaperLensOverlay() {
               const isDarkTheme = document.documentElement.dataset.theme === 'wallpaper-vault-dark' || document.documentElement.classList.contains('dark')
               g.uniform2f(uniforms.res, targetPx, targetPx); g.uniform2f(uniforms.c, targetPx * 0.5, targetPx * 0.5)
               g.uniform2f(uniforms.b, rx * dpr, ry * dpr); g.uniform1f(uniforms.r, Math.min(rx, ry) * dpr)
-              g.uniform1f(uniforms.ang, s.lastAng); g.uniform1f(uniforms.bend, 0.58); g.uniform1f(uniforms.fringe, 0.22)
+              g.uniform1f(uniforms.ang, s.lastAng); g.uniform1f(uniforms.bend, 0.58); g.uniform1f(uniforms.fringe, 0.12)
               g.uniform1f(uniforms.dark, isDarkTheme ? 1 : 0); g.uniform4f(uniforms.validUv, minU, minV, maxU, maxV)
               g.drawArrays(g.TRIANGLE_STRIP, 0, 4)
             } else if (!s.webglMode) {
