@@ -85,7 +85,7 @@ export default function HoloCard({
       pointerRef.current = { x: 0.5, y: 0.5, inside: false }
       cancelAnimationFrame(raf); raf = 0
       s.tiltX = s.tiltVX = s.tiltY = s.tiltVY = s.liftV = s.lxV = s.lyV = 0; s.lift = 1; s.lx = s.ly = 0.5
-      rotor.style.transition = 'transform 110ms cubic-bezier(0.22, 1, 0.36, 1)'
+      rotor.style.transition = 'none'
       clearStyles()
     }
 
@@ -97,7 +97,7 @@ export default function HoloCard({
       last = performance.now(); raf = requestAnimationFrame(tick)
     }
 
-    const onLens = e => { if (e.detail?.active && (raf || pointerRef.current.inside)) flattenImmediately() }
+    const onLens = e => { if (e.detail?.active && (raf || pointerRef.current.inside || rotor.style.transform)) flattenImmediately() }
     const invalidateRect = () => { baseRectRef.current = null }
     globalThis.addEventListener('wp-lens-active-change', onLens)
     window.addEventListener('scroll', invalidateRect, { passive: true, capture: true })

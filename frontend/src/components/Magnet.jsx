@@ -17,19 +17,22 @@ export default function Magnet({
   const stateRef = useRef({ raf: 0, x: 0, y: 0, active: false })
   const inactiveRef = useLatest(inactiveTransition)
 
-  const reset = useCallback(() => {
+  const reset = useCallback(e => {
+    const instant = e === true
     const st = stateRef.current, el = innerRef.current
     cancelAnimationFrame(st.raf)
     st.raf = 0; st.active = false
     if (!el) return
     el.__wpProjectedRect = null
-    el.style.transition = inactiveRef.current
+    el.style.transition = instant ? 'none' : inactiveRef.current
     el.style.transform = 'translate3d(0px, 0px, 0px)'
   }, [inactiveRef])
 
   useEffect(() => {
     const st = stateRef.current, inner = innerRef.current
-    const onLens = e => { if (e.detail?.active && st.active) reset() }
+    const onLens = e => {
+      if (e.detail?.active && (st.active || (inner?.style.transform && inner.style.transform !== 'translate3d(0px, 0px, 0px)'))) reset(true)
+    }
     globalThis.addEventListener('wp-lens-active-change', onLens)
     return () => {
       globalThis.removeEventListener('wp-lens-active-change', onLens)

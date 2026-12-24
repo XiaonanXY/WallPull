@@ -391,6 +391,8 @@ export default function WallpaperLensOverlay() {
       const bubbleLeft = s.cx - boxSize * 0.5, bubbleTop = s.cy - boxSize * 0.5
       if (stageRef.current) stageRef.current.style.transform = `translate3d(${bubbleLeft.toFixed(1)}px, ${bubbleTop.toFixed(1)}px, 0)`
 
+      const settlingBounds = s.activatedAt > 0 && now - s.activatedAt < 220
+      if (settlingBounds) s.cacheDirty = true
       const targets = collectIntersectingTargets(s, { left: bubbleLeft, top: bubbleTop, width: boxSize, height: boxSize })
       if (zoomPillRef.current) {
         zoomPillRef.current.style.visibility = targets.some(t => pointInRect(s.cx, s.cy + s.lensSize * 0.36, t.maskClip)) ? 'visible' : 'hidden'
@@ -421,7 +423,10 @@ export default function WallpaperLensOverlay() {
           const mask = ensureOffscreen(maskCanvasRef, targetPx, () => { s.lastMaskKey = '' })
           const mctx = mask.getContext('2d'), sctx = stage.getContext('2d')
           if (mctx && sctx) {
-            const maskKey = `${Math.round(bubbleLeft * 2)}:${Math.round(bubbleTop * 2)}:${targets.map(t => t.id).join(',')}`
+            const maskKey = `${Math.round(bubbleLeft * 2)}:${Math.round(bubbleTop * 2)}:${targets.map(t => {
+              const mc = t.maskClip
+              return `${t.id}@${Math.round(mc.left * 2)},${Math.round(mc.top * 2)},${Math.round(mc.width * 2)},${Math.round(mc.height * 2)}`
+            }).join(',')}`
             const maskChanged = maskKey !== s.lastMaskKey
             if (maskChanged) {
               s.lastMaskKey = maskKey
@@ -515,7 +520,7 @@ export default function WallpaperLensOverlay() {
 
       s.dirty = false
       const stillMoving = Math.abs(s.x - s.cx) > 0.2 || Math.abs(s.y - s.cy) > 0.2 || sp > 0.1 || Math.abs(1 - s.pulse) > 0.004 || Math.abs(s.pulseVel) > 0.004
-      if (!canvas || stillMoving || hasDynamicTarget) rafRef.current = globalThis.requestAnimationFrame(renderFrame)
+      if (!canvas || stillMoving || hasDynamicTarget || settlingBounds) rafRef.current = globalThis.requestAnimationFrame(renderFrame)
     }
 
     const activateLens = s => {
@@ -528,8 +533,9 @@ export default function WallpaperLensOverlay() {
         s.modalRoot = movedHit.element.closest?.('[role="dialog"], .modal-box') || null
         clip = movedHit.clip
       }
+      const now = performance.now()
       Object.assign(s, {
-        active: true, cx: s.x, cy: s.y, vx: 0, vy: 0, lastNow: performance.now(),
+        active: true, cx: s.x, cy: s.y, vx: 0, vy: 0, lastNow: now, activatedAt: now,
         pulse: reduceMotionRef.current ? 1 : 0.86, pulseVel: reduceMotionRef.current ? 0 : 0.14,
         lensSize: computeLensDiameter(clip, s.isGalleryCard), cacheDirty: true, lastMaskKey: '', lastTexKey: '', dirty: true,
       })
