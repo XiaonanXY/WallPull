@@ -595,6 +595,14 @@ export default function App() {
   const visibleWallpapers = useMemo(() => filteredWallpapers.slice((safePage - 1) * pageSize, safePage * pageSize), [filteredWallpapers, pageSize, safePage])
 
   useEffect(() => {
+    if (!isNative || !visibleWallpapers.length) return
+    const missingIds = visibleWallpapers
+      .filter(w => w.originalType === 'scene' && w.canRunOriginal && w.type !== 'video' && !w.sceneCardClipUrl)
+      .map(w => w.id)
+    if (missingIds.length) sendNativeMessage('wallpapers.scene-clip.prioritize', { ids: missingIds })
+  }, [isNative, sendNativeMessage, visibleWallpapers])
+
+  useEffect(() => {
     const syncHidden = () => {
       const hidden = Boolean(document.hidden || meta.windowHidden)
       document.documentElement.dataset.wpPageHidden = hidden ? '1' : '0'
@@ -1099,7 +1107,7 @@ export default function App() {
                       <motion.div key="gallery-grid" custom={filterTransitionDir} className="flex min-h-0 flex-1 flex-col" variants={galleryVariants} initial="enter" animate="center" exit="exit" transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}>
                         <WallpaperGalleryGrid
                           items={visibleWallpapers} mode={settings.cardMode} dragMode={settings.cardDragMode || 'spline'} layoutMode={galleryCardLayout}
-                          transitionDir={filterTransitionDir} projectPreview={projectPreview} livePreviewEnabled={isNative}
+                          transitionDir={filterTransitionDir} projectPreview={projectPreview} livePreviewEnabled={isNative} ffmpegAvailable={Boolean(meta.ffmpegStatus?.available)}
                           liveSceneMode={settings.gallery2dPreviewMode || 'all'}
                           cardSize={gridLayout.cardSize} cardHeight={gridLayout.cardHeight} columnGap={gridLayout.columnGap} gridColumns={effectiveColumns}
                           selectionBorderMode={settings.selectionBorderMode} badgeScheme={settings.showArchivedBadge ? 'C' : 'B'} showSize={sortBy === 'size'} showSubscribedDate={sortBy === 'subscribed-asc' || sortBy === 'subscribed-desc'}

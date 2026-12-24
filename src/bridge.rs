@@ -226,6 +226,10 @@ pub enum UiCommand {
     ApplyCloudUpdateRestart {
         exe_path: PathBuf,
     },
+    SceneClipReady {
+        id: String,
+        path: PathBuf,
+    },
     BossKeyCompleted {
         request_id: Option<String>,
         entering_boss_mode: bool,
@@ -298,6 +302,7 @@ pub struct AppController {
     pub studio_preview_bytes: StudioFrameSlot,
     pub studio_baseline_bytes: StudioFrameSlot,
     pub live_scenes: LiveScenes,
+    pub scene_card_clips: crate::scene_card_cache::SceneCardClipQueue,
     pub localsend: Arc<LocalSendHub>,
     pub settings_saver: SettingsSaver,
     pub last_random_desktop_id: Option<String>,
@@ -452,6 +457,7 @@ impl AppController {
             studio_preview_bytes: Arc::new(Mutex::new(None)),
             studio_baseline_bytes: Arc::new(Mutex::new(None)),
             live_scenes: LiveScenes::default(),
+            scene_card_clips: crate::scene_card_cache::SceneCardClipQueue::new(),
             localsend,
             settings_saver,
             last_random_desktop_id: None,
@@ -462,6 +468,15 @@ impl AppController {
         });
         app.sync_watcher_roots();
         let _ = app.sync_boss_key_hotkey();
+        if !self_test {
+            let (clip_tx, clip_hwnd) = (app.tx.clone(), hwnd.0 as isize);
+            app.scene_card_clips.ensure_started(Arc::new(move |id, path| {
+                let _ = clip_tx.send(UiCommand::SceneClipReady { id, path });
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(clip_hwnd as *mut _)), WM_UI_COMMAND, WPARAM(0), LPARAM(0));
+                }
+            }));
+        }
         app
     }
 
@@ -694,6 +709,7 @@ impl AppController {
         self.upscaler_dl_cancel.store(true, Ordering::SeqCst);
         self.watcher_stop.store(true, Ordering::SeqCst);
         self.live_scenes.shutdown();
+        self.scene_card_clips.shutdown();
         self.boss_key.unregister(self.hwnd);
         self.localsend.stop();
         self.settings_saver.flush();
@@ -1608,6 +1624,7 @@ impl AppController {
                     after_bytes,
                 } => {
                     self.precomputed_meta.clear();
+                    self.scene_card_clips.reset_failures();
                     self.post_json(
                         "app.state",
                         json!({
@@ -1910,6 +1927,15 @@ impl AppController {
                     self.exiting_explicitly = true;
                     unsafe {
                         let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                UiCommand::SceneClipReady { id, path } => {
+                    if let Some(clip_url) = self.try_build_media_url(&clean_path_str(&path)) {
+                        self.post_json(
+                            "wallpapers.scene-clip-ready",
+                            json!({ "id": id, "clipUrl": clip_url }),
+                            None,
+                        );
                     }
                 }
                 UiCommand::BossKeyCompleted {
@@ -3619,6 +3645,11 @@ impl AppController {
                         );
                     }
                     self.live_scenes.invalidate(&w.id);
+                    crate::scene_card_cache::invalidate_scene_card_clip(&w.workshop_id);
+                    self.scene_card_clips.forget_item(&w.id);
+                    if !self.self_test {
+                        self.scene_card_clips.enqueue(w.clone(), true);
+                    }
                     self.post_json(
                         "wallpapers.scene-live.invalidate",
                         json!({ "ids": [w.id] }),
@@ -3626,6 +3657,19 @@ impl AppController {
                     );
                     Ok(())
                 })
+            }
+            "wallpapers.scene-clip.prioritize" => {
+                if !self.self_test {
+                    let ids = read_ids(payload);
+                    for id in ids.into_iter().rev() {
+                        if let Some(w) = self.wallpapers.get(&id)
+                            && crate::live_scene::is_runnable_scene_project(w)
+                        {
+                            self.scene_card_clips.enqueue(w.clone(), true);
+                        }
+                    }
+                }
+                Ok(())
             }
             "wallpapers.we-properties.apply" => {
                 let id = read_id(payload);
@@ -3645,6 +3689,11 @@ impl AppController {
                         );
                     }
                     self.live_scenes.invalidate(&w.id);
+                    crate::scene_card_cache::invalidate_scene_card_clip(&w.workshop_id);
+                    self.scene_card_clips.forget_item(&w.id);
+                    if !self.self_test {
+                        self.scene_card_clips.enqueue(w.clone(), true);
+                    }
                     self.post_json(
                         "wallpapers.scene-live.invalidate",
                         json!({ "ids": [w.id] }),
@@ -5843,6 +5892,23 @@ impl AppController {
             }
         });
 
+        let scene_card_clip_url = if meta.can_run_original && item.item_type != "video" {
+            let existing = crate::scene_card_cache::existing_scene_card_clip(
+                &item.workshop_id,
+                Path::new(&item.workshop_directory),
+            );
+            if let Some(ref p) = existing {
+                self.try_build_media_url(p)
+            } else {
+                if !self.self_test {
+                    self.scene_card_clips.enqueue(item.clone(), false);
+                }
+                None
+            }
+        } else {
+            None
+        };
+
         let has_audio = !audio_tracks.is_empty();
         let asset_count = asset_urls.len().max(1);
 
@@ -5855,6 +5921,7 @@ impl AppController {
             has_preview: preview_url.is_some(),
             preview_url,
             preview_video_url,
+            scene_card_clip_url,
             media_url,
             asset_urls,
             resolution: item.resolution.clone(),
@@ -5942,6 +6009,7 @@ impl AppController {
             ("video-clips", "video-clips.wallpapervault"),
             ("layer-studio", "layer-studio.wallpapervault"),
             ("scene-live-posters", "scene-live-posters.wallpapervault"),
+            ("scene-card-clips", "scene-card-clips.wallpapervault"),
             ("upscaled", "upscaled.wallpapervault"),
         ] {
             let dir = cache.join(sub);

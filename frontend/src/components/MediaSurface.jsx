@@ -72,6 +72,7 @@ export default function MediaSurface({
   resumeSavedTime = true,
   overrideImageSrc = '',
   livePreviewEnabled = false,
+  ffmpegAvailable = false,
   liveOpenDelayMs = 0,
   liveRevision = 0,
   liveScene = null,
@@ -106,12 +107,19 @@ export default function MediaSurface({
   const isPresent = useIsPresent()
   const validPreviewUrl = item.previewUrl && !isLegacySquarePreviewUrl(item.previewUrl) ? item.previewUrl : ''
   const validPreviewVideoUrl = item.previewVideoUrl && !isLegacySquarePreviewUrl(item.previewVideoUrl) ? item.previewVideoUrl : ''
-  const liveEligible = Boolean(livePreviewEnabled && liveScene && item.originalType === 'scene' && item.canRunOriginal && item.type !== 'video')
+  const isSceneCard = !interactive && item.originalType === 'scene' && item.canRunOriginal && item.type !== 'video'
+  const sceneClipUrl = isSceneCard ? (item.sceneCardClipUrl || '') : ''
+  const isSceneCardClip = Boolean(sceneClipUrl && livePreviewEnabled)
+  const isVideoRender = item.type === 'video' || isSceneCardClip
+  const liveEligible = Boolean(
+    livePreviewEnabled && liveScene && item.originalType === 'scene' && item.canRunOriginal && item.type !== 'video'
+    && (interactive || (!sceneClipUrl && !ffmpegAvailable))
+  )
   const preferLivePosterInDetail = liveEligible && Boolean(item.hasSceneLayers) && liveStatus !== 'static' && liveStatus !== 'error' && Boolean(validPreviewUrl)
   const primaryImageSrc = overrideImageSrc || (interactive ? (preferLivePosterInDetail ? validPreviewUrl : item.mediaUrl || validPreviewUrl) : validPreviewUrl || item.mediaUrl)
   const imageSrc = imgFallbackActive && item.mediaUrl && primaryImageSrc !== item.mediaUrl ? item.mediaUrl : primaryImageSrc
-  const videoSrc = interactive ? item.mediaUrl : validPreviewVideoUrl || item.mediaUrl
-  const revealKey = `${item.id}:${item.type === 'video' ? videoSrc : imageSrc}`
+  const videoSrc = interactive ? item.mediaUrl : (isSceneCardClip ? sceneClipUrl : (validPreviewVideoUrl || item.mediaUrl))
+  const revealKey = `${item.id}:${isVideoRender ? videoSrc : imageSrc}`
   const [ready, setReady] = useState(() => interactive || isMediaRevealed(revealKey))
   const [videoFrameReady, setVideoFrameReady] = useState(false)
   const [fullLoaded, setFullLoaded] = useState(() => isMediaRevealed(revealKey) || isImageDecodedWarm(imageSrc))
@@ -175,7 +183,7 @@ export default function MediaSurface({
   const mayPlay = useVideoPlaybackBudget(
     surfaceRootRef,
     interactive ? 100 : priority,
-    !paused && isPresent && (liveEligible || item.type === 'video') ? item.id : '',
+    !paused && isPresent && (liveEligible || isVideoRender) ? item.id : '',
     liveEligible && !interactive,
   )
 
@@ -258,7 +266,7 @@ export default function MediaSurface({
   useEffect(() => { if (videoRef.current) videoRef.current.style.objectFit = fit }, [fit])
 
   useLayoutEffect(() => {
-    if (interactive || item.type !== 'video' || !videoSrc || !poolHostRef.current) return undefined
+    if (interactive || !isVideoRender || !videoSrc || !poolHostRef.current) return undefined
     const poolKey = `${item.id}:${videoSrc}`
     const { entry, wasWarm, ownerToken } = acquireGalleryVideo({ key: poolKey, itemId: item.id, src: videoSrc, poster: latestPosterRef.current, fit: latestFitRef.current, title: latestTitleRef.current })
     poolEntryRef.current = entry
@@ -286,7 +294,7 @@ export default function MediaSurface({
       poolEntryRef.current = null
       if (videoRef.current === entry.video) videoRef.current = null
     }
-  }, [interactive, item.id, item.type, revealKey, tryRestoreSavedTime, videoSrc])
+  }, [interactive, isVideoRender, item.id, revealKey, tryRestoreSavedTime, videoSrc])
 
   const togglePlayPauseRef = useRef(null)
   const isScrubbingRef = useRef(isScrubbing)
@@ -354,12 +362,12 @@ export default function MediaSurface({
 
   useEffect(() => {
     const video = videoRef.current
-    if (!video || item.type !== 'video') return
+    if (!video || !isVideoRender) return
     if (validPreviewUrl && video.poster !== validPreviewUrl) video.poster = validPreviewUrl
     else if (!validPreviewUrl && video.hasAttribute('poster')) video.removeAttribute('poster')
     if (video.style.objectFit !== fit) video.style.objectFit = fit
     if (item.title && video.getAttribute('aria-label') !== item.title) video.setAttribute('aria-label', item.title)
-  }, [fit, item.title, item.type, validPreviewUrl, videoSrc])
+  }, [fit, isVideoRender, item.title, validPreviewUrl, videoSrc])
 
   useEffect(() => {
     if (!videoElementRef || !isPresent) return undefined
@@ -370,17 +378,17 @@ export default function MediaSurface({
 
   useEffect(() => {
     const video = videoRef.current
-    if (!video || item.type !== 'video') return
+    if (!video || !isVideoRender) return
     video.muted = interactive && isPresent ? isMuted : true
     const targetVolume = interactive ? volume : 0
     if (Number.isFinite(targetVolume)) video.volume = clamp(targetVolume, 0, 1)
     const targetRate = interactive ? playbackRate : 1
     if (Number.isFinite(targetRate) && video.playbackRate !== targetRate) video.playbackRate = targetRate
-  }, [interactive, isMuted, isPresent, item.id, item.type, playbackRate, videoSrc, volume])
+  }, [interactive, isMuted, isPresent, isVideoRender, item.id, playbackRate, videoSrc, volume])
 
   useEffect(() => {
     const video = videoRef.current
-    if (!video || item.type !== 'video') return undefined
+    if (!video || !isVideoRender) return undefined
     if (paused || !isPresent || (!interactive && !mayPlay)) {
       if (restoredRef.current && video.currentTime > 0.08) saveVideoTime(item.id, video.currentTime)
       video.pause()
@@ -477,7 +485,7 @@ export default function MediaSurface({
     }
     startPlayback()
     return () => { cancelled = true; cleanupForcePause() }
-  }, [interactive, isPresent, item.id, item.type, mayPlay, paused, tryRestoreSavedTime, videoSrc])
+  }, [interactive, isPresent, isVideoRender, item.id, mayPlay, paused, tryRestoreSavedTime, videoSrc])
 
   const togglePlayPause = useCallback(
     event => {
@@ -560,8 +568,8 @@ export default function MediaSurface({
       onMouseEnter={showFloatingHud ? bumpHudVisibility : undefined}
       onContextMenu={showFloatingHud ? event => event.preventDefault() : undefined}
     >
-      <div className={`media-content-layer ${ready || item.type === 'video' ? 'is-ready' : ''}`}>
-        {item.type === 'video' ? (
+      <div className={`media-content-layer ${ready || isVideoRender ? 'is-ready' : ''}`}>
+        {isVideoRender ? (
           interactive ? (
             <>
               {(!videoFrameReady || !isPresent) && validPreviewUrl ? (

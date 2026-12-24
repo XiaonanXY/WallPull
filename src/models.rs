@@ -495,6 +495,7 @@ pub struct WallpaperPayloadItem {
     pub original_type: String,
     pub preview_url: Option<String>,
     pub preview_video_url: Option<String>,
+    pub scene_card_clip_url: Option<String>,
     pub media_url: String,
     pub asset_urls: Vec<String>,
     pub resolution: Option<String>,

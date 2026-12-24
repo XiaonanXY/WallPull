@@ -517,6 +517,7 @@ pub fn clear_media_cache_at(root: &Path) -> (f64, i64) {
     for sub in [
         "scenes",
         "scene-live-posters",
+        "scene-card-clips",
         "upscaled",
         "scene_recordings",
         "frame-captures",

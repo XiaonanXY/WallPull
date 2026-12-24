@@ -64,7 +64,7 @@ function makeSlotVariants(x, y, wasVisible, allReplaced, col, cols, dirHint, red
 
 const PreviewCard = memo(function PreviewCard({
   item, mode, selected, selectionMode = false, favorited = false, badgeScheme = 'B',
-  cardSize, cardHeight, selectionBorderMode, paused = false, livePreviewEnabled = false,
+  cardSize, cardHeight, selectionBorderMode, paused = false, livePreviewEnabled = false, ffmpegAvailable = false,
   liveRevision = 0, liveScene = null, onContextMenuItem, onToggleFavorite, onSelect, onToggleSelect, onHoverItem, onIntrinsicRatio,
 }) {
   const selectModsRef = useRef({ shiftKey: false, ctrlKey: false })
@@ -92,7 +92,7 @@ const PreviewCard = memo(function PreviewCard({
     <div className="fusion-card-surface" style={{ borderRadius: CARD_RADIUS }}>
       <BorderGlow active={selected} borderRadius={CARD_RADIUS} mode={selectionBorderMode}>
         <MediaSurface
-          key={item.id} item={item} paused={paused} livePreviewEnabled={livePreviewEnabled}
+          key={item.id} item={item} paused={paused} livePreviewEnabled={livePreviewEnabled} ffmpegAvailable={ffmpegAvailable}
           liveRevision={liveRevision} liveScene={liveScene} onIntrinsicSize={onIntrinsicRatio && !hasKnownResolution ? handleIntrinsicSize : null}
         />
         {onToggleSelect ? (
@@ -158,7 +158,7 @@ const WallpaperGalleryGrid = memo(function WallpaperGalleryGrid({
   items, mode, dragMode = 'spline', layoutMode = 'square', transitionDir = 1,
   onSelect, onContextMenuItem, onHoverItem, favoriteIds = [], onToggleFavorite, selectedIds = [], onToggleSelect,
   badgeScheme = 'B', cardSize = 230, cardHeight = 230, columnGap = 64, projectPreview = null,
-  livePreviewEnabled = false, liveSceneMode = 'all', gridColumns = 0, selectionBorderMode = 'snake', showSize = false, showSubscribedDate = false,
+  livePreviewEnabled = false, ffmpegAvailable = false, liveSceneMode = 'all', gridColumns = 0, selectionBorderMode = 'snake', showSize = false, showSubscribedDate = false,
   skeletonCount = 0, paused = false,
 }) {
   const reduceMotion = prefersReducedMotion()
@@ -274,7 +274,7 @@ const WallpaperGalleryGrid = memo(function WallpaperGalleryGrid({
                 <PreviewCard
                   item={item} mode={mode} selected={selectedSet.has(item.id)} selectionMode={selectionMode}
                   favorited={favoriteSet.has(item.id)} badgeScheme={badgeScheme} cardSize={cardSize} cardHeight={slotHeight}
-                  selectionBorderMode={selectionBorderMode} paused={paused} livePreviewEnabled={cardLiveEnabled}
+                  selectionBorderMode={selectionBorderMode} paused={paused} livePreviewEnabled={cardLiveEnabled} ffmpegAvailable={ffmpegAvailable}
                   liveRevision={projectPreview?.revisionById?.get(item.id) || 0} liveScene={projectPreview?.liveScene || null}
                   onContextMenuItem={onContextMenuItem} onToggleFavorite={onToggleFavorite} onSelect={onSelect}
                   onToggleSelect={onToggleSelect} onHoverItem={handleCardHover} onIntrinsicRatio={handleIntrinsicRatio}

@@ -13,6 +13,7 @@ mod models;
 mod pkg;
 mod process_runner;
 mod scanner;
+mod scene_card_cache;
 mod scene_preview;
 mod scene_studio;
 mod settings;

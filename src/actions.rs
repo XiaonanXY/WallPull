@@ -2354,13 +2354,13 @@ pub fn pick_save_mp4_path(suggested_stem: &str, default_dir: &str) -> Option<Pat
     dlg.save_file().map(|p| if p.extension().is_some() { p } else { p.with_extension("mp4") })
 }
 
-struct LiveSceneRecorderChild {
-    worker: std::process::Child,
-    stdout: std::process::ChildStdout,
-    err_buf: std::sync::Arc<std::sync::Mutex<String>>,
-    err_handle: Option<std::thread::JoinHandle<()>>,
-    width: u32,
-    height: u32,
+pub(crate) struct LiveSceneRecorderChild {
+    pub(crate) worker: std::process::Child,
+    pub(crate) stdout: std::process::ChildStdout,
+    pub(crate) err_buf: std::sync::Arc<std::sync::Mutex<String>>,
+    pub(crate) err_handle: Option<std::thread::JoinHandle<()>>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 impl LiveSceneRecorderChild {
@@ -2372,7 +2372,7 @@ impl LiveSceneRecorderChild {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_live_scene_recorder(
+pub(crate) fn spawn_live_scene_recorder(
     item: &WallpaperItem,
     max_w: u32,
     max_h: u32,

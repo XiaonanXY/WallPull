@@ -66,7 +66,7 @@ const APP_STATE_META_FIELDS = [
 ]
 
 const SCALAR_ITEM_KEYS = [
-  'id', 'workshopId', 'title', 'type', 'originalType', 'previewUrl', 'previewVideoUrl', 'mediaUrl',
+  'id', 'workshopId', 'title', 'type', 'originalType', 'previewUrl', 'previewVideoUrl', 'sceneCardClipUrl', 'mediaUrl',
   'resolution', 'duration', 'fileSize', 'folderSize', 'hasAudio', 'hasPreview', 'hasSceneLayers',
   'canRunOriginal', 'isArchivedOffline', 'isVaultOnly', 'isWeLocalProject', 'isSlimmableMp4',
   'colorBucket', 'subscribedAt', 'contentRating', 'customizableCount', 'assetCount', 'activeAssetIndex',
@@ -702,6 +702,20 @@ export default function useNativeBridge({
           if (payload?.id && payload?.previewUrl) {
             pendingPreviewsRef.current.set(payload.id, payload.previewUrl)
             if (!previewFlushRafRef.current) previewFlushRafRef.current = globalThis.requestAnimationFrame(flushPreviews)
+          }
+          break
+        case 'wallpapers.scene-clip-ready':
+          if (payload?.id && payload?.clipUrl) {
+            const { id: clipId, clipUrl } = payload
+            setWallpapers(prev => {
+              let changed = false
+              const next = prev.map(w => {
+                if (w.id !== clipId || w.sceneCardClipUrl === clipUrl) return w
+                changed = true
+                return { ...w, sceneCardClipUrl: clipUrl }
+              })
+              return changed ? next : prev
+            })
           }
           break
         case 'wallpapers.scan.status': {
