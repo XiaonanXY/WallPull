@@ -65,7 +65,7 @@ export default function RenameWallpaperDialog({
         onSave?.(item.id, trimmed === originalTitle ? '' : trimmed)
         onClose?.()
       }}
-      backdropClassName="z-68 bg-black/52 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-68 bg-black/56 p-4"
       panelClassName="w-full max-w-sm overflow-hidden rounded-[22px] border border-base-300 bg-base-100 p-5 text-base-content shadow-2xl"
     >
       <div className="flex items-center justify-between gap-2">

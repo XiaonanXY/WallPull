@@ -36,7 +36,7 @@ export default function CloudUpdateDialog({
       priority={85}
       variant="compact"
       ariaLabel="GitHub 云更新"
-      backdropClassName="z-85 bg-black/58 p-4 backdrop-blur-[4px]"
+      backdropClassName="z-85 bg-black/62 p-4"
       panelClassName="flex w-full max-w-lg flex-col overflow-hidden rounded-[22px] border border-base-300 bg-base-100 text-base-content shadow-2xl"
     >
       <header className="flex items-center justify-between gap-3 border-b border-base-300/70 px-5 py-4">

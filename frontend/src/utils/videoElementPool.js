@@ -3,8 +3,8 @@ import { getSavedVideoTime, saveVideoTime } from './mediaRevealState.js'
 const MAX_POOLED_VIDEOS = 36
 const MAX_DETAIL_VIDEOS = 5
 const DETAIL_IDLE_TTL_MS = 12_000
-const COLD_INIT_BASE_MS = 16
-const COLD_INIT_STEP_MS = 20
+const COLD_INIT_BASE_MS = 60
+const COLD_INIT_STEP_MS = 45
 const videoPool = new Map()
 const detailVideoPool = new Map()
 const coldVideoQueue = []

@@ -372,7 +372,7 @@ export default function WallpaperDetailDialog({
 
   return createPortal(
     <motion.div
-      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/58 p-4 sm:p-6 backdrop-blur-[5px] ${closing ? 'pointer-events-none' : ''}`}
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/64 p-4 sm:p-6 ${closing ? 'pointer-events-none' : ''}`}
       style={settled && !closing ? undefined : { perspective: 1300 }}
       initial={{ opacity: 0 }} animate={{ opacity: closing ? 0 : 1 }} transition={{ duration: closing ? 0.44 : 0.26 }}
       onMouseDown={e => { if (e.target === e.currentTarget) triggerClose() }}

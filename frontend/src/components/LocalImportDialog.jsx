@@ -289,7 +289,7 @@ export default function LocalImportDialog({
   return (
     <ModalShell
       open={open} onClose={() => { if (!isBusy) onClose?.() }} dismissible={!isBusy} priority={55} variant="compact" ariaLabelledBy={titleId}
-      backdropClassName="z-60 bg-black/52 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-60 bg-black/56 p-4"
       panelClassName="w-full max-w-[740px] overflow-hidden rounded-[24px] border border-base-300 bg-base-100 p-6 text-base-content shadow-2xl"
     >
       <div className="flex items-center justify-between gap-3">

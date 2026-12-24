@@ -14,7 +14,7 @@ export default function LocalSendModals({
     <>
       <ModalShell
         open={Boolean(peerPickerState)} onClose={onClosePeerPicker} priority={85} variant="compact" ariaLabel="选择接收设备"
-        backdropClassName="z-85 bg-black/42 p-5 backdrop-blur-[3px]"
+        backdropClassName="z-85 bg-black/48 p-5"
         panelClassName="w-full max-w-sm rounded-[22px] border border-base-300/85 bg-base-100 p-5 shadow-2xl"
       >
         <div className="mb-3.5 flex items-center justify-between">
@@ -50,7 +50,7 @@ export default function LocalSendModals({
       <ModalShell
         open={Boolean(pairingPromptState)} onClose={() => { setLocalError(''); onClosePairing?.() }} priority={88} variant="compact"
         dismissible={!pairingPromptState?.submitting} asForm ariaLabel="设备配对验证"
-        backdropClassName="z-90 bg-black/46 p-5 backdrop-blur-[3px]"
+        backdropClassName="z-90 bg-black/52 p-5"
         panelClassName="w-full max-w-sm rounded-[22px] border border-base-300/85 bg-base-100 p-5 shadow-2xl"
         onSubmit={e => {
           e.preventDefault()

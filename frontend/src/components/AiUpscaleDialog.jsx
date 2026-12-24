@@ -139,7 +139,7 @@ export default function AiUpscaleDialog({
   return (
     <ModalShell
       open={open} onClose={() => onClose?.()} dismissible priority={82} variant="large" ariaLabelledBy={titleId}
-      backdropClassName="z-80 bg-black/58 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-80 bg-black/62 p-4"
       panelClassName="flex max-h-[88vh] w-full max-w-[920px] flex-col overflow-hidden rounded-[24px] border border-base-300 bg-base-100 text-base-content shadow-2xl"
     >
       <div className="flex shrink-0 items-center justify-between gap-3 border-b border-base-300/75 px-6 py-4">

@@ -80,7 +80,7 @@ export default function SceneRecordDialog({
       priority={65}
       variant="compact"
       ariaLabelledBy={titleId}
-      backdropClassName="z-65 bg-black/55 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-65 bg-black/58 p-4"
       panelClassName="w-full max-w-[540px] overflow-hidden rounded-[24px] border border-base-300 bg-base-100 p-6 text-base-content shadow-2xl"
     >
       <div className="flex items-center justify-between gap-3">

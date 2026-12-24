@@ -52,7 +52,7 @@ export default function WorkshopHealthDialog({
       priority={60}
       variant="large"
       ariaLabelledBy={titleId}
-      backdropClassName="z-60 bg-black/55 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-60 bg-black/58 p-4"
       panelClassName="flex max-h-[85vh] w-full max-w-[780px] flex-col overflow-hidden rounded-[24px] border border-base-300 bg-base-100 text-base-content shadow-2xl"
     >
       <div className="flex shrink-0 items-center justify-between gap-3 border-b border-base-300/75 px-6 py-4">

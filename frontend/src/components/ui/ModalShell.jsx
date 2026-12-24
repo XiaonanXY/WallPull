@@ -16,7 +16,7 @@ export default function ModalShell({
   onClose,
   priority = 50,
   variant = 'compact',
-  backdropClassName = 'z-55 bg-black/52 p-4 backdrop-blur-[3px]',
+  backdropClassName = 'z-55 bg-black/56 p-4',
   panelClassName = '',
   role = 'dialog',
   ariaLabel,

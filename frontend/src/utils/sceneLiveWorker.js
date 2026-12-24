@@ -2,6 +2,7 @@ import { EXPIRED_FRAME_SOURCE as EXPIRED, FRAME_HEADER_BYTES, MAX_FRAME_PIXELS, 
 
 const SNAPSHOT_MAX_EDGE = 960
 const MAX_WORKER_BITMAPS = 16
+const MAX_GL_SURFACES = 3
 const WS_CMD_SUB = 1
 const WS_CMD_UNSUB = 2
 const WS_CMD_ACK = 3
@@ -28,18 +29,7 @@ void main() { fragColor = texture(uTex, min(vUv, uUvMax)); }`
 const slots = new Map()
 const framePool = createFrameSourcePool()
 const bitmapCache = new Map()
-let sharedCanvas = null
-let sharedGl = null
-let sharedProg = null
-let sharedTex = null
-let sharedVao = null
-let sharedUvScaleLoc = null
-let sharedUvMaxLoc = null
-let sharedTexW = 0
-let sharedTexH = 0
-let lastUploadedSource = null
-let lastUploadedW = 0
-let lastUploadedH = 0
+const glSurfaces = new Map()
 let glDisabled = false
 let docHidden = false
 let lensActive = false
@@ -246,90 +236,104 @@ function unsubscribeWsSlot(slot) {
   }
 }
 
-function ensureSharedGl(width, height) {
+function disposeGlSurface(entry) {
+  if (!entry) return
+  try {
+    const { gl, tex, prog, vao } = entry
+    if (gl) {
+      if (tex) gl.deleteTexture(tex)
+      if (prog) gl.deleteProgram(prog)
+      if (vao) gl.deleteVertexArray(vao)
+      gl.getExtension('WEBGL_lose_context')?.loseContext()
+    }
+  } catch { /* ignore */ }
+}
+
+function acquireGlSurface(width, height) {
   if (glDisabled || typeof OffscreenCanvas === 'undefined') return null
-  if (!sharedGl && glRetryAfter > 0 && performance.now() < glRetryAfter) return null
-  if (!sharedGl) {
-    try {
-      const c = new OffscreenCanvas(Math.max(1, width), Math.max(1, height))
-      const gl = c.getContext('webgl2', {
-        alpha: false, antialias: false, depth: false, stencil: false,
-        powerPreference: 'high-performance', preserveDrawingBuffer: false,
-      })
-      if (gl && typeof c.transferToImageBitmap === 'function') {
-        const compile = (type, src) => {
-          const s = gl.createShader(type)
-          if (!s) return null
-          gl.shaderSource(s, src); gl.compileShader(s)
-          if (gl.getShaderParameter(s, gl.COMPILE_STATUS)) return s
-          gl.deleteShader(s); return null
-        }
-        const vs = compile(gl.VERTEX_SHADER, VS_SRC), fs = compile(gl.FRAGMENT_SHADER, FS_SRC)
-        const prog = vs && fs ? gl.createProgram() : null
-        if (prog) { gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog) }
-        if (vs) gl.deleteShader(vs)
-        if (fs) gl.deleteShader(fs)
-        const tex = prog && gl.getProgramParameter(prog, gl.LINK_STATUS) ? gl.createTexture() : null
-        const vao = tex ? gl.createVertexArray() : null
-        if (vao) {
-          gl.bindTexture(gl.TEXTURE_2D, tex)
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-          gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
-          gl.useProgram(prog)
-          gl.uniform1i(gl.getUniformLocation(prog, 'uTex'), 0)
-          sharedUvScaleLoc = gl.getUniformLocation(prog, 'uUvScale')
-          sharedUvMaxLoc = gl.getUniformLocation(prog, 'uUvMax')
-          c.addEventListener('webglcontextlost', e => {
-            e.preventDefault()
-            sharedGl = sharedProg = sharedTex = sharedVao = sharedUvScaleLoc = sharedUvMaxLoc = null
-            sharedCanvas = null; sharedTexW = sharedTexH = 0
-            lastUploadedSource = null; lastUploadedW = lastUploadedH = 0
-            glRetryAfter = performance.now() + 450
-          }, { once: true })
-          hadSharedGl = true
-          sharedCanvas = c; sharedGl = gl; sharedProg = prog; sharedTex = tex; sharedVao = vao
-        }
-      }
-    } catch { /* fallback to 2d */ }
-    if (!sharedGl) {
-      if (hadSharedGl) glRetryAfter = performance.now() + 500
-      else glDisabled = true
-      return null
+  if (glSurfaces.size === 0 && glRetryAfter > 0 && performance.now() < glRetryAfter) return null
+  const key = `${width}x${height}`
+  const existing = glSurfaces.get(key)
+  if (existing) {
+    glSurfaces.delete(key)
+    glSurfaces.set(key, existing)
+    return existing
+  }
+  if (glSurfaces.size >= MAX_GL_SURFACES) {
+    const oldestKey = glSurfaces.keys().next().value
+    if (oldestKey !== undefined) {
+      disposeGlSurface(glSurfaces.get(oldestKey))
+      glSurfaces.delete(oldestKey)
     }
   }
-  if (sharedCanvas.width !== width) sharedCanvas.width = width
-  if (sharedCanvas.height !== height) sharedCanvas.height = height
-  sharedGl.viewport(0, 0, width, height)
-  return sharedGl
+  try {
+    const c = new OffscreenCanvas(Math.max(1, width), Math.max(1, height))
+    const gl = c.getContext('webgl2', {
+      alpha: false, antialias: false, depth: false, stencil: false,
+      powerPreference: 'high-performance', preserveDrawingBuffer: false,
+    })
+    if (gl && typeof c.transferToImageBitmap === 'function') {
+      const compile = (type, src) => {
+        const s = gl.createShader(type)
+        if (!s) return null
+        gl.shaderSource(s, src); gl.compileShader(s)
+        if (gl.getShaderParameter(s, gl.COMPILE_STATUS)) return s
+        gl.deleteShader(s); return null
+      }
+      const vs = compile(gl.VERTEX_SHADER, VS_SRC), fs = compile(gl.FRAGMENT_SHADER, FS_SRC)
+      const prog = vs && fs ? gl.createProgram() : null
+      if (prog) { gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog) }
+      if (vs) gl.deleteShader(vs)
+      if (fs) gl.deleteShader(fs)
+      const tex = prog && gl.getProgramParameter(prog, gl.LINK_STATUS) ? gl.createTexture() : null
+      const vao = tex ? gl.createVertexArray() : null
+      if (vao) {
+        gl.bindTexture(gl.TEXTURE_2D, tex)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+        gl.useProgram(prog)
+        gl.uniform1i(gl.getUniformLocation(prog, 'uTex'), 0)
+        const uvScaleLoc = gl.getUniformLocation(prog, 'uUvScale')
+        const uvMaxLoc = gl.getUniformLocation(prog, 'uUvMax')
+        if (uvScaleLoc) gl.uniform2f(uvScaleLoc, 1.0, 1.0)
+        if (uvMaxLoc) gl.uniform2f(uvMaxLoc, Math.max(0.5, width - 0.5) / width, Math.max(0.5, height - 0.5) / height)
+        gl.viewport(0, 0, width, height)
+        const entry = { key, canvas: c, gl, prog, tex, vao, width, height, lastUploadedSource: null }
+        c.addEventListener('webglcontextlost', e => {
+          e.preventDefault()
+          if (glSurfaces.get(key) === entry) glSurfaces.delete(key)
+          glRetryAfter = performance.now() + 450
+        }, { once: true })
+        hadSharedGl = true
+        glSurfaces.set(key, entry)
+        return entry
+      }
+    }
+  } catch { /* fallback to 2d */ }
+  if (hadSharedGl) glRetryAfter = performance.now() + 500
+  else glDisabled = true
+  return null
 }
 
 function renderToGpuBitmap(width, height, rgba, srcBitmap) {
-  const gl = ensureSharedGl(width, height)
-  if (!gl) return null
-  gl.bindTexture(gl.TEXTURE_2D, sharedTex)
-  if (width > sharedTexW || height > sharedTexH) {
-    sharedTexW = Math.max(sharedTexW, width)
-    sharedTexH = Math.max(sharedTexH, height)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, sharedTexW, sharedTexH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
-    lastUploadedSource = null
-  }
+  const surf = acquireGlSurface(width, height)
+  if (!surf) return null
+  const { gl, canvas, tex, prog, vao } = surf
+  gl.bindTexture(gl.TEXTURE_2D, tex)
   const uploadKey = srcBitmap || rgba
-  if (!uploadKey || uploadKey !== lastUploadedSource || width !== lastUploadedW || height !== lastUploadedH) {
+  if (!uploadKey || uploadKey !== surf.lastUploadedSource) {
     if (srcBitmap) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, srcBitmap)
     else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, rgba)
-    lastUploadedSource = uploadKey
-    lastUploadedW = width
-    lastUploadedH = height
+    surf.lastUploadedSource = uploadKey
   }
-  gl.useProgram(sharedProg)
-  if (sharedUvScaleLoc) gl.uniform2f(sharedUvScaleLoc, width / sharedTexW, height / sharedTexH)
-  if (sharedUvMaxLoc) gl.uniform2f(sharedUvMaxLoc, Math.max(0.5, width - 0.5) / sharedTexW, Math.max(0.5, height - 0.5) / sharedTexH)
-  gl.bindVertexArray(sharedVao)
+  gl.useProgram(prog)
+  gl.bindVertexArray(vao)
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-  return sharedCanvas.transferToImageBitmap()
+  return canvas.transferToImageBitmap()
 }
 
 function paintSlotPixels(slot, width, height, rgba, bitmap) {
@@ -548,7 +552,7 @@ globalThis.onmessage = ({ data: msg }) => {
     case 'lens': lensActive = Boolean(msg.active); break
     case 'evictCache': {
       cacheEpoch += 1
-      lastUploadedSource = null
+      for (const s of glSurfaces.values()) s.lastUploadedSource = null
       const idSet = new Set(msg.ids || [])
       for (const id of idSet) {
         try { bitmapCache.get(id)?.bitmap?.close?.() } catch { /* ignore */ }
@@ -561,7 +565,7 @@ globalThis.onmessage = ({ data: msg }) => {
     }
     case 'clearCache':
       cacheEpoch += 1
-      lastUploadedSource = null
+      for (const s of glSurfaces.values()) s.lastUploadedSource = null
       for (const v of bitmapCache.values()) try { v.bitmap?.close?.() } catch { /* ignore */ }
       bitmapCache.clear()
       for (const slot of slots.values()) slot.lastFrame = null

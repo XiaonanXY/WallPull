@@ -100,7 +100,7 @@ export default function SceneLayerStudioDialog({ open, state, isNative, onPrevie
   return (
     <ModalShell
       open={Boolean(open)} onClose={onClose} priority={50} variant="large" ariaLabel="2D 壁纸图层拆解"
-      backdropClassName="z-55 bg-black/60 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-55 bg-black/64 p-4"
       panelClassName="flex h-[88vh] w-full max-w-6xl flex-col overflow-hidden rounded-[22px] border border-base-300 bg-base-100 text-base-content shadow-2xl"
     >
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-base-300/70 px-5 py-3.5 sm:px-6 sm:py-4">

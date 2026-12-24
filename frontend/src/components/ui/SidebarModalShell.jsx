@@ -13,7 +13,7 @@ export default function SidebarModalShell({
   ariaLabel,
   closeAriaLabel = '关闭',
   navAriaLabel,
-  backdropClassName = 'z-55 bg-black/44 p-4 sm:p-6 backdrop-blur-[3px]',
+  backdropClassName = 'z-55 bg-black/50 p-4 sm:p-6',
   panelClassName = '',
   sidebarClassName = 'md:w-[200px]',
   sidebarHeader,

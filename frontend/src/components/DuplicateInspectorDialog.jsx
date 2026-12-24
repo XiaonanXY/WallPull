@@ -29,7 +29,7 @@ export default function DuplicateInspectorDialog({ open, loading, result, error 
   return (
     <ModalShell
       open={Boolean(open)} onClose={onClose} priority={50} variant="large" ariaLabel="相似与重复壁纸智能体检"
-      backdropClassName="z-55 bg-black/58 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-55 bg-black/62 p-4"
       panelClassName="flex max-h-[86vh] w-full max-w-5xl flex-col overflow-hidden rounded-[22px] border border-base-300 bg-base-100 text-base-content shadow-2xl"
     >
       <header className="flex shrink-0 items-center justify-between gap-4 border-b border-base-300/70 px-6 py-4">

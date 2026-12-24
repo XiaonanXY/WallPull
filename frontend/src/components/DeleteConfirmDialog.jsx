@@ -24,7 +24,7 @@ export default function DeleteConfirmDialog({ items = [], isNative = false, onOp
     <ModalShell
       open={open} onClose={onCancel} priority={70} variant="compact" role="alertdialog"
       ariaLabelledBy={titleId}
-      backdropClassName="z-70 bg-black/52 p-4 backdrop-blur-[3px]"
+      backdropClassName="z-70 bg-black/56 p-4"
       panelClassName="w-full max-w-md overflow-hidden rounded-[22px] border border-base-300 bg-base-100 p-6 text-base-content shadow-2xl"
     >
       <div className="flex items-start justify-between gap-3">

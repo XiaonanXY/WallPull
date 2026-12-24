@@ -254,7 +254,7 @@ export default function SettingsPage({
     <SidebarModalShell
       open={Boolean(visible)} onClose={onClose} priority={30}
       ariaLabel="设置" closeAriaLabel="关闭设置" navAriaLabel="设置分类" pillLayoutId="settings-nav-active-pill"
-      backdropClassName="z-55 bg-black/44 p-4 sm:p-6 backdrop-blur-[3px]"
+      backdropClassName="z-55 bg-black/50 p-4 sm:p-6"
       panelClassName="settings-page h-[min(86vh,650px)] w-full max-w-[880px]"
       sidebarClassName="md:w-[200px]"
       sections={SETTINGS_SECTIONS} activeSection={activeSection} onSelectSection={setActiveSection}

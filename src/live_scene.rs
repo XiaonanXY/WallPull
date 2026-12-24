@@ -32,7 +32,7 @@ const MAX_PIXELS: u32 = 3840 * 2160;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
 const FRAME_INTERVAL: Duration = Duration::from_millis(15);
-const CARD_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const CARD_FRAME_INTERVAL: Duration = Duration::from_millis(22);
 const CARD_MAX_DIM_THRESHOLD: u32 = 1000;
 const POOL_MAX_PKG_BYTES: u64 = 20 * 1024 * 1024;
 const WE_ASSETS_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -981,12 +981,10 @@ impl SharedCardPool {
                         let active_count = t.entries.values()
                             .filter(|e| e.opened && !e.closing)
                             .count();
-                        let card_step = if active_count <= 4 {
+                        let card_step = if active_count <= 8 {
                             CARD_FRAME_INTERVAL
-                        } else if active_count <= 8 {
-                            Duration::from_millis(42)
                         } else {
-                            Duration::from_millis(50)
+                            Duration::from_millis(33)
                         };
                         for (&slot_id, e) in t.entries.iter_mut() {
                             if !e.opened || e.closing || e.in_flight { continue; }

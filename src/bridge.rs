@@ -794,13 +794,14 @@ impl AppController {
             "--disable-gpu --disable-gpu-compositing --disable-gpu-vsync".to_string()
         } else {
             // Bind WebView2 to the best physical discrete GPU via DXGI AdapterLuid
-            // while keeping v1.0.5's lean compositor flags (no --force-high-performance-gpu,
-            // no zero-copy/CanvasOopRasterization cross-adapter stalls, and no disabled occlusion throttling).
+            // and keep anti-throttling flags (never --force-high-performance-gpu).
             let luid_arg = crate::upscaler::select_best_gpu_adapter()
                 .1
                 .map(|(hi, lo)| format!(" --use-adapter-luid={hi},{lo}"))
                 .unwrap_or_default();
-            format!("--enable-gpu-rasterization{luid_arg} --ignore-gpu-blocklist")
+            format!(
+                "--enable-gpu-rasterization{luid_arg} --ignore-gpu-blocklist --disable-features=ThrottleFrameRateOnManyVideos,SingleVideoFrameRateThrottling,UseVideoFrameRateForDisplayCompositor,UseFrameIntervalDecider,FrameIntervalDecider"
+            )
         };
         let browser_args = browser_args_owned.as_str();
 

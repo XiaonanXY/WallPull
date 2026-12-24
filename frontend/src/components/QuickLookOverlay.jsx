@@ -192,7 +192,7 @@ export default function QuickLookOverlay({
           exit={{ opacity: 0 }}
           transition={{ duration: 0.16, ease: 'easeOut' }}
           onMouseDown={e => { if (e.target === e.currentTarget) onClose?.() }}
-          className="fixed inset-0 z-75 flex flex-col items-center justify-center bg-black/80 p-6 backdrop-blur-md"
+          className="fixed inset-0 z-75 flex flex-col items-center justify-center bg-black/84 p-6"
         >
           {hasPrev ? (
             <button
