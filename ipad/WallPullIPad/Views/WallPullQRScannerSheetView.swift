@@ -549,6 +549,7 @@ struct WallPullQRScannerSheetView: View {
     let accentColor: Color
     let onPairedSuccess: (LocalSendPeer) -> Void
     let onClose: () -> Void
+    @EnvironmentObject private var i18n: WallPullI18n
 
     private enum ScanPhase: Equatable {
         case scanning
@@ -579,11 +580,11 @@ struct WallPullQRScannerSheetView: View {
     private var statusTitle: String {
         switch phase {
         case .scanning:
-            return "对准电脑「局域网传图」二维码"
+            return i18n.t.qrHintScanning
         case .connecting(let msg):
             return msg
         case .paired(let alias):
-            return "已配对 · \(alias)"
+            return i18n.t.qrPaired(alias)
         case .invalid(let msg):
             return msg
         }
@@ -709,10 +710,10 @@ struct WallPullQRScannerSheetView: View {
                         Image(systemName: hardware.authStatus == .authorized ? "camera.metering.unknown" : "camera.fill")
                             .font(.system(size: 32, weight: .semibold))
                             .foregroundColor(.white.opacity(0.9))
-                        Text(hardware.authStatus == .authorized ? "当前设备未检测到可用后置相机" : "未开启相机权限")
+                        Text(hardware.authStatus == .authorized ? i18n.t.qrNoCamera : i18n.t.qrNoPermission)
                             .font(.system(size: 16, weight: .bold, design: .rounded))
                             .foregroundColor(.white)
-                        Text("仍可从相册选取电脑端「局域网传图」二维码截图完成一键配对。")
+                        Text(i18n.t.qrFallbackHint)
                             .font(.system(size: 13))
                             .foregroundColor(.white.opacity(0.75))
                             .multilineTextAlignment(.center)
@@ -723,7 +724,7 @@ struct WallPullQRScannerSheetView: View {
                                         UIApplication.shared.open(url)
                                     }
                                 } label: {
-                                    Text("前往设置")
+                                    Text(i18n.t.qrOpenSettings)
                                         .font(.system(size: 13.5, weight: .semibold))
                                         .foregroundColor(.white)
                                         .padding(.horizontal, 16)
@@ -735,7 +736,7 @@ struct WallPullQRScannerSheetView: View {
                             Button {
                                 showPhotoPicker = true
                             } label: {
-                                Text("从相册识码")
+                                Text(i18n.t.qrFromGallery)
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 16)
@@ -774,7 +775,7 @@ struct WallPullQRScannerSheetView: View {
         .sheet(isPresented: $showPhotoPicker) {
             QRPhotoPickerSheet { decoded in
                 guard let decoded, !decoded.isEmpty else {
-                    triggerInvalidFeedback("照片中未识别到二维码")
+                    triggerInvalidFeedback(i18n.t.qrGalleryEmpty)
                     return
                 }
                 handleDetectedPayload(decoded, corners: [], fallbackRect: CGRect(x: 0, y: 0, width: 1, height: 1), fromGallery: true)
@@ -829,7 +830,7 @@ struct WallPullQRScannerSheetView: View {
 
     private var bottomDock: some View {
         HStack(spacing: 8) {
-            dockButton(icon: "photo.on.rectangle.angled", label: "相册") {
+            dockButton(icon: "photo.on.rectangle.angled", label: i18n.t.qrGalleryBtn) {
                 showPhotoPicker = true
             }
 
@@ -924,11 +925,11 @@ struct WallPullQRScannerSheetView: View {
     ) {
         guard !isPaused else { return }
         guard let parsed = LocalSendService.parseWallPullQRPayload(raw) else {
-            triggerInvalidFeedback("未识别到 WallPull 配对二维码")
+            triggerInvalidFeedback(i18n.t.qrInvalid)
             return
         }
 
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        Haptics.impact(.medium)
         if !fromGallery && fallbackRect.width > 10 {
             let startPts = [
                 CGPoint(x: fallbackRect.minX, y: fallbackRect.minY),
@@ -952,15 +953,18 @@ struct WallPullQRScannerSheetView: View {
             fireRipple()
         }
 
-        phase = .connecting("正在连接 \(parsed.host)…")
+        phase = .connecting(i18n.t.qrConnecting(parsed.host))
         Task {
-            let outcome = await localSend.connectAndPairFromQR(raw) { stageMsg in
-                phase = .connecting(stageMsg)
-            }
+            let outcome = await localSend.connectAndPairFromQR(
+                raw,
+                onConnecting: { host in phase = .connecting(i18n.t.qrConnecting(host)) },
+                onVerifyingPin: { phase = .connecting(i18n.t.qrVerifyingPin) },
+                needsPinToast: { alias in i18n.t.qrNeedsPinToast(alias) }
+            )
             await MainActor.run {
                 switch outcome {
                 case .paired(let peer):
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    Haptics.notify(.success)
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.76)) {
                         phase = .paired(peer.alias)
                     }
@@ -979,11 +983,11 @@ struct WallPullQRScannerSheetView: View {
                         }
                     }
                 case .connectedNeedsPin(let peer):
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    Haptics.notify(.success)
                     localSend.pairingRequiredPeer = peer
                     onClose()
                 case .pinRejected(let peer, let msg):
-                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                    Haptics.notify(.warning)
                     localSend.pairingRequiredPeer = peer
                     triggerInvalidFeedback(msg)
                     resumeTask?.cancel()
@@ -993,16 +997,16 @@ struct WallPullQRScannerSheetView: View {
                         await MainActor.run { onClose() }
                     }
                 case .invalidQR:
-                    triggerInvalidFeedback("未识别到 WallPull 配对二维码")
-                case .unreachable(let msg):
-                    triggerInvalidFeedback(msg)
+                    triggerInvalidFeedback(i18n.t.qrInvalid)
+                case .unreachable(let host):
+                    triggerInvalidFeedback(i18n.t.qrUnreachable(host))
                 }
             }
         }
     }
 
     private func triggerInvalidFeedback(_ msg: String) {
-        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        Haptics.notify(.warning)
         phase = .invalid(msg)
         resumeTask?.cancel()
         resumeTask = Task {

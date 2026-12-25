@@ -11,1828 +11,985 @@ import VisionKit
 struct StickerPressButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.965 : 1.0)
-            .opacity(configuration.isPressed ? 0.92 : 1.0)
+            .scaleEffect(configuration.isPressed ? 0.965 : 1)
+            .opacity(configuration.isPressed ? 0.92 : 1)
             .animation(.interactiveSpring(response: 0.22, dampingFraction: 0.8), value: configuration.isPressed)
     }
 }
 
+// MARK: - Checkerboard Pattern
 private enum CheckerboardTileCache {
-    static let lightTile: UIImage = makeTile(light: UIColor(white: 0.92, alpha: 1), dark: UIColor(white: 0.84, alpha: 1), size: 28)
-    static let darkTile: UIImage = makeTile(light: UIColor(white: 0.20, alpha: 1), dark: UIColor(white: 0.14, alpha: 1), size: 28)
+    private static let lock = NSLock()
+    private static var cache: [String: UIImage] = [:]
 
-    private static func makeTile(light: UIColor, dark: UIColor, size: CGFloat) -> UIImage {
-        let half = size * 0.5
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size))
-        return renderer.image { ctx in
-            light.setFill()
-            ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
+    static func tile(isDark: Bool, squareSize: CGFloat) -> UIImage {
+        let cell = max(6, Int(squareSize.rounded()))
+        let key = "\(isDark ? "d" : "l")_\(cell)"
+        if let hit = lock.locked({ cache[key] }) { return hit }
+        let side = CGFloat(cell * 2)
+        let light = UIColor(white: isDark ? 0.20 : 0.92, alpha: 1)
+        let dark = UIColor(white: isDark ? 0.14 : 0.84, alpha: 1)
+        let img = UIGraphicsImageRenderer(size: CGSize(width: side, height: side)).image { ctx in
+            let half = CGFloat(cell)
+            light.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: side, height: side))
             dark.setFill()
             ctx.fill(CGRect(x: 0, y: 0, width: half, height: half))
             ctx.fill(CGRect(x: half, y: half, width: half, height: half))
         }
+        lock.locked { cache[key] = img }
+        return img
     }
 }
 
 struct CheckerboardView: View {
     @Environment(\.colorScheme) private var colorScheme
     var squareSize: CGFloat = 14
-
     var body: some View {
-        let tile = colorScheme == .dark ? CheckerboardTileCache.darkTile : CheckerboardTileCache.lightTile
-        Image(uiImage: tile)
+        Image(uiImage: CheckerboardTileCache.tile(isDark: colorScheme == .dark, squareSize: squareSize))
             .resizable(resizingMode: .tile)
     }
 }
 
+// MARK: - Bounded Off-Main Decode Concurrency Limiter
 private actor AsyncDecodeLimiter {
     static let shared = AsyncDecodeLimiter(limit: 4)
     private let limit: Int
-    private var running: Int = 0
+    private var running = 0
     private var waiters: [(id: UUID, cont: CheckedContinuation<Bool, Never>)] = []
+    init(limit: Int) { self.limit = limit }
 
-    init(limit: Int) {
-        self.limit = limit
-    }
-
-    func withSlot<T: Sendable>(_ work: @Sendable () async -> T?) async -> T? {
-        let acquired = await acquire()
-        guard acquired else { return nil }
-        let res = await work()
-        release()
-        return res
+    nonisolated func withSlot<T: Sendable>(_ work: @Sendable () async -> T?) async -> T? {
+        guard await acquire() else { return nil }
+        let result = await work()
+        await release()
+        return result
     }
 
     private func acquire() async -> Bool {
         if Task.isCancelled { return false }
-        if running < limit {
-            running += 1
-            return true
-        }
+        if running < limit { running += 1; return true }
         let id = UUID()
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-                if Task.isCancelled {
-                    cont.resume(returning: false)
-                } else {
-                    waiters.append((id: id, cont: cont))
-                }
+            await withCheckedContinuation { cont in
+                if Task.isCancelled { cont.resume(returning: false) } else { waiters.append((id, cont)) }
             }
-        } onCancel: {
-            Task { await self.cancelWaiter(id: id) }
-        }
+        } onCancel: { Task { await self.cancelWaiter(id: id) } }
     }
-
     private func cancelWaiter(id: UUID) {
-        if let idx = waiters.firstIndex(where: { $0.id == id }) {
-            let entry = waiters.remove(at: idx)
-            entry.cont.resume(returning: false)
-        }
+        if let idx = waiters.firstIndex(where: { $0.id == id }) { waiters.remove(at: idx).cont.resume(returning: false) }
     }
-
     private func release() {
-        while !waiters.isEmpty {
-            let next = waiters.removeLast()
-            next.cont.resume(returning: true)
-            return
-        }
-        running = max(0, running - 1)
+        if let next = waiters.popLast() { next.cont.resume(returning: true) } else { running = max(0, running - 1) }
     }
 }
 
+// MARK: - PC Thumbnail Memory + Disk LRU Cache (120 MB cap)
 final class PCThumbnailCache: @unchecked Sendable {
     static let shared = PCThumbnailCache()
-
-    private let memCache: NSCache<NSString, UIImage>
-    private var memoryWarningObserver: NSObjectProtocol?
-
-    private init() {
-        let c = NSCache<NSString, UIImage>()
-        let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
-        if ramGB <= 4.5 {
-            c.countLimit = 180
-            c.totalCostLimit = 65 * 1024 * 1024
-        } else if ramGB <= 6.5 {
-            c.countLimit = 260
-            c.totalCostLimit = 100 * 1024 * 1024
-        } else {
-            c.countLimit = 360
-            c.totalCostLimit = 140 * 1024 * 1024
-        }
-        self.memCache = c
-        self.memoryWarningObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.memCache.removeAllObjects()
-        }
-    }
-
+    private static let maxDiskBytes: Int64 = 120 * 1024 * 1024
+    private let memCache = TieredImageCache(limits: .init(lowCount: 180, lowMB: 65, midCount: 260, midMB: 100, highCount: 360, highMB: 140))
+    private let writeLock = NSLock(); private var writesSincePrune = 0
     private let diskDir: URL = {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        let dir = caches.appendingPathComponent("pc_thumbs_v2", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        let dir = (fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory).appendingPathComponent("pc_thumbs_v2", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }()
 
-    private static let decodeOpts: [CFString: Any] = [
-        kCGImageSourceThumbnailMaxPixelSize: 600,
-        kCGImageSourceCreateThumbnailFromImageAlways: true,
-        kCGImageSourceCreateThumbnailWithTransform: true,
-    ]
+    struct FetchResult: Sendable { let image: UIImage?; let unauthorized: Bool }
 
-    struct FetchResult: Sendable {
-        let image: UIImage?
-        let unauthorized: Bool
-    }
+    private init() { let dir = diskDir; Task.detached(priority: .background) { Self.pruneDiskLRU(in: dir, limitBytes: Self.maxDiskBytes) } }
+    func image(forKey key: String) -> UIImage? { memCache.image(forKey: key) }
+    func setImage(_ image: UIImage, forKey key: String) { memCache.setImage(image, forKey: key) }
+    func clearAll() { memCache.removeAll(); let dir = diskDir; Task.detached(priority: .utility) { FileManager.default.removeContents(of: dir) } }
+    private func diskFileURL(forKey key: String) -> URL { diskDir.appendingPathComponent("\(Data(key.utf8).sha256Hex).jpg") }
 
-    func image(forKey key: String) -> UIImage? {
-        memCache.object(forKey: key as NSString)
-    }
-
-    func setImage(_ image: UIImage, forKey key: String) {
-        let px = Int((image.size.width * image.scale) * (image.size.height * image.scale))
-        memCache.setObject(image, forKey: key as NSString, cost: max(1, px * 4))
-    }
-
-    func clearAll() {
-        memCache.removeAllObjects()
+    private func noteDiskWrite() {
+        guard writeLock.locked({ writesSincePrune += 1; if writesSincePrune >= 40 { writesSincePrune = 0; return true }; return false }) else { return }
         let dir = diskDir
-        Task.detached(priority: .utility) {
-            let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-            for f in files {
-                try? FileManager.default.removeItem(at: f)
-            }
-        }
+        Task.detached(priority: .background) { Self.pruneDiskLRU(in: dir, limitBytes: Self.maxDiskBytes) }
     }
 
-    private func diskFileURL(forKey key: String) -> URL {
-        let digest = SHA256.hash(data: Data(key.utf8))
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        return diskDir.appendingPathComponent("\(hex).jpg")
-    }
-
-    nonisolated static func decodeImage(fromFile url: URL) -> UIImage? {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, decodeOpts as CFDictionary) else {
-            return nil
+    nonisolated private static func pruneDiskLRU(in dir: URL, limitBytes: Int64) {
+        let fm = FileManager.default, keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
+        guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return }
+        var total: Int64 = 0
+        var entries: [(url: URL, size: Int64, mtime: Date)] = urls.map { u in
+            let v = try? u.resourceValues(forKeys: Set(keys)), sz = Int64(v?.fileSize ?? 0); total += sz
+            return (u, sz, v?.contentModificationDate ?? .distantPast)
         }
-        let img = UIImage(cgImage: cg)
-        return img.preparingForDisplay() ?? img
-    }
-
-    nonisolated static func decodeImage(fromData data: Data) -> UIImage? {
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
-              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, decodeOpts as CFDictionary) else {
-            guard let raw = UIImage(data: data) else { return nil }
-            return raw.preparingForDisplay() ?? raw
-        }
-        let img = UIImage(cgImage: cg)
-        return img.preparingForDisplay() ?? img
+        guard total > limitBytes else { return }
+        entries.sort { $0.mtime < $1.mtime }
+        let target = Int64(Double(limitBytes) * 0.8)
+        for e in entries where total > target { try? fm.removeItem(at: e.url); total -= e.size }
     }
 
     func loadOrFetch(cacheKey: String, request: URLRequest, session: URLSession) async -> FetchResult {
-        if let hit = image(forKey: cacheKey) {
-            return FetchResult(image: hit, unauthorized: false)
-        }
+        if let hit = image(forKey: cacheKey) { return FetchResult(image: hit, unauthorized: false) }
         let diskURL = diskFileURL(forKey: cacheKey)
-        let localImg: UIImage? = await AsyncDecodeLimiter.shared.withSlot { () -> UIImage? in
+        if let local = await AsyncDecodeLimiter.shared.withSlot({ () -> UIImage? in
             guard !Task.isCancelled, FileManager.default.fileExists(atPath: diskURL.path) else { return nil }
-            return Self.decodeImage(fromFile: diskURL)
-        }
-        if let localImg {
-            setImage(localImg, forKey: cacheKey)
-            return FetchResult(image: localImg, unauthorized: false)
-        }
-        guard !Task.isCancelled else { return FetchResult(image: nil, unauthorized: false) }
-
-        guard let (data, resp) = try? await session.data(for: request),
-              let http = resp as? HTTPURLResponse else {
+            return ImagePipeline.downsample(url: diskURL, maxPixelSize: 600, prepareForDisplay: true)
+        }) { setImage(local, forKey: cacheKey); return FetchResult(image: local, unauthorized: false) }
+        guard !Task.isCancelled, let (data, resp) = try? await session.data(for: request), let http = resp as? HTTPURLResponse else {
             return FetchResult(image: nil, unauthorized: false)
         }
-        if http.statusCode == 401 {
-            return FetchResult(image: nil, unauthorized: true)
-        }
-        guard http.statusCode == 200, !data.isEmpty, !Task.isCancelled else {
-            return FetchResult(image: nil, unauthorized: false)
-        }
-
-        let decoded: UIImage? = await AsyncDecodeLimiter.shared.withSlot { () -> UIImage? in
+        if http.statusCode == 401 { return FetchResult(image: nil, unauthorized: true) }
+        guard http.statusCode == 200, !data.isEmpty, !Task.isCancelled else { return FetchResult(image: nil, unauthorized: false) }
+        let decoded = await AsyncDecodeLimiter.shared.withSlot { () -> UIImage? in
             guard !Task.isCancelled else { return nil }
             try? data.write(to: diskURL, options: [.atomic])
-            return Self.decodeImage(fromData: data)
+            return ImagePipeline.downsample(data: data, maxPixelSize: 600, prepareForDisplay: true)
         }
-        if let decoded {
-            setImage(decoded, forKey: cacheKey)
-        }
+        if let decoded { setImage(decoded, forKey: cacheKey); noteDiskWrite() }
         return FetchResult(image: decoded, unauthorized: false)
     }
 }
 
-// MARK: - Trilinear Retina Card Thumbnail View (0-state UIKit sync-cache + off-main bounded predecode)
-struct RetinaCardImageView: UIViewRepresentable {
-    let url: URL
-    let isCutout: Bool
-    let revision: Int
-    var fallbackSymbol: String = "photo"
-
-    final class Coordinator {
-        var currentKey: String = ""
-        var failedKey: String = ""
-        var loadTask: Task<Void, Never>? = nil
+// MARK: - Unified UIView Anchor & Zero-Intrinsic Thumbnail View
+struct UIViewAnchor: UIViewRepresentable {
+    let onAttach: (UIView) -> Void
+    final class Coordinator { weak var lastView: UIView? }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> UIView {
+        let v = UIView(); v.backgroundColor = .clear; v.isUserInteractionEnabled = false
+        context.coordinator.lastView = v; DispatchQueue.main.async { onAttach(v) }; return v
     }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeUIView(context: Context) -> ZeroIntrinsicImageContainerView {
-        let view = ZeroIntrinsicImageContainerView()
-        apply(view: view, coordinator: context.coordinator)
-        return view
-    }
-
-    func updateUIView(_ uiView: ZeroIntrinsicImageContainerView, context: Context) {
-        apply(view: uiView, coordinator: context.coordinator)
-    }
-
-    static func dismantleUIView(_ uiView: ZeroIntrinsicImageContainerView, coordinator: Coordinator) {
-        coordinator.loadTask?.cancel()
-        coordinator.loadTask = nil
-        coordinator.currentKey = ""
-        coordinator.failedKey = ""
-    }
-
-    private func apply(view: ZeroIntrinsicImageContainerView, coordinator: Coordinator) {
-        view.isCutout = isCutout
-        let key = RetinaThumbnailCache.cacheKey(url: url, revision: revision, maxPixelSize: 720)
-        if coordinator.currentKey == key && (view.imageView.image != nil || coordinator.failedKey == key) {
-            return
-        }
-        coordinator.loadTask?.cancel()
-        coordinator.loadTask = nil
-        coordinator.currentKey = key
-        coordinator.failedKey = ""
-
-        if let cached = RetinaThumbnailCache.shared.image(forKey: key) {
-            view.setLoadedImage(cached)
-            return
-        }
-
-        view.showPlaceholder(symbol: nil)
-        let fileURL = url
-        let sym = fallbackSymbol
-        coordinator.loadTask = Task(priority: .userInitiated) {
-            let loaded: UIImage? = await AsyncDecodeLimiter.shared.withSlot {
-                guard !Task.isCancelled else { return nil }
-                let opts: [CFString: Any] = [
-                    kCGImageSourceThumbnailMaxPixelSize: 720,
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                ]
-                if let src = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
-                   let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-                    let img = UIImage(cgImage: cg)
-                    return img.preparingForDisplay() ?? img
-                }
-                guard let ui = UIImage(contentsOfFile: fileURL.path) else { return nil }
-                return ui.preparingForDisplay() ?? ui
-            }
-            guard !Task.isCancelled else { return }
-            if let loaded {
-                RetinaThumbnailCache.shared.setImage(loaded, forKey: key)
-            }
-            await MainActor.run {
-                guard coordinator.currentKey == key else { return }
-                if let loaded {
-                    view.setLoadedImage(loaded)
-                } else {
-                    coordinator.failedKey = key
-                    view.showPlaceholder(symbol: sym)
-                }
-            }
-        }
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if context.coordinator.lastView !== uiView { context.coordinator.lastView = uiView; DispatchQueue.main.async { onAttach(uiView) } }
     }
 }
 
 final class ZeroIntrinsicImageContainerView: UIView {
-    let imageView = UIImageView()
-    private let placeholderView = UIImageView()
-    private var lastLayoutBounds: CGRect = .zero
-    private var lastLayoutCutout: Bool = false
-
-    var isCutout: Bool = false {
-        didSet {
-            if oldValue != isCutout {
-                imageView.contentMode = isCutout ? .scaleAspectFit : .scaleAspectFill
-                setNeedsLayout()
-            }
-        }
+    let imageView = UIImageView(); private let placeholderView = UIImageView()
+    private var lastLayoutBounds: CGRect = .zero, lastLayoutCutout = false
+    var isCutout = false {
+        didSet { guard oldValue != isCutout else { return }; imageView.contentMode = isCutout ? .scaleAspectFit : .scaleAspectFill; setNeedsLayout() }
     }
-
-    override var intrinsicContentSize: CGSize {
-        CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
-    }
+    override var intrinsicContentSize: CGSize { CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric) }
 
     override init(frame: CGRect) {
-        super.init(frame: frame)
-        clipsToBounds = true
-        backgroundColor = .clear
-        setContentHuggingPriority(.defaultLow, for: .horizontal)
-        setContentHuggingPriority(.defaultLow, for: .vertical)
-        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-
-        imageView.clipsToBounds = true
-        imageView.contentMode = .scaleAspectFill
-        imageView.layer.minificationFilter = .trilinear
-        imageView.layer.magnificationFilter = .trilinear
-        imageView.layer.contentsScale = UIScreen.main.scale
-        addSubview(imageView)
-
-        placeholderView.contentMode = .center
-        placeholderView.tintColor = .secondaryLabel.withAlphaComponent(0.55)
-        placeholderView.isHidden = true
-        addSubview(placeholderView)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func setLoadedImage(_ image: UIImage) {
-        if imageView.image !== image {
-            imageView.image = image
+        super.init(frame: frame); clipsToBounds = true; backgroundColor = .clear
+        for axis in [NSLayoutConstraint.Axis.horizontal, .vertical] {
+            setContentHuggingPriority(.defaultLow, for: axis); setContentCompressionResistancePriority(.defaultLow, for: axis)
         }
-        placeholderView.isHidden = true
+        imageView.clipsToBounds = true; imageView.contentMode = .scaleAspectFill
+        imageView.layer.minificationFilter = .trilinear; imageView.layer.magnificationFilter = .trilinear
+        imageView.layer.contentsScale = max(1, traitCollection.displayScale); addSubview(imageView)
+        placeholderView.contentMode = .center; placeholderView.tintColor = .secondaryLabel.withAlphaComponent(0.55)
+        placeholderView.isHidden = true; addSubview(placeholderView)
     }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow(); if let scale = window?.screen.scale { imageView.layer.contentsScale = scale }
+    }
+    func setLoadedImage(_ image: UIImage) { if imageView.image !== image { imageView.image = image }; placeholderView.isHidden = true }
     func showPlaceholder(symbol: String?) {
         imageView.image = nil
         if let symbol, !symbol.isEmpty {
-            let cfg = UIImage.SymbolConfiguration(pointSize: 20, weight: .medium)
-            placeholderView.image = UIImage(systemName: symbol, withConfiguration: cfg)
+            placeholderView.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .medium))
             placeholderView.isHidden = false
-        } else {
-            placeholderView.image = nil
-            placeholderView.isHidden = true
-        }
+        } else { placeholderView.image = nil; placeholderView.isHidden = true }
     }
-
     override func layoutSubviews() {
         super.layoutSubviews()
-        if bounds != lastLayoutBounds || isCutout != lastLayoutCutout {
-            lastLayoutBounds = bounds
-            lastLayoutCutout = isCutout
-            imageView.frame = isCutout ? bounds.insetBy(dx: 8, dy: 8) : bounds
-            placeholderView.frame = bounds
-        }
+        guard bounds != lastLayoutBounds || isCutout != lastLayoutCutout else { return }
+        lastLayoutBounds = bounds; lastLayoutCutout = isCutout
+        imageView.frame = isCutout ? bounds.insetBy(dx: 8, dy: 8) : bounds; placeholderView.frame = bounds
     }
 }
 
-// MARK: - Native UIKit Popover Share Button (fixes Screenshot 6 infinite loop & UUID name)
-enum WallPullShareHelper {
-    static func cleanShareURLs(for sources: [(url: URL, suggestedName: String)]) -> [URL] {
-        let fm = FileManager.default
-        let rootDir = fm.temporaryDirectory.appendingPathComponent("WallPullShare", isDirectory: true)
-        try? fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
-        if let children = try? fm.contentsOfDirectory(
-            at: rootDir,
-            includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            let cutoff = Date().addingTimeInterval(-3600)
-            for child in children {
-                let vals = try? child.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
-                let stamp = vals?.contentModificationDate ?? vals?.creationDate ?? .distantPast
-                if stamp < cutoff {
-                    try? fm.removeItem(at: child)
-                }
-            }
-        }
-        let dir = rootDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        var usedNames: Set<String> = []
-        var out: [URL] = []
-        for src in sources {
-            guard fm.fileExists(atPath: src.url.path) else { continue }
-            let ext = src.url.pathExtension.isEmpty ? "png" : src.url.pathExtension
-            let invalidChars = CharacterSet(charactersIn: "/\\:*?\"<>|\r\n")
-            var stem = src.suggestedName.components(separatedBy: invalidChars).joined(separator: "_")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if stem.isEmpty { stem = "WallPull" }
-            var candidate = "\(stem).\(ext)"
-            var suffix = 2
-            while usedNames.contains(candidate) {
-                candidate = "\(stem) (\(suffix)).\(ext)"
-                suffix += 1
-            }
-            usedNames.insert(candidate)
-            let dst = dir.appendingPathComponent(candidate)
-            if (try? fm.linkItem(at: src.url, to: dst)) == nil {
-                try? fm.copyItem(at: src.url, to: dst)
-            }
-            if fm.fileExists(atPath: dst.path) {
-                out.append(dst)
-            } else {
-                out.append(src.url)
-            }
-        }
-        return out
-    }
-}
-
-private struct UIKitShareAnchorView: UIViewRepresentable {
-    final class AnchorView: UIView {
-        var onPresentReady: ((AnchorView) -> Void)?
+struct AsyncThumbView: UIViewRepresentable {
+    enum Source {
+        case local(url: URL, revision: Int, isCutout: Bool, fallbackSymbol: String)
+        case remote(cacheKey: String, request: URLRequest?, session: URLSession, isVideo: Bool, onUnauthorized: (() -> Void)?)
     }
 
-    let onReady: (UIView) -> Void
-
-    final class Coordinator {
-        weak var lastView: UIView?
+    let source: Source
+    static func local(url: URL, isCutout: Bool, revision: Int, fallbackSymbol: String = "photo") -> AsyncThumbView {
+        AsyncThumbView(source: .local(url: url, revision: revision, isCutout: isCutout, fallbackSymbol: fallbackSymbol))
+    }
+    static func remote(cacheKey: String, request: URLRequest?, session: URLSession, isVideo: Bool, onUnauthorized: (() -> Void)? = nil) -> AsyncThumbView {
+        AsyncThumbView(source: .remote(cacheKey: cacheKey, request: request, session: session, isVideo: isVideo, onUnauthorized: onUnauthorized))
     }
 
+    final class Coordinator { var currentKey = "", failedKey = ""; var loadTask: Task<Void, Never>? }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> AnchorView {
-        let v = AnchorView()
-        v.backgroundColor = .clear
-        v.isUserInteractionEnabled = false
-        context.coordinator.lastView = v
-        DispatchQueue.main.async { onReady(v) }
+    func makeUIView(context: Context) -> ZeroIntrinsicImageContainerView {
+        let v = ZeroIntrinsicImageContainerView()
+        if case .remote = source { v.backgroundColor = .secondarySystemBackground }
+        apply(view: v, coordinator: context.coordinator)
         return v
     }
 
-    func updateUIView(_ uiView: AnchorView, context: Context) {
-        if context.coordinator.lastView !== uiView {
-            context.coordinator.lastView = uiView
-            DispatchQueue.main.async { onReady(uiView) }
+    func updateUIView(_ uiView: ZeroIntrinsicImageContainerView, context: Context) { apply(view: uiView, coordinator: context.coordinator) }
+
+    static func dismantleUIView(_ uiView: ZeroIntrinsicImageContainerView, coordinator: Coordinator) {
+        coordinator.loadTask?.cancel(); coordinator.loadTask = nil; coordinator.currentKey = ""; coordinator.failedKey = ""
+    }
+
+    private func apply(view: ZeroIntrinsicImageContainerView, coordinator: Coordinator) {
+        let key: String, cached: UIImage?, placeholder: String?
+        switch source {
+        case .local(let url, let rev, let isCutout, _):
+            view.isCutout = isCutout
+            key = RetinaThumbnailCache.cacheKey(url: url, revision: rev, maxPixelSize: 720)
+            cached = RetinaThumbnailCache.shared.image(forKey: key); placeholder = nil
+        case .remote(let cacheKey, _, _, let isVideo, _):
+            view.isCutout = false
+            key = cacheKey; cached = PCThumbnailCache.shared.image(forKey: cacheKey); placeholder = isVideo ? "film" : "photo"
+        }
+        if coordinator.currentKey == key && (view.imageView.image != nil || coordinator.failedKey == key) { return }
+        coordinator.loadTask?.cancel(); coordinator.loadTask = nil; coordinator.currentKey = key; coordinator.failedKey = ""
+        if let cached { view.setLoadedImage(cached); return }
+        view.showPlaceholder(symbol: placeholder)
+
+        switch source {
+        case .local(let url, _, _, let fallbackSym):
+            coordinator.loadTask = Task(priority: .userInitiated) {
+                let loaded = await AsyncDecodeLimiter.shared.withSlot { () -> UIImage? in
+                    guard !Task.isCancelled else { return nil }
+                    return ImagePipeline.downsample(url: url, maxPixelSize: 720, prepareForDisplay: true)
+                }
+                guard !Task.isCancelled else { return }
+                if let loaded { RetinaThumbnailCache.shared.setImage(loaded, forKey: key) }
+                await MainActor.run {
+                    guard coordinator.currentKey == key else { return }
+                    if let loaded { view.setLoadedImage(loaded) } else { coordinator.failedKey = key; view.showPlaceholder(symbol: fallbackSym) }
+                }
+            }
+        case .remote(_, let request, let session, _, let on401):
+            guard let request else { coordinator.failedKey = key; return }
+            coordinator.loadTask = Task(priority: .userInitiated) {
+                let res = await PCThumbnailCache.shared.loadOrFetch(cacheKey: key, request: request, session: session)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    if res.unauthorized { on401?() }
+                    guard coordinator.currentKey == key else { return }
+                    if let img = res.image { view.setLoadedImage(img) } else { coordinator.failedKey = key }
+                }
+            }
         }
     }
 }
 
-struct UIKitSharePopoverButton<Label: View>: View {
-    let buildShareItems: () -> [Any]
-    @ViewBuilder let label: () -> Label
-
-    @State private var anchorView: UIView? = nil
-
-    var body: some View {
-        Button {
-            let items = buildShareItems()
-            WallPullShareHelper.presentShareSheet(items: items, sourceView: anchorView)
-        } label: {
-            label()
-                .background(UIKitShareAnchorView { view in
-                    if anchorView !== view {
-                        anchorView = view
-                    }
-                })
+// MARK: - Off-Main Clean Share Sheet Helper
+enum WallPullShareHelper {
+    nonisolated static func cleanShareURLs(for sources: [(url: URL, suggestedName: String)]) -> [URL] {
+        let fm = FileManager.default
+        let rootDir = fm.temporaryDirectory.appendingPathComponent("WallPullShare", isDirectory: true)
+        try? fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        let cutoff = Date().addingTimeInterval(-3600)
+        for child in (try? fm.contentsOfDirectory(at: rootDir, includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey], options: [.skipsHiddenFiles])) ?? [] {
+            let v = try? child.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+            if (v?.contentModificationDate ?? v?.creationDate ?? .distantPast) < cutoff { try? fm.removeItem(at: child) }
         }
-        .buttonStyle(StickerPressButtonStyle())
+        let dir = rootDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        var used: Set<String> = [], out: [URL] = []
+        let invalid = CharacterSet(charactersIn: "/\\:*?\"<>|\r\n")
+        for src in sources where fm.fileExists(atPath: src.url.path) {
+            let ext = src.url.pathExtension.isEmpty ? "png" : src.url.pathExtension
+            var stem = src.suggestedName.components(separatedBy: invalid).joined(separator: "_").trimmingCharacters(in: .whitespacesAndNewlines)
+            if stem.isEmpty { stem = "WallPull" }
+            var name = "\(stem).\(ext)", n = 2
+            while used.contains(name) { name = "\(stem) (\(n)).\(ext)"; n += 1 }
+            used.insert(name)
+            let dst = dir.appendingPathComponent(name)
+            if (try? fm.linkItem(at: src.url, to: dst)) == nil { try? fm.copyItem(at: src.url, to: dst) }
+            out.append(fm.fileExists(atPath: dst.path) ? dst : src.url)
+        }
+        return out
     }
-}
 
-extension WallPullShareHelper {
     @MainActor
     static func presentShareSheet(items: [Any], sourceView: UIView? = nil) {
-        guard !items.isEmpty else { return }
-        guard let hostVC = topViewController(startingFrom: sourceView?.window?.rootViewController) else {
-            return
-        }
-        if hostVC.presentedViewController is UIActivityViewController {
-            return
-        }
+        var top = activeKeyWindow(from: sourceView)?.rootViewController
+        while let next = top?.presentedViewController { top = next }
+        guard !items.isEmpty, let hostVC = top, !(hostVC.presentedViewController is UIActivityViewController) else { return }
         let ac = UIActivityViewController(activityItems: items, applicationActivities: nil)
         if let pop = ac.popoverPresentationController {
-            if let anchor = sourceView {
-                pop.sourceView = anchor
-                pop.sourceRect = anchor.bounds
-            } else {
-                pop.sourceView = hostVC.view
-                pop.sourceRect = CGRect(x: hostVC.view.bounds.midX, y: max(80, hostVC.view.bounds.maxY - 90), width: 1, height: 1)
-            }
+            pop.sourceView = sourceView ?? hostVC.view
+            pop.sourceRect = sourceView?.bounds ?? CGRect(x: hostVC.view.bounds.midX, y: max(80, hostVC.view.bounds.maxY - 90), width: 1, height: 1)
             pop.permittedArrowDirections = [.up, .down]
         }
         hostVC.present(ac, animated: true)
     }
+}
 
-    @MainActor
-    private static func topViewController(startingFrom root: UIViewController?) -> UIViewController? {
-        let base = root ?? UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow)?
-            .rootViewController
-        var top = base
-        while let next = top?.presentedViewController {
-            top = next
-        }
-        return top
+struct UIKitSharePopoverButton<Label: View>: View {
+    let buildSources: () -> [(url: URL, suggestedName: String)]
+    @ViewBuilder let label: () -> Label
+    @State private var anchorView: UIView?
+    var body: some View {
+        Button {
+            let sources = buildSources(), anchor = anchorView
+            Task {
+                let urls = await Task.detached(priority: .userInitiated) { WallPullShareHelper.cleanShareURLs(for: sources) }.value
+                WallPullShareHelper.presentShareSheet(items: urls, sourceView: anchor)
+            }
+        } label: { label().background(UIViewAnchor { if anchorView !== $0 { anchorView = $0 } }) }
+        .buttonStyle(StickerPressButtonStyle())
     }
 }
 
-@available(iOS 16.0, *)
-@MainActor
-private enum SubjectLiftShared {
-    static let analyzer: ImageAnalyzer? = ImageAnalyzer.isSupported ? ImageAnalyzer() : nil
-}
+// MARK: - Zoomable Image View with VisionKit Subject Lifting (iPadOS 16+)
+@available(iOS 16.0, *) @MainActor
+private enum SubjectLiftShared { static let analyzer: ImageAnalyzer? = ImageAnalyzer.isSupported ? ImageAnalyzer() : nil }
 
-// MARK: - True Edge-to-Edge Zoomable & Pannable Image View (with native VisionKit Subject Lifting)
 struct ZoomableScrollImageView: UIViewRepresentable {
     let image: UIImage
     @Binding var isZoomed: Bool
-    var fillMode: Bool = false
-    var enableSubjectLifting: Bool = true
-    var isCurrentPage: Bool = true
+    var fillMode = false, enableSubjectLifting = true, isCurrentPage = true
     var externalZoomScale: Binding<CGFloat>? = nil
 
     final class ZoomContainerScrollView: UIScrollView {
-        weak var zoomTarget: UIImageView?
-        var fillModeEnabled: Bool = false
-        private var lastBoundsSize: CGSize = .zero
-        private var lastFillMode: Bool = false
-        private var lastImageSize: CGSize = .zero
+        weak var zoomTarget: UIImageView?; var fillModeEnabled = false
+        private var lastBoundsSize: CGSize = .zero, lastFillMode = false, lastImageSize: CGSize = .zero
 
         func layoutImageFrameIfNeeded(force: Bool = false) {
             guard let iv = zoomTarget, bounds.size != .zero else { return }
             let imgSize = iv.image?.size ?? .zero
-            if !force && bounds.size == lastBoundsSize && fillModeEnabled == lastFillMode && imgSize == lastImageSize {
-                return
-            }
-            lastBoundsSize = bounds.size
-            lastFillMode = fillModeEnabled
-            lastImageSize = imgSize
-
+            if !force && bounds.size == lastBoundsSize && fillModeEnabled == lastFillMode && imgSize == lastImageSize { return }
+            lastBoundsSize = bounds.size; lastFillMode = fillModeEnabled; lastImageSize = imgSize
             guard zoomScale <= 1.01 else { return }
             if fillModeEnabled && imgSize.width > 1 && imgSize.height > 1 {
                 let scale = max(bounds.width / imgSize.width, bounds.height / imgSize.height)
-                let fittedW = max(bounds.width, imgSize.width * scale)
-                let fittedH = max(bounds.height, imgSize.height * scale)
-                iv.frame = CGRect(x: 0, y: 0, width: fittedW, height: fittedH)
-                contentSize = CGSize(width: fittedW, height: fittedH)
-                contentOffset = CGPoint(
-                    x: max(0, (fittedW - bounds.width) * 0.5),
-                    y: max(0, (fittedH - bounds.height) * 0.5)
-                )
-            } else {
-                iv.frame = CGRect(origin: .zero, size: bounds.size)
-                contentSize = bounds.size
-                contentOffset = .zero
-            }
+                let w = max(bounds.width, imgSize.width * scale), h = max(bounds.height, imgSize.height * scale)
+                iv.frame = CGRect(x: 0, y: 0, width: w, height: h); contentSize = CGSize(width: w, height: h)
+                contentOffset = CGPoint(x: max(0, (w - bounds.width) * 0.5), y: max(0, (h - bounds.height) * 0.5))
+            } else { iv.frame = CGRect(origin: .zero, size: bounds.size); contentSize = bounds.size; contentOffset = .zero }
         }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            layoutImageFrameIfNeeded()
-        }
+        override func layoutSubviews() { super.layoutSubviews(); layoutImageFrameIfNeeded() }
     }
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(isZoomed: $isZoomed, externalZoomScale: externalZoomScale)
-    }
-
+    func makeCoordinator() -> Coordinator { Coordinator(isZoomed: $isZoomed, externalZoomScale: externalZoomScale) }
     func makeUIView(context: Context) -> ZoomContainerScrollView {
-        let scroll = ZoomContainerScrollView()
-        scroll.backgroundColor = .clear
-        scroll.delegate = context.coordinator
-        scroll.minimumZoomScale = 1.0
-        scroll.maximumZoomScale = 5.0
-        scroll.bouncesZoom = true
-        scroll.showsHorizontalScrollIndicator = false
-        scroll.showsVerticalScrollIndicator = false
-        scroll.decelerationRate = .fast
-        scroll.contentInsetAdjustmentBehavior = .never
-        scroll.fillModeEnabled = fillMode
-
-        let imageView = UIImageView(image: image)
-        imageView.isUserInteractionEnabled = true
-        imageView.contentMode = fillMode ? .scaleAspectFill : .scaleAspectFit
-        imageView.clipsToBounds = true
-        imageView.layer.minificationFilter = .trilinear
-        imageView.layer.magnificationFilter = .trilinear
-        scroll.addSubview(imageView)
-        scroll.zoomTarget = imageView
-
-        context.coordinator.scrollView = scroll
-        context.coordinator.imageView = imageView
-        context.coordinator.enableSubjectLifting = enableSubjectLifting
-
-        if enableSubjectLifting && isCurrentPage {
-            installAndAnalyzeSubjectIfSupported(on: imageView, image: image, coordinator: context.coordinator)
-        }
-
-        let doubleTap = UITapGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.handleDoubleTap(_:))
-        )
-        doubleTap.numberOfTapsRequired = 2
-        scroll.addGestureRecognizer(doubleTap)
-        return scroll
+        let s = ZoomContainerScrollView()
+        s.backgroundColor = .clear; s.delegate = context.coordinator; s.minimumZoomScale = 1; s.maximumZoomScale = 5
+        s.bouncesZoom = true; s.showsHorizontalScrollIndicator = false; s.showsVerticalScrollIndicator = false
+        s.decelerationRate = .fast; s.contentInsetAdjustmentBehavior = .never; s.fillModeEnabled = fillMode
+        let iv = UIImageView(image: image)
+        iv.isUserInteractionEnabled = true; iv.contentMode = fillMode ? .scaleAspectFill : .scaleAspectFit
+        iv.clipsToBounds = true; iv.layer.minificationFilter = .trilinear; iv.layer.magnificationFilter = .trilinear
+        s.addSubview(iv); s.zoomTarget = iv; context.coordinator.scrollView = s; context.coordinator.imageView = iv
+        if enableSubjectLifting && isCurrentPage { installAndAnalyzeSubjectIfSupported(on: iv, image: image, coordinator: context.coordinator) }
+        let dbl = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        dbl.numberOfTapsRequired = 2; s.addGestureRecognizer(dbl); return s
     }
 
     func updateUIView(_ uiView: ZoomContainerScrollView, context: Context) {
-        guard let iv = context.coordinator.imageView else { return }
-        context.coordinator.enableSubjectLifting = enableSubjectLifting
+        let c = context.coordinator; guard let iv = c.imageView else { return }
         var needsRelayout = false
         if iv.image !== image {
-            iv.image = image
-            uiView.setZoomScale(1.0, animated: false)
-            needsRelayout = true
-            if #available(iOS 16.0, *) {
-                (context.coordinator.subjectInteractionObj as? ImageAnalysisInteraction)?.analysis = nil
+            iv.image = image; uiView.setZoomScale(1, animated: false); needsRelayout = true
+            if #available(iOS 16.0, *) { (c.subjectInteractionObj as? ImageAnalysisInteraction)?.analysis = nil }
+            c.analyzedImageRef = nil; DispatchQueue.main.async { if isZoomed { isZoomed = false } }
+        }
+        if enableSubjectLifting && isCurrentPage {
+            if c.analyzedImageRef !== image { installAndAnalyzeSubjectIfSupported(on: iv, image: image, coordinator: c) }
+        } else {
+            c.analysisTask?.cancel(); c.analysisTask = nil
+            if #available(iOS 16.0, *), (c.subjectInteractionObj as? ImageAnalysisInteraction)?.analysis == nil {
+                c.analyzedImageRef = nil
             }
-            context.coordinator.analyzedImageRef = nil
-            if enableSubjectLifting && isCurrentPage {
-                installAndAnalyzeSubjectIfSupported(on: iv, image: image, coordinator: context.coordinator)
-            } else {
-                context.coordinator.analysisTask?.cancel()
-            }
-            DispatchQueue.main.async {
-                if isZoomed { isZoomed = false }
-            }
-        } else if enableSubjectLifting && isCurrentPage && context.coordinator.analyzedImageRef !== image {
-            installAndAnalyzeSubjectIfSupported(on: iv, image: image, coordinator: context.coordinator)
-        } else if !isCurrentPage {
-            context.coordinator.analysisTask?.cancel()
         }
         if uiView.fillModeEnabled != fillMode {
-            uiView.fillModeEnabled = fillMode
-            iv.contentMode = fillMode ? .scaleAspectFill : .scaleAspectFit
-            uiView.setZoomScale(1.0, animated: false)
-            needsRelayout = true
+            uiView.fillModeEnabled = fillMode; iv.contentMode = fillMode ? .scaleAspectFill : .scaleAspectFit
+            uiView.setZoomScale(1, animated: false); needsRelayout = true
         }
-        context.coordinator.externalZoomScale = externalZoomScale
+        c.externalZoomScale = externalZoomScale
         if !needsRelayout, let targetZoom = externalZoomScale?.wrappedValue {
             let clamped = max(uiView.minimumZoomScale, min(uiView.maximumZoomScale, targetZoom))
             if abs(uiView.zoomScale - clamped) > 0.03 {
-                context.coordinator.isApplyingExternalZoom = true
-                uiView.setZoomScale(clamped, animated: false)
-                context.coordinator.isApplyingExternalZoom = false
+                c.isApplyingExternalZoom = true; uiView.setZoomScale(clamped, animated: false); c.isApplyingExternalZoom = false
             }
         } else if needsRelayout, let binding = externalZoomScale {
-            DispatchQueue.main.async {
-                if abs(binding.wrappedValue - 1.0) > 0.02 {
-                    binding.wrappedValue = 1.0
-                }
-            }
+            DispatchQueue.main.async { if abs(binding.wrappedValue - 1) > 0.02 { binding.wrappedValue = 1 } }
         }
         uiView.layoutImageFrameIfNeeded(force: needsRelayout)
     }
 
-    static func dismantleUIView(_ uiView: ZoomContainerScrollView, coordinator: Coordinator) {
-        coordinator.analysisTask?.cancel()
-        coordinator.analysisTask = nil
-    }
+    static func dismantleUIView(_ uiView: ZoomContainerScrollView, coordinator: Coordinator) { coordinator.analysisTask?.cancel(); coordinator.analysisTask = nil }
 
     @MainActor
-    private func installAndAnalyzeSubjectIfSupported(
-        on imageView: UIImageView,
-        image: UIImage,
-        coordinator: Coordinator
-    ) {
-        if #available(iOS 16.0, *), let analyzer = SubjectLiftShared.analyzer {
-            let interaction: ImageAnalysisInteraction
-            if let existing = coordinator.subjectInteractionObj as? ImageAnalysisInteraction {
-                interaction = existing
-            } else {
-                let created = ImageAnalysisInteraction()
-                created.preferredInteractionTypes = .imageSubject
-                imageView.addInteraction(created)
-                coordinator.subjectInteractionObj = created
-                interaction = created
-            }
-            runSubjectAnalysis(analyzer: analyzer, interaction: interaction, image: image, coordinator: coordinator)
-        }
-    }
-
-    @available(iOS 16.0, *)
-    @MainActor
-    private func runSubjectAnalysis(
-        analyzer: ImageAnalyzer,
-        interaction: ImageAnalysisInteraction,
-        image: UIImage,
-        coordinator: Coordinator
-    ) {
-        if coordinator.analyzedImageRef === image {
-            return
-        }
-        coordinator.analysisTask?.cancel()
-        coordinator.analyzedImageRef = image
+    private func installAndAnalyzeSubjectIfSupported(on imageView: UIImageView, image: UIImage, coordinator: Coordinator) {
+        guard #available(iOS 16.0, *), let analyzer = SubjectLiftShared.analyzer else { return }
+        let interaction = (coordinator.subjectInteractionObj as? ImageAnalysisInteraction) ?? {
+            let created = ImageAnalysisInteraction(); created.preferredInteractionTypes = .imageSubject
+            imageView.addInteraction(created); coordinator.subjectInteractionObj = created; return created
+        }()
+        guard coordinator.analyzedImageRef !== image else { return }
+        coordinator.analysisTask?.cancel(); coordinator.analyzedImageRef = image
         coordinator.analysisTask = Task {
-            // Defer VisionKit analysis slightly so fast page swipes never spin up the Neural Engine unnecessarily.
             try? await Task.sleep(nanoseconds: 250_000_000)
-            guard !Task.isCancelled else { return }
-            let config = ImageAnalyzer.Configuration([.text, .visualLookUp])
-            guard let analysis = try? await analyzer.analyze(image, configuration: config),
-                  !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                await MainActor.run { if coordinator.analyzedImageRef === image { coordinator.analyzedImageRef = nil } }
+                return
+            }
+            guard let analysis = try? await analyzer.analyze(image, configuration: ImageAnalyzer.Configuration([.text, .visualLookUp])), !Task.isCancelled else {
+                await MainActor.run { if coordinator.analyzedImageRef === image { coordinator.analyzedImageRef = nil } }
+                return
+            }
             await MainActor.run {
                 guard !Task.isCancelled, coordinator.imageView?.image === image else { return }
-                interaction.preferredInteractionTypes = .imageSubject
-                interaction.analysis = analysis
+                interaction.preferredInteractionTypes = .imageSubject; interaction.analysis = analysis
             }
         }
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
-        @Binding var isZoomed: Bool
-        var externalZoomScale: Binding<CGFloat>?
-        var isApplyingExternalZoom: Bool = false
-        weak var scrollView: UIScrollView?
-        weak var imageView: UIImageView?
-        var enableSubjectLifting: Bool = true
-        var subjectInteractionObj: AnyObject? = nil
-        var analysisTask: Task<Void, Never>? = nil
-        weak var analyzedImageRef: UIImage? = nil
+        @Binding var isZoomed: Bool; var externalZoomScale: Binding<CGFloat>?; var isApplyingExternalZoom = false
+        weak var scrollView: UIScrollView?; weak var imageView: UIImageView?; weak var analyzedImageRef: UIImage?
+        var subjectInteractionObj: AnyObject?; var analysisTask: Task<Void, Never>?; private var lastZoomSyncTime: CFTimeInterval = 0
 
-        init(isZoomed: Binding<Bool>, externalZoomScale: Binding<CGFloat>? = nil) {
-            self._isZoomed = isZoomed
-            self.externalZoomScale = externalZoomScale
-        }
+        init(isZoomed: Binding<Bool>, externalZoomScale: Binding<CGFloat>? = nil) { _isZoomed = isZoomed; self.externalZoomScale = externalZoomScale }
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+        func scrollViewDidZoom(_ scrollView: UIScrollView) { syncZoom(scrollView.zoomScale, throttled: true) }
+        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) { syncZoom(scale, throttled: false) }
 
-        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-            imageView
-        }
-
-        func scrollViewDidZoom(_ scrollView: UIScrollView) {
-            let zoomed = scrollView.zoomScale > 1.04
-            let z = scrollView.zoomScale
-            let syncScale = !isApplyingExternalZoom
-            if isZoomed != zoomed || syncScale {
-                DispatchQueue.main.async {
-                    if self.isZoomed != zoomed {
-                        self.isZoomed = zoomed
-                    }
-                    if syncScale, let ext = self.externalZoomScale, abs(ext.wrappedValue - z) > 0.015 {
-                        ext.wrappedValue = z
-                    }
-                }
+        private func syncZoom(_ scale: CGFloat, throttled: Bool) {
+            let zoomed = scale > 1.04, now = CACurrentMediaTime()
+            let needScale = !isApplyingExternalZoom && externalZoomScale != nil && (!throttled || now - lastZoomSyncTime >= 0.032)
+            guard isZoomed != zoomed || needScale else { return }
+            if needScale { lastZoomSyncTime = now }
+            DispatchQueue.main.async {
+                if self.isZoomed != zoomed { self.isZoomed = zoomed }
+                if !self.isApplyingExternalZoom, let ext = self.externalZoomScale, abs(ext.wrappedValue - scale) > 0.015 { ext.wrappedValue = scale }
             }
         }
-
         @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-            guard let scroll = scrollView, let iv = imageView else { return }
-            if scroll.zoomScale > 1.05 {
-                scroll.setZoomScale(1.0, animated: true)
-            } else {
-                let point = gesture.location(in: iv)
-                let scale: CGFloat = 2.4
-                let w = scroll.bounds.width / scale
-                let h = scroll.bounds.height / scale
-                let rect = CGRect(x: point.x - w / 2, y: point.y - h / 2, width: w, height: h)
-                scroll.zoom(to: rect, animated: true)
-            }
+            guard let s = scrollView, let iv = imageView else { return }
+            if s.zoomScale > 1.05 { s.setZoomScale(1, animated: true); return }
+            let pt = gesture.location(in: iv), w = s.bounds.width / 2.4, h = s.bounds.height / 2.4
+            s.zoom(to: CGRect(x: pt.x - w / 2, y: pt.y - h / 2, width: w, height: h), animated: true)
         }
     }
 }
 
-// MARK: - Viewport-Driven & Self-Healing Video Preview Coordinator
+// MARK: - Shared AVPlayerLayer Host, Observer Bag & Event-Driven Gallery Video Coordinator
+final class AVPlayerLayerView: UIView {
+    override static var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer? { layer as? AVPlayerLayer }
+    var onAttachedToWindow: ((UIView) -> Void)?
+    override func didMoveToWindow() { super.didMoveToWindow(); if window != nil { onAttachedToWindow?(self) } }
+}
+
+@MainActor
+private final class AVPlayerSlot {
+    var player: AVPlayer?
+    private var readyObs, statusObs: NSKeyValueObservation?
+    private var observers: [NSObjectProtocol] = []
+    private var timeObserver: Any?
+
+    func attach(
+        item: AVPlayerItem, player p: AVPlayer, to view: AVPlayerLayerView,
+        gravity: AVLayerVideoGravity, fadeDuration: TimeInterval,
+        onStatus: @escaping @MainActor (AVPlayerItem.Status, Double, AVPlayer) -> Void,
+        resolveLoop: @escaping @MainActor () -> (AVPlayer, Float)?
+    ) {
+        player = p
+        view.alpha = 0; view.playerLayer?.player = p; view.playerLayer?.videoGravity = gravity
+        readyObs = view.playerLayer?.observe(\.isReadyForDisplay, options: [.new, .initial]) { [weak view] l, _ in
+            if l.isReadyForDisplay {
+                DispatchQueue.main.async {
+                    guard let view, view.playerLayer?.player != nil else { return }
+                    UIView.animate(withDuration: fadeDuration) { view.alpha = 1 }
+                }
+            }
+        }
+        statusObs = item.observe(\.status, options: [.new, .initial]) { [weak p] obs, _ in
+            let status = obs.status, dur = CMTimeGetSeconds(obs.duration)
+            Task { @MainActor [weak p] in guard let p else { return }; onStatus(status, dur, p) }
+        }
+        addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item) { _ in
+            Task { @MainActor in
+                guard let (lp, _) = resolveLoop() else { return }
+                lp.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { done in
+                    Task { @MainActor in
+                        guard done, let (liveP, rate) = resolveLoop(), liveP === lp else { return }
+                        if abs(rate - 1) < 0.01 { liveP.play() } else { liveP.playImmediately(atRate: rate) }
+                    }
+                }
+            }
+        }
+    }
+
+    func addObserver(forName name: Notification.Name, object: Any?, handler: @escaping @Sendable (Notification) -> Void) {
+        observers.append(NotificationCenter.default.addObserver(forName: name, object: object, queue: .main, using: handler))
+    }
+
+    func addPeriodicTime(seconds: Double, handler: @escaping @MainActor (CMTime) -> Void) {
+        timeObserver = player?.addPeriodicTimeObserver(forInterval: CMTime(seconds: seconds, preferredTimescale: 600), queue: .main) { cm in
+            MainActor.assumeIsolated { handler(cm) }
+        }
+    }
+
+    func teardown(view: AVPlayerLayerView?) {
+        readyObs?.invalidate(); readyObs = nil; statusObs?.invalidate(); statusObs = nil
+        observers.forEach(NotificationCenter.default.removeObserver); observers.removeAll()
+        if let obs = timeObserver, let p = player { p.removeTimeObserver(obs) }; timeObserver = nil
+        player?.pause(); player = nil
+        view?.playerLayer?.player = nil; view?.alpha = 0
+    }
+}
+
 @MainActor
 final class GalleryVideoPreviewCoordinator {
     static let shared = GalleryVideoPreviewCoordinator()
-
-    private let maxSlots = 6
-    private let maxRawFallbackSlots = 2
+    private let maxSlots = 6, maxRawFallbackSlots = 2
     private var entries: [ObjectIdentifier: GalleryInlineVideoView.Coordinator] = [:]
+    private var pinnedCardCounts: [String: Int] = [:]
     private var failedURLs: Set<URL> = []
-    private var watchdogTimer: Timer?
-    private var pendingRebalance: DispatchWorkItem?
-    private var scrollSettleWork: DispatchWorkItem?
-    private var scrollObservers: [ObjectIdentifier: NSKeyValueObservation] = [:]
+    private var pendingRebalance, scrollSettleWork: DispatchWorkItem?
+    private var scrollObservers: [ObjectIdentifier: (scrollView: WeakScrollBox, obs: NSKeyValueObservation)] = [:]
     private var lastScrollOffsets: [ObjectIdentifier: CGPoint] = [:]
     private var isActivelyScrolling = false
-    private var globallyPaused = false
+    private var pauseReasons: Set<String> = []
+    private var isPaused: Bool { !pauseReasons.isEmpty }
+    private var watchdogTimer: Timer?
 
-    func markFailed(_ url: URL) {
-        failedURLs.insert(url)
+    private final class WeakScrollBox { weak var view: UIScrollView?; init(_ v: UIScrollView) { view = v } }
+    private final class ScrollTickGate: @unchecked Sendable {
+        private let lock = NSLock(); private var lastTick: CFTimeInterval = 0
+        func shouldEmit(_ minInterval: CFTimeInterval = 0.07) -> Bool {
+            let now = CACurrentMediaTime()
+            return lock.locked { if now - lastTick < minInterval { return false }; lastTick = now; return true }
+        }
     }
 
-    func hasFailed(_ url: URL) -> Bool {
-        failedURLs.contains(url)
+    func markFailed(_ url: URL) { failedURLs.insert(url) }
+    func hasFailed(_ url: URL) -> Bool { failedURLs.contains(url) }
+    func clearFailedURLs() { failedURLs.removeAll() }
+
+    private func isCardPinned(_ cardID: String) -> Bool { (pinnedCardCounts[cardID] ?? 0) > 0 }
+
+    func activePlayer(forCardID id: String) -> AVPlayer? {
+        guard !isPaused else { return nil }
+        for coord in entries.values where coord.cardID == id && coord.isCurrentlyActive {
+            if let p = coord.player, p.currentItem?.status != .failed { return p }
+        }
+        return nil
+    }
+
+    func pinCardID(_ id: String) { pinnedCardCounts[id, default: 0] += 1 }
+
+    func unpinCardID(_ id: String) {
+        guard let count = pinnedCardCounts[id] else { return }
+        if count <= 1 { pinnedCardCounts.removeValue(forKey: id) } else { pinnedCardCounts[id] = count - 1 }
+        if !isPaused && !isActivelyScrolling && !entries.isEmpty { scheduleRebalance(delay: 0.12) }
     }
 
     func register(_ coord: GalleryInlineVideoView.Coordinator) {
-        let key = ObjectIdentifier(coord)
-        entries[key] = coord
-        if let pv = coord.playerView {
-            attachScrollObserverIfNeeded(from: pv)
-        }
-        pruneDeadEntries()
-        if !globallyPaused {
-            ensureTimerRunning()
-        }
-        if !isActivelyScrolling {
-            scheduleRebalance(delay: 0.12)
-        }
+        entries[ObjectIdentifier(coord)] = coord
+        if let pv = coord.playerView { attachScrollObserverIfNeeded(from: pv) }
+        entries = entries.filter { $0.value.playerView != nil }
+        updateWatchdogState()
+        if !isPaused && !isActivelyScrolling { scheduleRebalance(delay: 0.12) }
     }
 
     func unregister(_ coord: GalleryInlineVideoView.Coordinator) {
-        let key = ObjectIdentifier(coord)
-        entries.removeValue(forKey: key)
+        entries.removeValue(forKey: ObjectIdentifier(coord))
         coord.teardownPlayer()
-        pruneDeadEntries()
-        if entries.isEmpty {
-            stopTimer()
-            scrollObservers.removeAll()
-            lastScrollOffsets.removeAll()
-        } else if !isActivelyScrolling {
-            scheduleRebalance(delay: 0.08)
+        entries = entries.filter { $0.value.playerView != nil }
+        if entries.isEmpty { scrollObservers.removeAll(); lastScrollOffsets.removeAll(); stopWatchdog() }
+        else if !isActivelyScrolling { scheduleRebalance(delay: 0.08) }
+    }
+
+    func setPaused(_ paused: Bool, reason: String) {
+        let wasPaused = isPaused
+        if paused { pauseReasons.insert(reason) } else { pauseReasons.remove(reason) }
+        if isPaused {
+            stopWatchdog()
+            pendingRebalance?.cancel(); pendingRebalance = nil; scrollSettleWork?.cancel(); scrollSettleWork = nil
+            isActivelyScrolling = false; entries.values.forEach { $0.teardownPlayer() }
+        } else if wasPaused && !entries.isEmpty { updateWatchdogState(); scheduleRebalance(delay: 0.10) }
+    }
+
+    private func stopWatchdog() { watchdogTimer?.invalidate(); watchdogTimer = nil }
+
+    private func updateWatchdogState() {
+        guard !isPaused && !entries.isEmpty else { stopWatchdog(); return }
+        guard watchdogTimer == nil else { return }
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.watchdogTick() }
         }
     }
 
-    func setGloballyPaused(_ paused: Bool) {
-        globallyPaused = paused
-        if paused {
-            pendingRebalance?.cancel()
-            pendingRebalance = nil
-            scrollSettleWork?.cancel()
-            scrollSettleWork = nil
-            isActivelyScrolling = false
-            stopTimer()
-            for coord in entries.values {
-                coord.teardownPlayer()
-            }
-        } else if !entries.isEmpty {
-            ensureTimerRunning()
-            scheduleRebalance(delay: 0.10)
-        }
-    }
-
-    func releaseAll() {
-        pendingRebalance?.cancel()
-        pendingRebalance = nil
-        scrollSettleWork?.cancel()
-        scrollSettleWork = nil
+    private func watchdogTick() {
+        guard !isPaused && !entries.isEmpty else { stopWatchdog(); return }
+        guard !isActivelyScrolling else { return }
+        var needsRebalance = false
         for coord in entries.values {
-            coord.teardownPlayer()
+            guard coord.isCurrentlyActive, let pv = coord.playerView else { continue }
+            guard let p = coord.player else {
+                if let win = pv.window, !pv.isHidden, pv.bounds.width > 10, pv.bounds.height > 10 {
+                    let r = pv.convert(pv.bounds, to: win), inter = win.bounds.intersection(r)
+                    if (inter.width * inter.height) / max(1, r.width * r.height) >= 0.08 { needsRebalance = true }
+                }
+                continue
+            }
+            guard let item = p.currentItem else { continue }
+            if item.status == .failed { coord.handlePlaybackFailure(in: pv); continue }
+            guard item.status == .readyToPlay else { continue }
+            let cur = CMTimeGetSeconds(p.currentTime()), dur = CMTimeGetSeconds(item.duration)
+            if cur.isFinite && dur.isFinite && dur > 0.2 && cur >= dur - 0.05 && p.rate == 0 {
+                p.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak coord, weak p] _ in
+                    Task { @MainActor [weak self, weak coord, weak p] in
+                        guard let self, !self.isPaused, let coord, let p, coord.player === p else { return }
+                        p.play()
+                    }
+                }
+                coord.stalledTicks = 0; coord.lastObservedSeconds = 0; continue
+            }
+            if p.rate == 0 { p.play() }
+            if cur.isFinite {
+                if abs(cur - coord.lastObservedSeconds) < 0.02 {
+                    coord.stalledTicks += 1
+                    if coord.stalledTicks >= 5, let u = coord.currentURL {
+                        coord.stalledTicks = 0; coord.lastObservedSeconds = -1
+                        coord.setupPlayer(url: u, in: pv)
+                    }
+                } else { coord.lastObservedSeconds = cur; coord.stalledTicks = 0 }
+            }
         }
-    }
-
-    private final class ScrollTickGate: @unchecked Sendable {
-        var lastTickTime: CFTimeInterval = 0
+        if needsRebalance { rebalanceNow() }
     }
 
     fileprivate func attachScrollObserverIfNeeded(from view: UIView) {
-        if scrollObservers.count > 24 {
-            scrollObservers.removeAll()
-            lastScrollOffsets.removeAll()
-        }
-        var cur: UIView? = view.superview
-        while let v = cur {
-            if let sv = v as? UIScrollView {
-                let svID = ObjectIdentifier(sv)
-                if scrollObservers[svID] == nil {
-                    lastScrollOffsets[svID] = sv.contentOffset
-                    let gate = ScrollTickGate()
-                    scrollObservers[svID] = sv.observe(\.contentOffset, options: [.new]) { [weak self] scrollView, _ in
-                        let now = CACurrentMediaTime()
-                        if now - gate.lastTickTime < 0.07 { return }
-                        gate.lastTickTime = now
-                        Task { @MainActor [weak self, weak scrollView] in
-                            guard let self, let scrollView else { return }
-                            let id = ObjectIdentifier(scrollView)
-                            let prev = self.lastScrollOffsets[id] ?? scrollView.contentOffset
-                            let curOffset = scrollView.contentOffset
-                            if abs(curOffset.y - prev.y) > 1.5 || abs(curOffset.x - prev.x) > 1.5 {
-                                self.lastScrollOffsets[id] = curOffset
-                                self.noteScrollActivity()
-                            }
-                        }
-                    }
-                }
-                return
+        scrollObservers = scrollObservers.filter { $0.value.scrollView.view != nil }
+        lastScrollOffsets = lastScrollOffsets.filter { scrollObservers[$0.key] != nil }
+        guard let sv = view.enclosingScrollView else { return }
+        let svID = ObjectIdentifier(sv)
+        guard scrollObservers[svID] == nil else { return }
+        lastScrollOffsets[svID] = sv.contentOffset
+        let gate = ScrollTickGate()
+        let obs = sv.observe(\.contentOffset, options: [.new]) { [weak self] scrollView, _ in
+            guard gate.shouldEmit() else { return }
+            Task { @MainActor [weak self, weak scrollView] in
+                guard let self, let sv = scrollView else { return }
+                let id = ObjectIdentifier(sv), prev = self.lastScrollOffsets[id] ?? sv.contentOffset, cur = sv.contentOffset
+                if abs(cur.y - prev.y) > 1.5 || abs(cur.x - prev.x) > 1.5 { self.lastScrollOffsets[id] = cur; self.noteScrollActivity() }
             }
-            cur = v.superview
         }
+        scrollObservers[svID] = (WeakScrollBox(sv), obs)
     }
 
+    private func schedule(_ slot: inout DispatchWorkItem?, after delay: TimeInterval, _ action: @escaping () -> Void) {
+        slot?.cancel()
+        let work = DispatchWorkItem(block: action)
+        slot = work; DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
     private func noteScrollActivity() {
-        isActivelyScrolling = true
-        pendingRebalance?.cancel()
-        pendingRebalance = nil
-        scrollSettleWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.isActivelyScrolling = false
-            self.rebalanceNow()
-        }
-        scrollSettleWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+        isActivelyScrolling = true; pendingRebalance?.cancel(); pendingRebalance = nil
+        schedule(&scrollSettleWork, after: 0.22) { [weak self] in self?.isActivelyScrolling = false; self?.rebalanceNow() }
     }
-
-    private func ensureTimerRunning() {
-        guard watchdogTimer == nil else { return }
-        let timer = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.rebalanceNow()
-            }
-        }
-        // Use .default RunLoop mode so active ScrollView tracking is never interrupted by timer wakeups.
-        RunLoop.main.add(timer, forMode: .default)
-        watchdogTimer = timer
-    }
-
-    private func stopTimer() {
-        watchdogTimer?.invalidate()
-        watchdogTimer = nil
-    }
-
-    private func scheduleRebalance(delay: TimeInterval) {
-        pendingRebalance?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.rebalanceNow()
-        }
-        pendingRebalance = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
-
-    private func pruneDeadEntries() {
-        entries = entries.filter { _, coord in
-            coord.playerView != nil
-        }
+    fileprivate func scheduleRebalance(delay: TimeInterval) {
+        schedule(&pendingRebalance, after: delay) { [weak self] in self?.rebalanceNow() }
     }
 
     func rebalanceNow() {
-        pruneDeadEntries()
-        if entries.isEmpty {
-            stopTimer()
-            return
-        }
-        if globallyPaused {
-            for coord in entries.values {
-                coord.teardownPlayer()
-            }
-            return
-        }
+        entries = entries.filter { $0.value.playerView != nil }
+        if entries.isEmpty { return }
+        if isPaused { entries.values.forEach { $0.teardownPlayer() }; return }
 
-        struct Candidate {
-            let key: ObjectIdentifier
-            let coord: GalleryInlineVideoView.Coordinator
-            let minY: CGFloat
-            let minX: CGFloat
-            let isRawFallback: Bool
-        }
-
-        var visibleCandidates: [Candidate] = []
-        var offscreenCoords: [GalleryInlineVideoView.Coordinator] = []
-
+        struct Candidate { let key: ObjectIdentifier; let coord: GalleryInlineVideoView.Coordinator; let minY, minX: CGFloat; let isRaw: Bool }
+        var visible: [Candidate] = []
         for (key, coord) in entries {
-            guard coord.isCurrentlyActive,
-                  let pv = coord.playerView,
-                  let win = pv.window,
-                  !pv.isHidden,
-                  pv.bounds.width > 10,
-                  pv.bounds.height > 10 else {
-                offscreenCoords.append(coord)
-                continue
-            }
-            let rectInWin = pv.convert(pv.bounds, to: win)
-            let inter = win.bounds.intersection(rectInWin)
-            let area = max(1.0, rectInWin.width * rectInWin.height)
-            let visibleRatio = (inter.width * inter.height) / area
-            if visibleRatio >= 0.08 {
-                let isRaw = (coord.targetURL != nil && coord.targetURL == coord.fallbackURL)
-                visibleCandidates.append(Candidate(
-                    key: key,
-                    coord: coord,
-                    minY: rectInWin.minY,
-                    minX: rectInWin.minX,
-                    isRawFallback: isRaw
-                ))
-            } else {
-                offscreenCoords.append(coord)
-            }
+            let pinned = isCardPinned(coord.cardID)
+            guard coord.isCurrentlyActive, let pv = coord.playerView, let win = pv.window,
+                  !pv.isHidden, pv.bounds.width > 10, pv.bounds.height > 10 else { if !pinned { coord.teardownPlayer() }; continue }
+            let r = pv.convert(pv.bounds, to: win), inter = win.bounds.intersection(r)
+            if (inter.width * inter.height) / max(1, r.width * r.height) >= 0.08 {
+                visible.append(Candidate(key: key, coord: coord, minY: r.minY, minX: r.minX, isRaw: coord.targetURL != nil && coord.targetURL == coord.fallbackURL))
+            } else if !pinned { coord.teardownPlayer() }
         }
+        if isActivelyScrolling { return }
 
-        for coord in offscreenCoords {
-            coord.teardownPlayer()
+        visible.sort {
+            let rL = Int(($0.minY / 32).rounded()), rR = Int(($1.minY / 32).rounded())
+            if rL != rR { return rL < rR }
+            return abs($0.minX - $1.minX) > 8 ? $0.minX < $1.minX : $0.coord.cardID < $1.coord.cardID
         }
-
-        // Skip heavy AVURLAsset / AVPlayer allocation while user is actively scrolling
-        if isActivelyScrolling {
-            return
-        }
-
-        visibleCandidates.sort { lhs, rhs in
-            let rowL = Int((lhs.minY / 32.0).rounded())
-            let rowR = Int((rhs.minY / 32.0).rounded())
-            if rowL != rowR { return rowL < rowR }
-            if abs(lhs.minX - rhs.minX) > 8 { return lhs.minX < rhs.minX }
-            return lhs.coord.cardID < rhs.coord.cardID
-        }
-
-        var winners: [Candidate] = []
-        var rawFallbackCount = 0
-        for cand in visibleCandidates {
+        var winners: [Candidate] = [], rawCount = 0
+        for c in visible {
             if winners.count >= maxSlots { break }
-            if cand.isRawFallback {
-                if rawFallbackCount >= maxRawFallbackSlots { continue }
-                rawFallbackCount += 1
-            }
-            winners.append(cand)
+            if c.isRaw { if rawCount >= maxRawFallbackSlots { continue }; rawCount += 1 }
+            winners.append(c)
         }
-
         let winnerKeys = Set(winners.map(\.key))
-        for (key, coord) in entries where !winnerKeys.contains(key) {
-            coord.teardownPlayer()
-        }
+        for (key, coord) in entries where !winnerKeys.contains(key) && !isCardPinned(coord.cardID) { coord.teardownPlayer() }
 
-        var newlyStartedCount = 0
-        var hasDeferredSetups = false
-        for cand in winners {
-            let coord = cand.coord
+        var newlyStarted = 0, deferred = false
+        for c in winners {
+            let coord = c.coord
             guard let targetURL = coord.targetURL, let pv = coord.playerView else { continue }
-            let effectiveTargetFailed = hasFailed(targetURL)
-            if effectiveTargetFailed && (coord.fallbackURL == nil || hasFailed(coord.fallbackURL!)) {
-                coord.teardownPlayer()
-                continue
-            }
-            let needsFreshSetup = coord.player == nil
-                || (coord.boundTargetURL != targetURL && coord.failedPrimaryURL != targetURL && !effectiveTargetFailed)
-
-            if needsFreshSetup {
-                // Stagger AVPlayer cold creation (max 2 per pass) to prevent post-scroll frame drops.
-                if newlyStartedCount >= 2 {
-                    hasDeferredSetups = true
-                    continue
-                }
-                newlyStartedCount += 1
-                if effectiveTargetFailed, let fb = coord.fallbackURL, !hasFailed(fb) {
-                    coord.failedPrimaryURL = targetURL
-                    coord.setupPlayer(url: fb, fallback: nil, in: pv)
-                } else {
-                    coord.setupPlayer(url: targetURL, fallback: coord.fallbackURL, in: pv)
-                }
-                continue
-            }
-
-            guard let p = coord.player, let item = p.currentItem else { continue }
-            p.isMuted = true
-            if pv.playerLayer.isReadyForDisplay && pv.alpha < 1.0 {
-                pv.alpha = 1.0
-            }
-            if item.status == .readyToPlay {
-                let curSec = CMTimeGetSeconds(p.currentTime())
-                let durSec = CMTimeGetSeconds(item.duration)
-                if durSec.isFinite && durSec > 0.25 && curSec.isFinite && curSec >= durSec - 0.05 && p.rate == 0 {
-                    p.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak coord, weak p] finished in
-                        Task { @MainActor [weak coord, weak p] in
-                            guard finished, let coord, let p, coord.isCurrentlyActive, coord.player === p else { return }
-                            p.play()
-                        }
-                    }
-                    continue
-                }
-                if p.rate == 0 {
-                    p.play()
-                }
-                if curSec.isFinite {
-                    if abs(curSec - coord.lastObservedSeconds) < 0.005 {
-                        coord.stalledTicks += 1
-                        if coord.stalledTicks >= 5 {
-                            coord.stalledTicks = 0
-                            coord.setupPlayer(url: coord.currentURL ?? targetURL, fallback: coord.fallbackURL, in: pv)
-                        }
-                    } else {
-                        coord.lastObservedSeconds = curSec
-                        coord.stalledTicks = 0
-                    }
-                }
-            } else if item.status == .failed {
-                if let cur = coord.currentURL {
-                    markFailed(cur)
-                }
-                if let fb = coord.fallbackURL, coord.currentURL != fb, !hasFailed(fb) {
-                    coord.failedPrimaryURL = coord.boundTargetURL
-                    coord.setupPlayer(url: fb, fallback: nil, in: pv)
-                } else {
-                    coord.teardownPlayer()
-                }
+            let primaryFailed = hasFailed(targetURL), fallbackFailed = coord.fallbackURL.map(hasFailed) ?? true
+            if primaryFailed && fallbackFailed { coord.teardownPlayer(); continue }
+            let needsSetup = coord.player == nil || (coord.boundTargetURL != targetURL && coord.failedPrimaryURL != targetURL && !primaryFailed)
+            if needsSetup {
+                if newlyStarted >= 2 { deferred = true; continue }
+                newlyStarted += 1
+                if primaryFailed, let fb = coord.fallbackURL, !hasFailed(fb) {
+                    coord.failedPrimaryURL = targetURL; coord.setupPlayer(url: fb, in: pv)
+                } else { coord.setupPlayer(url: targetURL, in: pv) }
+            } else if let p = coord.player {
+                p.isMuted = true
+                if pv.playerLayer?.isReadyForDisplay == true && pv.alpha < 1 { pv.alpha = 1 }
+                if p.currentItem?.status == .readyToPlay && p.rate == 0 { p.play() }
             }
         }
-        if hasDeferredSetups {
-            scheduleRebalance(delay: 0.055)
-        }
+        if deferred { scheduleRebalance(delay: 0.055) }
     }
 }
 
 struct GalleryInlineVideoView: UIViewRepresentable {
-    let id: String
-    let url: URL
-    var fallbackURL: URL? = nil
-    let isActive: Bool
+    let id: String; let url: URL; var fallbackURL: URL? = nil; let isActive: Bool
 
     @MainActor
     final class Coordinator {
-        var cardID: String = ""
-        var player: AVPlayer?
-        var readyForDisplayObs: NSKeyValueObservation?
-        var statusObs: NSKeyValueObservation?
-        var endObserver: NSObjectProtocol?
-        var currentURL: URL?
-        var boundTargetURL: URL?
-        var targetURL: URL?
-        var fallbackURL: URL?
-        var failedPrimaryURL: URL?
-        var isCurrentlyActive: Bool = false
-        var lastObservedSeconds: Double = -1
-        var stalledTicks: Int = 0
-        weak var playerView: PlayerView?
+        var cardID = "", isCurrentlyActive = false
+        var lastObservedSeconds: Double = -1, stalledTicks = 0
+        private let slot = AVPlayerSlot()
+        var player: AVPlayer? { slot.player }
+        var currentURL, boundTargetURL, targetURL, fallbackURL, failedPrimaryURL: URL?
+        weak var playerView: AVPlayerLayerView?
 
-        func setupPlayer(url playURL: URL, fallback: URL?, in view: PlayerView) {
+        func setupPlayer(url playURL: URL, in view: AVPlayerLayerView) {
             teardownPlayer()
-            let asset = AVURLAsset(url: playURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
-            let item = AVPlayerItem(asset: asset)
+            let item = AVPlayerItem(asset: AVURLAsset(url: playURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false]))
             item.preferredForwardBufferDuration = 1.2
-            let newPlayer = AVPlayer(playerItem: item)
-            newPlayer.isMuted = true
-            newPlayer.actionAtItemEnd = .none
-            newPlayer.preventsDisplaySleepDuringVideoPlayback = false
-            newPlayer.automaticallyWaitsToMinimizeStalling = false
-
-            player = newPlayer
-            currentURL = playURL
-            boundTargetURL = targetURL
-            fallbackURL = fallback
-            lastObservedSeconds = -1
-            stalledTicks = 0
-            view.playerLayer.player = newPlayer
-            view.playerLayer.videoGravity = .resizeAspectFill
-
-            readyForDisplayObs = view.playerLayer.observe(\.isReadyForDisplay, options: [.new, .initial]) { [weak view] layer, _ in
-                if layer.isReadyForDisplay {
-                    DispatchQueue.main.async {
-                        UIView.animate(withDuration: 0.16) {
-                            view?.alpha = 1.0
-                        }
-                    }
-                }
+            let p = AVPlayer(playerItem: item)
+            p.isMuted = true; p.actionAtItemEnd = .none; p.preventsDisplaySleepDuringVideoPlayback = false; p.automaticallyWaitsToMinimizeStalling = false
+            currentURL = playURL; boundTargetURL = targetURL
+            slot.attach(item: item, player: p, to: view, gravity: .resizeAspectFill, fadeDuration: 0.16, onStatus: { [weak self, weak view] status, _, lp in
+                guard let self, self.player === lp else { return }
+                if status == .readyToPlay, self.isCurrentlyActive {
+                    lp.isMuted = true; lp.play()
+                    if view?.playerLayer?.isReadyForDisplay == true { UIView.animate(withDuration: 0.16) { view?.alpha = 1 } }
+                } else if status == .failed { self.handlePlaybackFailure(in: view) }
+            }, resolveLoop: { [weak self, weak p] in
+                guard let self, let p, self.isCurrentlyActive, self.player === p else { return nil }; return (p, 1.0)
+            })
+            slot.addObserver(forName: .AVPlayerItemPlaybackStalled, object: item) { [weak self, weak p] _ in
+                Task { @MainActor [weak self, weak p] in guard let self, let p, self.isCurrentlyActive, self.player === p else { return }; p.play() }
             }
-
-            statusObs = item.observe(\.status, options: [.new, .initial]) { [weak view, weak self, weak newPlayer] observed, _ in
-                Task { @MainActor [weak self, weak view, weak newPlayer] in
-                    guard let self, let newPlayer, self.player === newPlayer else { return }
-                    if observed.status == .readyToPlay {
-                        guard self.isCurrentlyActive else { return }
-                        newPlayer.isMuted = true
-                        newPlayer.play()
-                        if view?.playerLayer.isReadyForDisplay == true {
-                            UIView.animate(withDuration: 0.16) {
-                                view?.alpha = 1.0
-                            }
-                        }
-                    } else if observed.status == .failed {
-                        if let cur = self.currentURL {
-                            GalleryVideoPreviewCoordinator.shared.markFailed(cur)
-                        }
-                        guard self.isCurrentlyActive,
-                              let pv = view,
-                              let fb = self.fallbackURL,
-                              self.currentURL != fb,
-                              !GalleryVideoPreviewCoordinator.shared.hasFailed(fb) else {
-                            self.teardownPlayer()
-                            return
-                        }
-                        self.failedPrimaryURL = self.boundTargetURL
-                        self.setupPlayer(url: fb, fallback: nil, in: pv)
-                    }
-                }
+            slot.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item) { [weak self, weak view] _ in
+                Task { @MainActor [weak self, weak view] in self?.handlePlaybackFailure(in: view) }
             }
-
-            endObserver = NotificationCenter.default.addObserver(
-                forName: .AVPlayerItemDidPlayToEndTime,
-                object: item,
-                queue: .main
-            ) { [weak self, weak newPlayer] _ in
-                Task { @MainActor [weak self, weak newPlayer] in
-                    guard let self, let newPlayer, self.isCurrentlyActive, self.player === newPlayer else { return }
-                    newPlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak newPlayer] finished in
-                        Task { @MainActor [weak self, weak newPlayer] in
-                            guard finished, let self, let newPlayer, self.isCurrentlyActive, self.player === newPlayer else { return }
-                            newPlayer.play()
-                        }
-                    }
-                }
-            }
-
-            newPlayer.play()
+            p.play()
         }
 
-        func teardownPlayer() {
-            readyForDisplayObs?.invalidate()
-            readyForDisplayObs = nil
-            statusObs?.invalidate()
-            statusObs = nil
-            if let obs = endObserver {
-                NotificationCenter.default.removeObserver(obs)
-                endObserver = nil
+        fileprivate func handlePlaybackFailure(in view: AVPlayerLayerView?) {
+            if let cur = currentURL { GalleryVideoPreviewCoordinator.shared.markFailed(cur) }
+            guard isCurrentlyActive, let pv = view, let fb = fallbackURL, currentURL != fb, !GalleryVideoPreviewCoordinator.shared.hasFailed(fb) else {
+                teardownPlayer(); return
             }
-            player?.pause()
-            player = nil
-            currentURL = nil
-            boundTargetURL = nil
-            lastObservedSeconds = -1
-            stalledTicks = 0
-            playerView?.playerLayer.player = nil
-            playerView?.alpha = 0
+            failedPrimaryURL = boundTargetURL; setupPlayer(url: fb, in: pv)
         }
-    }
 
-    final class PlayerView: UIView {
-        override static var layerClass: AnyClass { AVPlayerLayer.self }
-        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
-        var onAttachedToWindow: ((UIView) -> Void)?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            if window != nil {
-                onAttachedToWindow?(self)
-            }
-        }
+        func teardownPlayer() { slot.teardown(view: playerView); currentURL = nil; boundTargetURL = nil; lastObservedSeconds = -1; stalledTicks = 0 }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> PlayerView {
-        let v = PlayerView()
-        v.backgroundColor = .clear
-        v.alpha = 0
-        v.playerLayer.videoGravity = .resizeAspectFill
-        let weakCoord = context.coordinator
-        v.onAttachedToWindow = { [weak weakCoord] view in
+    func makeUIView(context: Context) -> AVPlayerLayerView {
+        let v = AVPlayerLayerView(); v.backgroundColor = .clear; v.alpha = 0; v.playerLayer?.videoGravity = .resizeAspectFill
+        let c = context.coordinator
+        v.onAttachedToWindow = { [weak c] view in
             GalleryVideoPreviewCoordinator.shared.attachScrollObserverIfNeeded(from: view)
-            if let coord = weakCoord {
-                GalleryVideoPreviewCoordinator.shared.register(coord)
-            }
+            if let c { GalleryVideoPreviewCoordinator.shared.register(c) }
         }
-        context.coordinator.playerView = v
-        context.coordinator.cardID = id
-        context.coordinator.targetURL = url
-        context.coordinator.fallbackURL = fallbackURL
-        context.coordinator.isCurrentlyActive = isActive
-        GalleryVideoPreviewCoordinator.shared.register(context.coordinator)
-        return v
+        c.playerView = v; c.cardID = id; c.targetURL = url; c.fallbackURL = fallbackURL; c.isCurrentlyActive = isActive
+        GalleryVideoPreviewCoordinator.shared.register(c); return v
     }
 
-    func updateUIView(_ uiView: PlayerView, context: Context) {
-        let coord = context.coordinator
-        if coord.playerView === uiView
-            && coord.cardID == id
-            && coord.targetURL == url
-            && coord.fallbackURL == fallbackURL
-            && coord.isCurrentlyActive == isActive {
-            return
-        }
-
-        let idChanged = !coord.cardID.isEmpty && coord.cardID != id
-        if idChanged {
-            coord.teardownPlayer()
-            coord.failedPrimaryURL = nil
-        }
-
-        let targetChanged = coord.targetURL != url
-        if targetChanged {
-            coord.failedPrimaryURL = nil
-        }
-
-        coord.playerView = uiView
-        coord.cardID = id
-        coord.targetURL = url
-        coord.fallbackURL = fallbackURL
-        coord.isCurrentlyActive = isActive
-
-        if !isActive {
-            coord.teardownPlayer()
-            GalleryVideoPreviewCoordinator.shared.register(coord)
-            return
-        }
-
-        GalleryVideoPreviewCoordinator.shared.register(coord)
+    func updateUIView(_ uiView: AVPlayerLayerView, context: Context) {
+        let c = context.coordinator
+        if c.playerView === uiView && c.cardID == id && c.targetURL == url && c.fallbackURL == fallbackURL && c.isCurrentlyActive == isActive { return }
+        if !c.cardID.isEmpty && c.cardID != id { c.teardownPlayer(); c.failedPrimaryURL = nil }
+        if c.targetURL != url { c.failedPrimaryURL = nil }
+        c.playerView = uiView; c.cardID = id; c.targetURL = url; c.fallbackURL = fallbackURL; c.isCurrentlyActive = isActive
+        if !isActive { c.teardownPlayer() }
+        GalleryVideoPreviewCoordinator.shared.register(c)
     }
 
-    static func dismantleUIView(_ uiView: PlayerView, coordinator: Coordinator) {
-        coordinator.isCurrentlyActive = false
-        GalleryVideoPreviewCoordinator.shared.unregister(coordinator)
+    static func dismantleUIView(_ uiView: AVPlayerLayerView, coordinator: Coordinator) {
+        coordinator.isCurrentlyActive = false; GalleryVideoPreviewCoordinator.shared.unregister(coordinator)
     }
 }
 
-/// Interactive detail-page video player with scrubbing, playback rate, fill toggle & automatic fallback
+/// Interactive detail-page video player — lives on Coordinator state (zero stale SwiftUI struct capture).
 struct InlineLoopVideoView: UIViewRepresentable {
-    let url: URL
-    var fallbackURL: URL? = nil
-    let muted: Bool
-    let isPlaying: Bool
-    var isCurrentPage: Bool = true
-    let playbackSpeed: Float
-    let fillMode: Bool
+    let url: URL; var fallbackURL: URL? = nil
+    let muted, isPlaying: Bool; var isCurrentPage = true
+    let playbackSpeed: Float; let fillMode: Bool
     @Binding var seekRequestSeconds: Double?
     var onTimeUpdate: ((Double, Double) -> Void)? = nil
 
+    @MainActor
     final class Coordinator {
-        var player: AVPlayer?
-        var currentURL: URL?
-        var boundTargetURL: URL?
-        var fallbackURL: URL?
-        var timeObserver: Any?
-        var readyForDisplayObs: NSKeyValueObservation?
-        var statusObs: NSKeyValueObservation?
-        var endObserver: NSObjectProtocol?
-        var desiredPlaying: Bool = true
-        var desiredRate: Float = 1.0
-        var lastMuted: Bool = true
-        var holdsUnmutedSession: Bool = false
+        private let slot = AVPlayerSlot()
+        var player: AVPlayer? { slot.player }
+        var currentURL, boundTargetURL, fallbackURL: URL?
+        var desiredPlaying = true, lastMuted = true, fillMode = false, holdsUnmutedSession = false
+        var desiredRate: Float = 1
         var onTimeUpdate: ((Double, Double) -> Void)?
-        weak var playerView: PlayerContainerView?
+        weak var playerView: AVPlayerLayerView?
+
+        func setUnmutedSession(_ active: Bool) {
+            if active && !holdsUnmutedSession { holdsUnmutedSession = true; WallPullAudioSessionCoordinator.shared.pushVideoUnmuted() }
+            else if !active && holdsUnmutedSession { holdsUnmutedSession = false; WallPullAudioSessionCoordinator.shared.popVideoUnmuted() }
+        }
+
+        func configure(url targetURL: URL, boundTarget: URL, fallback: URL?, in view: AVPlayerLayerView) {
+            teardown()
+            setUnmutedSession(!lastMuted)
+            let item = AVPlayerItem(asset: AVURLAsset(url: targetURL)), p = AVPlayer(playerItem: item)
+            p.isMuted = lastMuted; p.actionAtItemEnd = .none; p.automaticallyWaitsToMinimizeStalling = !targetURL.isFileURL
+            currentURL = targetURL; boundTargetURL = boundTarget; fallbackURL = fallback
+            slot.attach(item: item, player: p, to: view, gravity: fillMode ? .resizeAspectFill : .resizeAspect, fadeDuration: 0.18, onStatus: { [weak self, weak view] status, dur, _ in
+                guard let self else { return }
+                if status == .readyToPlay {
+                    if dur.isFinite && dur > 0 { self.onTimeUpdate?(0, dur) }
+                    if self.desiredPlaying { self.player?.playImmediately(atRate: self.desiredRate) }
+                    if view?.playerLayer?.isReadyForDisplay == true { UIView.animate(withDuration: 0.18) { view?.alpha = 1 } }
+                } else if status == .failed, let pv = view, let fb = self.fallbackURL, let bound = self.boundTargetURL, self.currentURL != fb {
+                    self.configure(url: fb, boundTarget: bound, fallback: nil, in: pv)
+                }
+            }, resolveLoop: { [weak self] in
+                guard let self, let lp = self.player, self.desiredPlaying else { return nil }; return (lp, self.desiredRate)
+            })
+            slot.addPeriodicTime(seconds: 0.12) { [weak self] cmTime in
+                guard let self, let curItem = self.player?.currentItem else { return }
+                let cur = CMTimeGetSeconds(cmTime), dur = CMTimeGetSeconds(curItem.duration)
+                if cur.isFinite { self.onTimeUpdate?(max(0, cur), dur.isFinite && dur > 0 ? dur : 0) }
+            }
+            slot.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil) { [weak self, weak p] _ in
+                Task { @MainActor [weak self, weak p] in
+                    guard let self, let p, self.player === p, self.desiredPlaying, p.rate == 0 else { return }
+                    p.playImmediately(atRate: self.desiredRate)
+                }
+            }
+            if desiredPlaying { p.playImmediately(atRate: desiredRate) }
+        }
+
+        func teardown() {
+            slot.teardown(view: playerView); setUnmutedSession(false)
+            currentURL = nil; boundTargetURL = nil; fallbackURL = nil
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> PlayerContainerView {
-        let view = PlayerContainerView()
-        view.backgroundColor = .clear
-        view.alpha = 0
-        context.coordinator.playerView = view
-        context.coordinator.onTimeUpdate = onTimeUpdate
-        context.coordinator.desiredPlaying = isPlaying
-        context.coordinator.desiredRate = playbackSpeed
-        context.coordinator.lastMuted = muted
-        if isCurrentPage {
-            configure(url: url, boundTarget: url, fallback: fallbackURL, view: view, coordinator: context.coordinator)
-        }
+    func makeUIView(context: Context) -> AVPlayerLayerView {
+        let view = AVPlayerLayerView(); view.backgroundColor = .clear; view.alpha = 0
+        let c = context.coordinator
+        c.playerView = view; c.onTimeUpdate = onTimeUpdate; c.desiredPlaying = isPlaying; c.desiredRate = playbackSpeed; c.lastMuted = muted; c.fillMode = fillMode
+        if isCurrentPage { c.configure(url: url, boundTarget: url, fallback: fallbackURL, in: view) }
         return view
     }
 
-    func updateUIView(_ uiView: PlayerContainerView, context: Context) {
-        let coord = context.coordinator
-        coord.playerView = uiView
-        coord.onTimeUpdate = onTimeUpdate
-        coord.desiredPlaying = isPlaying
-        coord.desiredRate = playbackSpeed
-        coord.fallbackURL = fallbackURL
-
-        if !isCurrentPage {
-            Self.teardown(coordinator: coord)
-            return
-        }
-
-        if coord.player == nil || coord.boundTargetURL != url {
-            configure(url: url, boundTarget: url, fallback: fallbackURL, view: uiView, coordinator: coord)
-        }
-
-        uiView.playerLayer.videoGravity = fillMode ? .resizeAspectFill : .resizeAspect
-        guard let p = coord.player else { return }
-
-        if coord.lastMuted != muted {
-            coord.lastMuted = muted
-            if !muted && !coord.holdsUnmutedSession {
-                coord.holdsUnmutedSession = true
-                WallPullAudioSessionCoordinator.shared.pushVideoUnmuted()
-            } else if muted && coord.holdsUnmutedSession {
-                coord.holdsUnmutedSession = false
-                WallPullAudioSessionCoordinator.shared.popVideoUnmuted()
-            }
-        }
+    func updateUIView(_ uiView: AVPlayerLayerView, context: Context) {
+        let c = context.coordinator
+        c.playerView = uiView; c.onTimeUpdate = onTimeUpdate; c.desiredPlaying = isPlaying; c.desiredRate = playbackSpeed; c.fillMode = fillMode; c.fallbackURL = fallbackURL
+        if !isCurrentPage { c.teardown(); return }
+        if c.lastMuted != muted { c.lastMuted = muted; c.setUnmutedSession(!muted) }
+        if c.player == nil || c.boundTargetURL != url { c.configure(url: url, boundTarget: url, fallback: fallbackURL, in: uiView) }
+        uiView.playerLayer?.videoGravity = fillMode ? .resizeAspectFill : .resizeAspect
+        guard let p = c.player else { return }
         p.isMuted = muted
-
         if let seekSec = seekRequestSeconds {
-            let cm = CMTime(seconds: max(0, seekSec), preferredTimescale: 600)
-            p.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
-            DispatchQueue.main.async {
-                seekRequestSeconds = nil
-            }
+            p.seek(to: CMTime(seconds: max(0, seekSec), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            DispatchQueue.main.async { seekRequestSeconds = nil }
         }
-
         if isPlaying {
-            if p.currentItem?.status == .readyToPlay && abs(p.rate - playbackSpeed) > 0.01 {
-                p.playImmediately(atRate: playbackSpeed)
-            }
-        } else if p.timeControlStatus != .paused {
-            p.pause()
-        }
-
-        if uiView.playerLayer.isReadyForDisplay && uiView.alpha < 1.0 {
-            uiView.alpha = 1.0
-        }
+            if p.currentItem?.status == .readyToPlay && abs(p.rate - playbackSpeed) > 0.01 { p.playImmediately(atRate: playbackSpeed) }
+        } else if p.timeControlStatus != .paused { p.pause() }
+        if uiView.playerLayer?.isReadyForDisplay == true && uiView.alpha < 1 { uiView.alpha = 1 }
     }
 
-    static func dismantleUIView(_ uiView: PlayerContainerView, coordinator: Coordinator) {
-        teardown(coordinator: coordinator)
-    }
-
-    private func configure(url targetURL: URL, boundTarget: URL, fallback: URL?, view: PlayerContainerView, coordinator: Coordinator) {
-        Self.teardown(coordinator: coordinator)
-
-        if !muted && !coordinator.holdsUnmutedSession {
-            coordinator.holdsUnmutedSession = true
-            WallPullAudioSessionCoordinator.shared.pushVideoUnmuted()
-        }
-
-        let asset = AVURLAsset(url: targetURL)
-        let item = AVPlayerItem(asset: asset)
-        let player = AVPlayer(playerItem: item)
-        player.isMuted = muted
-        player.actionAtItemEnd = .none
-        player.automaticallyWaitsToMinimizeStalling = !targetURL.isFileURL
-
-        coordinator.player = player
-        coordinator.currentURL = targetURL
-        coordinator.boundTargetURL = boundTarget
-        coordinator.fallbackURL = fallback
-        view.alpha = 0
-        view.playerLayer.player = player
-        view.playerLayer.videoGravity = fillMode ? .resizeAspectFill : .resizeAspect
-
-        coordinator.readyForDisplayObs = view.playerLayer.observe(\.isReadyForDisplay, options: [.new, .initial]) { [weak view] layer, _ in
-            if layer.isReadyForDisplay {
-                DispatchQueue.main.async {
-                    UIView.animate(withDuration: 0.18) {
-                        view?.alpha = 1.0
-                    }
-                }
-            }
-        }
-
-        coordinator.statusObs = item.observe(\.status, options: [.new, .initial]) { [weak view, weak coordinator] observed, _ in
-            guard let coordinator else { return }
-            if observed.status == .readyToPlay {
-                DispatchQueue.main.async {
-                    let dur = CMTimeGetSeconds(observed.duration)
-                    if dur.isFinite && dur > 0 {
-                        coordinator.onTimeUpdate?(0, dur)
-                    }
-                    if coordinator.desiredPlaying {
-                        coordinator.player?.playImmediately(atRate: coordinator.desiredRate)
-                    }
-                    if view?.playerLayer.isReadyForDisplay == true {
-                        UIView.animate(withDuration: 0.18) {
-                            view?.alpha = 1.0
-                        }
-                    }
-                }
-            } else if observed.status == .failed {
-                DispatchQueue.main.async {
-                    guard let pv = view,
-                          let fb = coordinator.fallbackURL,
-                          coordinator.currentURL != fb else { return }
-                    self.configure(url: fb, boundTarget: boundTarget, fallback: nil, view: pv, coordinator: coordinator)
-                }
-            }
-        }
-
-        coordinator.endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: item,
-            queue: .main
-        ) { [weak coordinator] _ in
-            guard let coordinator, let p = coordinator.player else { return }
-            p.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { finished in
-                DispatchQueue.main.async {
-                    guard finished, coordinator.player === p, coordinator.desiredPlaying else { return }
-                    p.playImmediately(atRate: coordinator.desiredRate)
-                }
-            }
-        }
-
-        coordinator.timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.12, preferredTimescale: 600),
-            queue: .main
-        ) { [weak coordinator] cmTime in
-            guard let coordinator, let curItem = coordinator.player?.currentItem else { return }
-            let cur = CMTimeGetSeconds(cmTime)
-            let dur = CMTimeGetSeconds(curItem.duration)
-            if cur.isFinite {
-                let dVal = dur.isFinite && dur > 0 ? dur : 0
-                coordinator.onTimeUpdate?(max(0, cur), dVal)
-            }
-        }
-
-        if isPlaying {
-            player.playImmediately(atRate: playbackSpeed)
-        }
-    }
-
-    private static func teardown(coordinator: Coordinator) {
-        coordinator.readyForDisplayObs?.invalidate()
-        coordinator.readyForDisplayObs = nil
-        coordinator.statusObs?.invalidate()
-        coordinator.statusObs = nil
-        if let endObs = coordinator.endObserver {
-            NotificationCenter.default.removeObserver(endObs)
-            coordinator.endObserver = nil
-        }
-        if let obs = coordinator.timeObserver, let p = coordinator.player {
-            p.removeTimeObserver(obs)
-        }
-        coordinator.timeObserver = nil
-        if coordinator.holdsUnmutedSession {
-            coordinator.holdsUnmutedSession = false
-            WallPullAudioSessionCoordinator.shared.popVideoUnmuted()
-        }
-        coordinator.player?.pause()
-        coordinator.player = nil
-        coordinator.currentURL = nil
-        coordinator.boundTargetURL = nil
-        coordinator.fallbackURL = nil
-        coordinator.playerView?.playerLayer.player = nil
-        coordinator.playerView?.alpha = 0
-    }
-
-    final class PlayerContainerView: UIView {
-        override static var layerClass: AnyClass { AVPlayerLayer.self }
-        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
-    }
+    static func dismantleUIView(_ uiView: AVPlayerLayerView, coordinator: Coordinator) { coordinator.teardown() }
 }
 
-struct ClampedBadgeTextField: UIViewRepresentable {
-    let placeholder: String
-    @Binding var text: String
+// MARK: - Unified Stable UIKit TextField & Photo Library Picker
+struct StableTextField: UIViewRepresentable {
+    let placeholder: String; @Binding var text: String
+    var fontSize: CGFloat = 14.5, weight: UIFont.Weight = .regular
+    var returnKeyType: UIReturnKeyType = .search, clearButtonMode: UITextField.ViewMode = .never
+    var transform: ((String) -> String)? = nil
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text)
-    }
-
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text, transform: transform) }
     func makeUIView(context: Context) -> UITextField {
         let tf = UITextField()
-        tf.placeholder = placeholder
-        tf.text = text
-        tf.font = UIFont.systemFont(ofSize: 15, weight: .medium)
-        tf.borderStyle = .none
-        tf.clearButtonMode = .whileEditing
-        tf.returnKeyType = .done
-        tf.autocorrectionType = .no
-        tf.autocapitalizationType = .none
-        tf.delegate = context.coordinator
+        tf.placeholder = placeholder; tf.text = text; tf.font = .systemFont(ofSize: fontSize, weight: weight)
+        tf.borderStyle = .none; tf.clearButtonMode = clearButtonMode; tf.returnKeyType = returnKeyType
+        tf.autocorrectionType = .no; tf.autocapitalizationType = .none; tf.delegate = context.coordinator
         tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tf.addTarget(context.coordinator, action: #selector(Coordinator.editingChanged(_:)), for: .editingChanged)
         return tf
     }
-
     func updateUIView(_ uiView: UITextField, context: Context) {
-        context.coordinator.text = $text
-        if text.isEmpty && !(uiView.text ?? "").isEmpty {
-            uiView.unmarkText()
-            uiView.text = ""
-        } else if uiView.markedTextRange == nil && uiView.text != text {
-            uiView.text = text
-        }
-        if uiView.placeholder != placeholder {
-            uiView.placeholder = placeholder
-        }
+        let c = context.coordinator
+        c.text = $text; c.transform = transform
+        let textChanged = c.lastObservedText != text
+        c.lastObservedText = text
+        if textChanged && text.isEmpty && !(uiView.text ?? "").isEmpty { uiView.unmarkText(); uiView.text = "" }
+        else if uiView.markedTextRange == nil && uiView.text != text { uiView.text = text }
+        if uiView.placeholder != placeholder { uiView.placeholder = placeholder }
     }
 
     final class Coordinator: NSObject, UITextFieldDelegate {
-        var text: Binding<String>
-
-        init(text: Binding<String>) {
-            self.text = text
+        var text: Binding<String>; var transform: ((String) -> String)?
+        var lastObservedText: String
+        init(text: Binding<String>, transform: ((String) -> String)?) {
+            self.text = text; self.transform = transform; self.lastObservedText = text.wrappedValue
         }
-
-        @objc func editingChanged(_ sender: UITextField) {
-            guard sender.markedTextRange == nil else { return }
-            let raw = sender.text ?? ""
-            let clamped = LocalVaultStore.clampDisconnectedBadgeText(raw)
-            if sender.text != clamped {
-                sender.text = clamped
-            }
-            if text.wrappedValue != clamped {
-                text.wrappedValue = clamped
-            }
+        private func sync(_ sender: UITextField) {
+            let next = transform?(sender.text ?? "") ?? (sender.text ?? "")
+            if sender.text != next { sender.text = next }
+            lastObservedText = next
+            if text.wrappedValue != next { text.wrappedValue = next }
         }
-
-        func textFieldDidEndEditing(_ textField: UITextField) {
-            let clamped = LocalVaultStore.clampDisconnectedBadgeText(textField.text ?? "")
-            if textField.text != clamped {
-                textField.text = clamped
-            }
-            if text.wrappedValue != clamped {
-                text.wrappedValue = clamped
-            }
-        }
-
-        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-            textField.resignFirstResponder()
-            return true
-        }
-    }
-}
-
-struct StableSearchTextField: UIViewRepresentable {
-    let placeholder: String
-    @Binding var text: String
-    var fontSize: CGFloat = 14.5
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text)
-    }
-
-    func makeUIView(context: Context) -> UITextField {
-        let tf = UITextField()
-        tf.placeholder = placeholder
-        tf.text = text
-        tf.font = UIFont.systemFont(ofSize: fontSize, weight: .regular)
-        tf.borderStyle = .none
-        tf.clearButtonMode = .never
-        tf.returnKeyType = .search
-        tf.autocorrectionType = .no
-        tf.autocapitalizationType = .none
-        tf.delegate = context.coordinator
-        tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        tf.addTarget(context.coordinator, action: #selector(Coordinator.editingChanged(_:)), for: .editingChanged)
-        return tf
-    }
-
-    func updateUIView(_ uiView: UITextField, context: Context) {
-        context.coordinator.text = $text
-        if text.isEmpty && !(uiView.text ?? "").isEmpty {
-            uiView.unmarkText()
-            uiView.text = ""
-        } else if uiView.markedTextRange == nil && uiView.text != text {
-            uiView.text = text
-        }
-        if uiView.placeholder != placeholder {
-            uiView.placeholder = placeholder
-        }
-    }
-
-    final class Coordinator: NSObject, UITextFieldDelegate {
-        var text: Binding<String>
-
-        init(text: Binding<String>) {
-            self.text = text
-        }
-
-        @objc func editingChanged(_ sender: UITextField) {
-            guard sender.markedTextRange == nil else { return }
-            let val = sender.text ?? ""
-            if text.wrappedValue != val {
-                text.wrappedValue = val
-            }
-        }
-
-        func textFieldDidEndEditing(_ textField: UITextField) {
-            let val = textField.text ?? ""
-            if text.wrappedValue != val {
-                text.wrappedValue = val
-            }
-        }
-
-        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-            textField.resignFirstResponder()
-            return true
-        }
-    }
-}
-
-struct LANThumbView: UIViewRepresentable {
-    let cacheKey: String
-    let request: URLRequest?
-    let session: URLSession
-    let isVideo: Bool
-    var onUnauthorized: (() -> Void)? = nil
-
-    final class Coordinator {
-        var currentKey: String = ""
-        var failedKey: String = ""
-        var loadTask: Task<Void, Never>? = nil
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeUIView(context: Context) -> ZeroIntrinsicImageContainerView {
-        let view = ZeroIntrinsicImageContainerView()
-        view.backgroundColor = .secondarySystemBackground
-        apply(view: view, coordinator: context.coordinator)
-        return view
-    }
-
-    func updateUIView(_ uiView: ZeroIntrinsicImageContainerView, context: Context) {
-        apply(view: uiView, coordinator: context.coordinator)
-    }
-
-    static func dismantleUIView(_ uiView: ZeroIntrinsicImageContainerView, coordinator: Coordinator) {
-        coordinator.loadTask?.cancel()
-        coordinator.loadTask = nil
-        coordinator.currentKey = ""
-        coordinator.failedKey = ""
-    }
-
-    private func apply(view: ZeroIntrinsicImageContainerView, coordinator: Coordinator) {
-        if coordinator.currentKey == cacheKey && (view.imageView.image != nil || coordinator.failedKey == cacheKey) {
-            return
-        }
-        coordinator.loadTask?.cancel()
-        coordinator.loadTask = nil
-        coordinator.currentKey = cacheKey
-        coordinator.failedKey = ""
-
-        if let cached = PCThumbnailCache.shared.image(forKey: cacheKey) {
-            view.setLoadedImage(cached)
-            return
-        }
-
-        let sym = isVideo ? "film" : "photo"
-        view.showPlaceholder(symbol: sym)
-        guard let request else {
-            coordinator.failedKey = cacheKey
-            return
-        }
-
-        let key = cacheKey
-        let sess = session
-        let on401 = onUnauthorized
-        coordinator.loadTask = Task(priority: .userInitiated) {
-            let res = await PCThumbnailCache.shared.loadOrFetch(cacheKey: key, request: request, session: sess)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                if res.unauthorized {
-                    on401?()
-                }
-                guard coordinator.currentKey == key else { return }
-                if let img = res.image {
-                    view.setLoadedImage(img)
-                } else {
-                    coordinator.failedKey = key
-                }
-            }
-        }
+        @objc func editingChanged(_ sender: UITextField) { if sender.markedTextRange == nil { sync(sender) } }
+        func textFieldDidEndEditing(_ textField: UITextField) { sync(textField) }
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool { textField.resignFirstResponder(); return true }
     }
 }
 
 struct PhotoLibraryPicker: UIViewControllerRepresentable {
     var onPickedURLs: ([URL], [String]) -> Void
-
     func makeCoordinator() -> Coordinator { Coordinator(onPickedURLs: onPickedURLs) }
-
     func makeUIViewController(context: Context) -> PHPickerViewController {
-        var config = PHPickerConfiguration(photoLibrary: .shared())
-        config.selectionLimit = 0
-        config.filter = .any(of: [.images, .videos])
-        let vc = PHPickerViewController(configuration: config)
-        vc.delegate = context.coordinator
-        return vc
+        var cfg = PHPickerConfiguration(photoLibrary: .shared()); cfg.selectionLimit = 0; cfg.filter = .any(of: [.images, .videos])
+        let vc = PHPickerViewController(configuration: cfg); vc.delegate = context.coordinator; return vc
     }
-
     func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
 
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
         let onPickedURLs: ([URL], [String]) -> Void
-
-        init(onPickedURLs: @escaping ([URL], [String]) -> Void) {
-            self.onPickedURLs = onPickedURLs
-        }
-
+        init(onPickedURLs: @escaping ([URL], [String]) -> Void) { self.onPickedURLs = onPickedURLs }
         func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-            picker.dismiss(animated: true)
-            guard !results.isEmpty else { return }
-            let group = DispatchGroup()
-            var urls: [URL] = []
-            var names: [String] = []
-            let lock = NSLock()
-
+            picker.dismiss(animated: true); guard !results.isEmpty else { return }
+            let group = DispatchGroup(), lock = NSLock(); var urls: [URL] = [], names: [String] = []
             for res in results {
-                let provider = res.itemProvider
-                let typeID: String?
-                if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
-                    typeID = UTType.movie.identifier
-                } else if provider.hasItemConformingToTypeIdentifier(UTType.png.identifier) {
-                    typeID = UTType.png.identifier
-                } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                    typeID = UTType.image.identifier
-                } else {
-                    typeID = nil
-                }
-                guard let uti = typeID else { continue }
+                let p = res.itemProvider
+                guard let uti = [UTType.movie.identifier, UTType.png.identifier, UTType.image.identifier].first(where: { p.hasItemConformingToTypeIdentifier($0) }) else { continue }
                 group.enter()
-                provider.loadFileRepresentation(forTypeIdentifier: uti) { url, _ in
+                p.loadFileRepresentation(forTypeIdentifier: uti) { url, _ in
                     defer { group.leave() }
                     guard let url else { return }
                     let ext = url.pathExtension.isEmpty ? "png" : url.pathExtension
-                    let dst = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("wp_pick_\(UUID().uuidString).\(ext)")
-                    if (try? FileManager.default.copyItem(at: url, to: dst)) != nil {
-                        let resolvedName: String
-                        if let suggested = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines),
-                           !suggested.isEmpty {
-                            let lowerExt = ".\(ext.lowercased())"
-                            resolvedName = suggested.lowercased().hasSuffix(lowerExt) ? suggested : "\(suggested).\(ext)"
-                        } else {
-                            resolvedName = url.lastPathComponent
-                        }
-                        lock.lock()
-                        urls.append(dst)
-                        names.append(resolvedName)
-                        lock.unlock()
-                    }
+                    let dst = FileManager.default.temporaryDirectory.appendingPathComponent("wp_pick_\(UUID().uuidString).\(ext)")
+                    guard (try? FileManager.default.copyItem(at: url, to: dst)) != nil else { return }
+                    let suggested = p.suggestedName?.trimmed ?? ""
+                    let name = suggested.isEmpty ? url.lastPathComponent : (suggested.lowercased().hasSuffix(".\(ext.lowercased())") ? suggested : "\(suggested).\(ext)")
+                    lock.locked { urls.append(dst); names.append(name) }
                 }
             }
-            group.notify(queue: .main) {
-                self.onPickedURLs(urls, names)
-            }
+            group.notify(queue: .main) { self.onPickedURLs(urls, names) }
         }
     }
 }

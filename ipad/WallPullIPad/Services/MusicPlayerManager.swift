@@ -1,41 +1,22 @@
 import AVFoundation
 import Combine
 import Foundation
-import ImageIO
 import MediaPlayer
 import SwiftUI
 import UIKit
 
+/// Serializes AVAudioSession transitions off-main without blocking UI taps on CoreAudio XPC.
 final class WallPullAudioSessionCoordinator: @unchecked Sendable {
     static let shared = WallPullAudioSessionCoordinator()
     private let queue = DispatchQueue(label: "com.wallpull.ipad.audiosession", qos: .userInitiated)
-    private var radioActive = false
-    private var videoUnmutedCount = 0
+    private var radioActive = false, videoUnmutedCount = 0
 
     private init() {}
+    func setRadioActive(_ active: Bool) { queue.async { self.radioActive = active; self.applyLocked() } }
+    func pushVideoUnmuted() { queue.async { self.videoUnmutedCount += 1; self.applyLocked() } }
+    func popVideoUnmuted() { queue.async { self.videoUnmutedCount = max(0, self.videoUnmutedCount - 1); self.applyLocked() } }
 
-    func setRadioActive(_ active: Bool) {
-        queue.async {
-            self.radioActive = active
-            self.applyStateLocked()
-        }
-    }
-
-    func pushVideoUnmuted() {
-        queue.async {
-            self.videoUnmutedCount += 1
-            self.applyStateLocked()
-        }
-    }
-
-    func popVideoUnmuted() {
-        queue.async {
-            self.videoUnmutedCount = max(0, self.videoUnmutedCount - 1)
-            self.applyStateLocked()
-        }
-    }
-
-    private func applyStateLocked() {
+    private func applyLocked() {
         let session = AVAudioSession.sharedInstance()
         if radioActive || videoUnmutedCount > 0 {
             try? session.setCategory(.playback, mode: .default, options: [])
@@ -57,481 +38,233 @@ final class MusicPlaybackClock: ObservableObject {
 final class MusicPlayerManager: ObservableObject {
     static let idlePlaceholder = MusicPlayerManager()
 
-    @Published var activeItem: VaultItem? = nil
-    @Published var activeTrack: VaultAudioTrack? = nil
-    @Published var activeTrackIndex: Int = 0
-    @Published var isPlaying: Bool = false
-    let clock = MusicPlaybackClock()
-    var currentTime: Double {
-        get { clock.currentTime }
-        set { clock.currentTime = newValue }
-    }
-    var duration: Double {
-        get { clock.duration }
-        set { clock.duration = newValue }
-    }
-    @Published var isLoopingSingle: Bool = UserDefaults.standard.bool(forKey: "wp_music_loop_single") {
-        didSet {
-            UserDefaults.standard.set(isLoopingSingle, forKey: "wp_music_loop_single")
-        }
+    @Published var activeItem: VaultItem?
+    @Published var activeTrack: VaultAudioTrack?
+    @Published var activeTrackIndex = 0
+    @Published var isPlaying = false
+    @Published var isLoopingSingle = UserDefaults.standard.bool(forKey: "wp_music_loop_single") {
+        didSet { UserDefaults.standard.set(isLoopingSingle, forKey: "wp_music_loop_single") }
     }
 
-    private var player: AVPlayer? = nil
-    private var timeObserver: Any? = nil
-    private var timeControlObs: NSKeyValueObservation? = nil
-    private var itemStatusObs: NSKeyValueObservation? = nil
-    private var endObserver: NSObjectProtocol? = nil
-    private var interruptionObserver: NSObjectProtocol? = nil
-    private var routeChangeObserver: NSObjectProtocol? = nil
-    private var artworkTask: Task<Void, Never>? = nil
-    private var cachedArtworkItemID: String? = nil
-    private var cachedArtwork: MPMediaItemArtwork? = nil
-    private var remoteCommandsConfigured: Bool = false
+    let clock = MusicPlaybackClock()
+    var currentTime: Double { get { clock.currentTime } set { clock.currentTime = newValue } }
+    var duration: Double { get { clock.duration } set { clock.duration = newValue } }
+
+    private var player: AVPlayer?
+    private var timeObserver: Any?
+    private var timeControlObs, itemStatusObs: NSKeyValueObservation?
+    private var endObserver, interruptionObserver, routeChangeObserver: NSObjectProtocol?
+    private var remoteTargets: [(MPRemoteCommand, Any)] = []
+    private var artworkTask: Task<Void, Never>?
+    private var cachedArtworkItemID: String?
+    private var cachedArtwork: MPMediaItemArtwork?
+    private var remoteCommandsConfigured = false
     private var queueItems: [VaultItem] = []
-    private weak var vaultRef: LocalVaultStore? = nil
+    private weak var vaultRef: LocalVaultStore?
 
     deinit {
-        artworkTask?.cancel()
-        itemStatusObs?.invalidate()
-        timeControlObs?.invalidate()
-        if let obs = timeObserver, let p = player {
-            p.removeTimeObserver(obs)
-        }
-        if let endObserver {
-            NotificationCenter.default.removeObserver(endObserver)
-        }
-        if let interruptionObserver {
-            NotificationCenter.default.removeObserver(interruptionObserver)
-        }
-        if let routeChangeObserver {
-            NotificationCenter.default.removeObserver(routeChangeObserver)
-        }
+        artworkTask?.cancel(); itemStatusObs?.invalidate(); timeControlObs?.invalidate()
+        if let obs = timeObserver, let p = player { p.removeTimeObserver(obs) }
+        [endObserver, interruptionObserver, routeChangeObserver].compactMap { $0 }.forEach(NotificationCenter.default.removeObserver)
+        for (cmd, token) in remoteTargets { cmd.removeTarget(token) }
     }
 
     func resolvedPlayableTracks(for item: VaultItem, vault: LocalVaultStore) -> [(track: VaultAudioTrack, url: URL)] {
+        let fm = FileManager.default
         if let tracks = item.audioTracks, !tracks.isEmpty {
-            let valid: [(VaultAudioTrack, URL)] = tracks.compactMap { track in
-                let url = vault.audioURL(for: track)
-                return FileManager.default.fileExists(atPath: url.path) ? (track, url) : nil
+            let valid = tracks.compactMap { t -> (VaultAudioTrack, URL)? in
+                let u = vault.audioURL(for: t); return fm.fileExists(atPath: u.path) ? (t, u) : nil
             }
-            if !valid.isEmpty {
-                return valid
-            }
+            if !valid.isEmpty { return valid }
         }
         if item.mediaType == .video && item.hasMusic {
             let videoURL = vault.mediaURL(for: item)
-            if FileManager.default.fileExists(atPath: videoURL.path) {
-                let embeddedTrack = VaultAudioTrack(
-                    id: "vbgm-\(item.id)",
-                    title: item.title,
-                    fileName: item.fileName,
-                    durationSeconds: item.durationSeconds
-                )
-                return [(embeddedTrack, videoURL)]
+            if fm.fileExists(atPath: videoURL.path) {
+                return [(VaultAudioTrack(id: "vbgm-\(item.id)", title: item.title, fileName: item.fileName, durationSeconds: item.durationSeconds), videoURL)]
             }
         }
         return []
     }
 
-    private func activatePlaybackAudioSession() {
-        WallPullAudioSessionCoordinator.shared.setRadioActive(true)
-    }
-
-    func play(
-        item: VaultItem,
-        trackIndex: Int = 0,
-        pool: [VaultItem],
-        vault: LocalVaultStore,
-        forceRestart: Bool = false
-    ) {
+    func play(item: VaultItem, trackIndex: Int = 0, pool: [VaultItem], vault: LocalVaultStore, forceRestart: Bool = false) {
         let playable = resolvedPlayableTracks(for: item, vault: vault)
-        guard !playable.isEmpty else {
-            vault.showToast("此壁纸暂未包含可播放的背景音乐", isError: true)
-            return
+        guard !playable.isEmpty else { vault.showToast("此壁纸暂未包含可播放的背景音乐", isError: true); return }
+        let safeIdx = max(0, min(trackIndex, playable.count - 1)), chosen = playable[safeIdx]
+        vaultRef = vault; queueItems = pool.filter(\.hasMusic); if queueItems.isEmpty { queueItems = [item] }
+        if activeItem?.id == item.id && activeTrack?.id == chosen.track.id, player != nil {
+            if forceRestart { restartCurrentAtZero() } else { togglePlayPause() }; return
         }
-        let safeIdx = max(0, min(trackIndex, playable.count - 1))
-        let chosen = playable[safeIdx]
-
-        vaultRef = vault
-        queueItems = pool.filter { $0.hasMusic }
-        if queueItems.isEmpty {
-            queueItems = [item]
-        }
-
-        if activeItem?.id == item.id && activeTrack?.id == chosen.track.id, let player {
-            if forceRestart {
-                currentTime = 0
-                player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
-                    Task { @MainActor [weak self, weak player] in
-                        guard let self, finished, self.player === player else { return }
-                        self.isPlaying = true
-                        self.activatePlaybackAudioSession()
-                        player?.play()
-                        self.publishNowPlayingInfo()
-                    }
-                }
-            } else {
-                togglePlayPause()
-            }
-            return
-        }
-
         startPlayingURL(chosen.url, item: item, track: chosen.track, index: safeIdx)
     }
 
     func playAllAvailable(from items: [VaultItem], vault: LocalVaultStore) {
-        let withMusic = items.filter { $0.hasMusic }
-        guard let firstItem = withMusic.first(where: { !resolvedPlayableTracks(for: $0, vault: vault).isEmpty }) else {
-            vault.showToast("当前列表暂无带配乐的壁纸", isError: true)
-            return
+        let withMusic = items.filter(\.hasMusic)
+        guard let first = withMusic.first(where: { !resolvedPlayableTracks(for: $0, vault: vault).isEmpty }) else {
+            vault.showToast("当前列表暂无带配乐的壁纸", isError: true); return
         }
-        play(item: firstItem, trackIndex: 0, pool: withMusic, vault: vault)
+        play(item: first, trackIndex: 0, pool: withMusic, vault: vault)
+    }
+
+    private func restartCurrentAtZero() {
+        guard let p = player else { return }
+        currentTime = 0
+        p.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak p] finished in
+            Task { @MainActor [weak self, weak p] in
+                guard let self, finished, let p, self.player === p else { return }
+                self.applyPlayState(true)
+            }
+        }
+    }
+
+    private func applyPlayState(_ playing: Bool) {
+        guard let p = player else { return }
+        if playing { isPlaying = true; WallPullAudioSessionCoordinator.shared.setRadioActive(true); p.play() }
+        else { p.pause(); isPlaying = false; WallPullAudioSessionCoordinator.shared.setRadioActive(false) }
+        publishNowPlayingInfo()
     }
 
     private func startPlayingURL(_ url: URL, item: VaultItem, track: VaultAudioTrack, index: Int) {
-        cleanupPlayerObservers()
-        ensureRemoteCommandsConfigured()
+        cleanupPlayerObservers(); ensureRemoteCommandsConfigured()
+        activeItem = item; activeTrack = track; activeTrackIndex = index
+        currentTime = 0; duration = track.durationSeconds ?? 0; isPlaying = true
+        WallPullAudioSessionCoordinator.shared.setRadioActive(true)
 
-        activeItem = item
-        activeTrack = track
-        activeTrackIndex = index
-        currentTime = 0
-        duration = track.durationSeconds ?? 0
-        isPlaying = true
-
-        activatePlaybackAudioSession()
-
-        let playerItem = AVPlayerItem(url: url)
+        let playerItem = AVPlayerItem(url: url), p = AVPlayer(playerItem: playerItem)
         itemStatusObs = playerItem.observe(\.status, options: [.new, .initial]) { observed, _ in
             guard observed.status == .readyToPlay else { return }
-            Task { @MainActor in
-                for itemTrack in observed.tracks {
-                    if itemTrack.assetTrack?.mediaType == .video {
-                        itemTrack.isEnabled = false
-                    }
-                }
-            }
+            Task { @MainActor [weak observed] in observed?.tracks.filter { $0.assetTrack?.mediaType == .video }.forEach { $0.isEnabled = false } }
         }
-        let p = AVPlayer(playerItem: playerItem)
         player = p
-
-        timeObserver = p.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
-            queue: .main
-        ) { [weak self] cmTime in
-            Task { @MainActor [weak self] in
+        timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] cmTime in
+            MainActor.assumeIsolated {
                 guard let self else { return }
-                let sec = CMTimeGetSeconds(cmTime)
-                if sec.isFinite {
-                    self.currentTime = max(0, sec)
-                }
+                let sec = CMTimeGetSeconds(cmTime); if sec.isFinite { self.currentTime = max(0, sec) }
                 if let durCM = self.player?.currentItem?.duration {
                     let durSec = CMTimeGetSeconds(durCM)
-                    if durSec.isFinite && durSec > 0 && abs(self.duration - durSec) > 0.2 {
-                        self.duration = durSec
-                        self.publishNowPlayingInfo()
-                    }
+                    if durSec.isFinite && durSec > 0 && abs(self.duration - durSec) > 0.2 { self.duration = durSec; self.publishNowPlayingInfo() }
                 }
             }
         }
-
-        endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: playerItem,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleTrackFinished()
-            }
+        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: playerItem, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleTrackFinished() }
         }
-
         p.play()
         timeControlObs = p.observe(\.timeControlStatus, options: [.new]) { [weak self] observed, _ in
-            let rateIsPlaying = observed.timeControlStatus == .playing || observed.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            let active = observed.timeControlStatus == .playing || observed.timeControlStatus == .waitingToPlayAtSpecifiedRate
             Task { @MainActor [weak self] in
-                guard let self, self.player === observed else { return }
-                if self.isPlaying != rateIsPlaying {
-                    self.isPlaying = rateIsPlaying
-                    self.publishNowPlayingInfo()
-                }
+                guard let self, self.player === observed, self.isPlaying != active else { return }
+                self.isPlaying = active; self.publishNowPlayingInfo()
             }
         }
         publishNowPlayingInfo()
     }
 
     func toggleLoopMode() {
-        isLoopingSingle.toggle()
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        isLoopingSingle.toggle(); Haptics.impact(.light)
         vaultRef?.showToast(isLoopingSingle ? "配乐电台：单曲循环" : "配乐电台：列表循环")
     }
-
-    func pausePlayback() {
-        guard isPlaying, let player else { return }
-        player.pause()
-        isPlaying = false
-        WallPullAudioSessionCoordinator.shared.setRadioActive(false)
-        publishNowPlayingInfo()
-    }
-
-    func togglePlayPause() {
-        guard let player else { return }
-        if isPlaying {
-            player.pause()
-            isPlaying = false
-            WallPullAudioSessionCoordinator.shared.setRadioActive(false)
-        } else {
-            isPlaying = true
-            activatePlaybackAudioSession()
-            player.play()
-        }
-        publishNowPlayingInfo()
-    }
+    func pausePlayback() { if isPlaying { applyPlayState(false) } }
+    func togglePlayPause() { applyPlayState(!isPlaying) }
 
     func seek(to seconds: Double) {
         guard let player else { return }
         let clamped = max(0, min(seconds, duration > 0 ? duration : seconds))
-        currentTime = clamped
-        player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600))
-        publishNowPlayingInfo()
+        currentTime = clamped; player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600)); publishNowPlayingInfo()
     }
 
-    func nextTrack() {
+    func nextTrack() { stepQueue(forward: true) }
+    func prevTrack() { if currentTime > 4 { seek(to: 0) } else { stepQueue(forward: false) } }
+
+    private func stepQueue(forward: Bool) {
         guard let vault = vaultRef, let curItem = activeItem else { return }
-        let playable = resolvedPlayableTracks(for: curItem, vault: vault)
-        if activeTrackIndex + 1 < playable.count {
-            play(item: curItem, trackIndex: activeTrackIndex + 1, pool: queueItems, vault: vault, forceRestart: true)
-            return
-        }
+        let playable = resolvedPlayableTracks(for: curItem, vault: vault), candidate = forward ? activeTrackIndex + 1 : activeTrackIndex - 1
+        if playable.indices.contains(candidate) { play(item: curItem, trackIndex: candidate, pool: queueItems, vault: vault, forceRestart: true); return }
         guard !queueItems.isEmpty else { return }
-        let startIdx = queueItems.firstIndex(where: { $0.id == curItem.id }) ?? -1
+        let startIdx = queueItems.firstIndex(where: { $0.id == curItem.id }) ?? (forward ? -1 : 0)
         for offset in 1...queueItems.count {
-            let nextIdx = (startIdx + offset + queueItems.count) % queueItems.count
-            let nextItem = queueItems[nextIdx]
+            let nextItem = queueItems[(startIdx + (forward ? offset : queueItems.count * 2 - offset)) % queueItems.count]
             let nextPlayable = resolvedPlayableTracks(for: nextItem, vault: vault)
             if !nextPlayable.isEmpty {
-                play(item: nextItem, trackIndex: 0, pool: queueItems, vault: vault, forceRestart: true)
-                return
-            }
-        }
-    }
-
-    func prevTrack() {
-        guard let vault = vaultRef, let curItem = activeItem else { return }
-        if currentTime > 4.0 {
-            seek(to: 0)
-            return
-        }
-        let playable = resolvedPlayableTracks(for: curItem, vault: vault)
-        if activeTrackIndex > 0 && activeTrackIndex - 1 < playable.count {
-            play(item: curItem, trackIndex: activeTrackIndex - 1, pool: queueItems, vault: vault, forceRestart: true)
-            return
-        }
-        guard !queueItems.isEmpty else { return }
-        let startIdx = queueItems.firstIndex(where: { $0.id == curItem.id }) ?? 0
-        for offset in 1...queueItems.count {
-            let prevIdx = (startIdx - offset + queueItems.count * 2) % queueItems.count
-            let prevItem = queueItems[prevIdx]
-            let prevPlayable = resolvedPlayableTracks(for: prevItem, vault: vault)
-            if !prevPlayable.isEmpty {
-                play(item: prevItem, trackIndex: max(0, prevPlayable.count - 1), pool: queueItems, vault: vault, forceRestart: true)
-                return
+                play(item: nextItem, trackIndex: forward ? 0 : max(0, nextPlayable.count - 1), pool: queueItems, vault: vault, forceRestart: true); return
             }
         }
     }
 
     func stop() {
-        let oldPlayer = player
-        cleanupPlayerObservers()
-        artworkTask?.cancel()
-        artworkTask = nil
-        cachedArtwork = nil
-        cachedArtworkItemID = nil
-        player = nil
-
-        // Update observable UI state immediately before touching AVAudioSession IPC
-        isPlaying = false
-        currentTime = 0
-        duration = 0
-        activeTrack = nil
-        activeItem = nil
-
-        oldPlayer?.pause()
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        let oldPlayer = player; cleanupPlayerObservers()
+        artworkTask?.cancel(); artworkTask = nil; cachedArtwork = nil; cachedArtworkItemID = nil
+        player = nil; isPlaying = false; currentTime = 0; duration = 0; activeTrack = nil; activeItem = nil
+        oldPlayer?.pause(); MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         WallPullAudioSessionCoordinator.shared.setRadioActive(false)
     }
 
     func handleDeletedItems(_ deletedIDs: Set<String>) {
         guard !deletedIDs.isEmpty else { return }
         queueItems.removeAll { deletedIDs.contains($0.id) }
-        if let cur = activeItem, deletedIDs.contains(cur.id) {
-            stop()
-        }
+        if let cur = activeItem, deletedIDs.contains(cur.id) { stop() }
     }
 
-    private func handleTrackFinished() {
-        if isLoopingSingle {
-            guard let player else { return }
-            currentTime = 0
-            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
-                Task { @MainActor [weak self, weak player] in
-                    guard let self, finished, let player, self.player === player else { return }
-                    player.play()
-                    self.isPlaying = true
-                    self.publishNowPlayingInfo()
-                }
-            }
-        } else {
-            nextTrack()
-        }
-    }
+    private func handleTrackFinished() { if isLoopingSingle && player != nil { restartCurrentAtZero() } else { nextTrack() } }
 
     private func ensureRemoteCommandsConfigured() {
         guard !remoteCommandsConfigured else { return }
         remoteCommandsConfigured = true
-
         let center = MPRemoteCommandCenter.shared()
-        center.playCommand.isEnabled = true
-        center.pauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.isEnabled = true
-        center.nextTrackCommand.isEnabled = true
-        center.previousTrackCommand.isEnabled = true
-        center.changePlaybackPositionCommand.isEnabled = true
+        func bind(_ cmd: MPRemoteCommand, _ action: @escaping @MainActor (MusicPlayerManager, MPRemoteCommandEvent) -> Void) {
+            cmd.isEnabled = true
+            remoteTargets.append((cmd, cmd.addTarget { [weak self] event in
+                Task { @MainActor [weak self] in guard let self else { return }; action(self, event) }; return .success
+            }))
+        }
+        bind(center.changePlaybackPositionCommand) { mgr, e in if let pos = e as? MPChangePlaybackPositionCommandEvent { mgr.seek(to: pos.positionTime) } }
+        bind(center.playCommand) { mgr, _ in if !mgr.isPlaying { mgr.togglePlayPause() } }
+        bind(center.pauseCommand) { mgr, _ in if mgr.isPlaying { mgr.togglePlayPause() } }
+        bind(center.togglePlayPauseCommand) { mgr, _ in mgr.togglePlayPause() }
+        bind(center.nextTrackCommand) { mgr, _ in mgr.nextTrack() }
+        bind(center.previousTrackCommand) { mgr, _ in mgr.prevTrack() }
 
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
-            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
-                return .commandFailed
-            }
-            Task { @MainActor [weak self] in
-                self?.seek(to: posEvent.positionTime)
-            }
-            return .success
-        }
-
-        center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if !self.isPlaying { self.togglePlayPause() }
-            }
-            return .success
-        }
-        center.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.isPlaying { self.togglePlayPause() }
-            }
-            return .success
-        }
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.togglePlayPause()
-            }
-            return .success
-        }
-        center.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.nextTrack()
-            }
-            return .success
-        }
-        center.previousTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.prevTrack()
-            }
-            return .success
-        }
-
-        interruptionObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.interruptionNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
+        let nc = NotificationCenter.default
+        interruptionObserver = nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             let optRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if typeRaw == AVAudioSession.InterruptionType.began.rawValue {
-                    self.isPlaying = false
-                    WallPullAudioSessionCoordinator.shared.setRadioActive(false)
-                    self.publishNowPlayingInfo()
-                } else if typeRaw == AVAudioSession.InterruptionType.ended.rawValue {
-                    let opts = AVAudioSession.InterruptionOptions(rawValue: optRaw)
-                    if opts.contains(.shouldResume), let p = self.player {
-                        self.activatePlaybackAudioSession()
-                        p.play()
-                        self.isPlaying = true
-                        self.publishNowPlayingInfo()
-                    }
+                    self.isPlaying = false; WallPullAudioSessionCoordinator.shared.setRadioActive(false); self.publishNowPlayingInfo()
+                } else if typeRaw == AVAudioSession.InterruptionType.ended.rawValue, AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume) {
+                    self.applyPlayState(true)
                 }
             }
         }
-
-        routeChangeObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.routeChangeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
+        routeChangeObserver = nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
             let reasonRaw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                if reasonRaw == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue,
-                   self.isPlaying {
-                    self.player?.pause()
-                    self.isPlaying = false
-                    WallPullAudioSessionCoordinator.shared.setRadioActive(false)
-                    self.publishNowPlayingInfo()
-                }
+                if let self, reasonRaw == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue, self.isPlaying { self.applyPlayState(false) }
             }
         }
     }
 
     private func publishNowPlayingInfo() {
-        guard let track = activeTrack, let item = activeItem else {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-            return
-        }
+        guard let track = activeTrack, let item = activeItem else { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil; return }
         var info: [String: Any] = [
-            MPMediaItemPropertyTitle: track.title,
-            MPMediaItemPropertyArtist: item.title,
-            MPMediaItemPropertyAlbumTitle: "WallPull 配乐电台",
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPMediaItemPropertyTitle: track.title, MPMediaItemPropertyArtist: item.title, MPMediaItemPropertyAlbumTitle: "WallPull 配乐电台",
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime, MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
-        if duration > 0 {
-            info[MPMediaItemPropertyPlaybackDuration] = duration
-        }
+        if duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = duration }
         if cachedArtworkItemID == item.id, let art = cachedArtwork {
             info[MPMediaItemPropertyArtwork] = art
         } else if let vault = vaultRef, let thumbURL = vault.thumbURL(for: item) {
-            let key = RetinaThumbnailCache.cacheKey(url: thumbURL, revision: vault.thumbRevision, maxPixelSize: 720)
-            if let img = RetinaThumbnailCache.shared.image(forKey: key) {
+            if let img = RetinaThumbnailCache.shared.image(forKey: RetinaThumbnailCache.cacheKey(url: thumbURL, revision: vault.thumbRevision, maxPixelSize: 720)) {
                 let art = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
-                cachedArtworkItemID = item.id
-                cachedArtwork = art
-                info[MPMediaItemPropertyArtwork] = art
+                cachedArtworkItemID = item.id; cachedArtwork = art; info[MPMediaItemPropertyArtwork] = art
             } else if cachedArtworkItemID != item.id {
-                cachedArtworkItemID = item.id
-                cachedArtwork = nil
-                artworkTask?.cancel()
-                let itemID = item.id
+                cachedArtworkItemID = item.id; cachedArtwork = nil; artworkTask?.cancel(); let itemID = item.id
                 artworkTask = Task.detached(priority: .utility) { [weak self] in
-                    let opts: [CFString: Any] = [
-                        kCGImageSourceThumbnailMaxPixelSize: 512,
-                        kCGImageSourceCreateThumbnailFromImageAlways: true,
-                        kCGImageSourceCreateThumbnailWithTransform: true,
-                    ]
-                    let decoded: UIImage?
-                    if let src = CGImageSourceCreateWithURL(thumbURL as CFURL, nil),
-                       let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-                        decoded = UIImage(cgImage: cg)
-                    } else {
-                        decoded = UIImage(contentsOfFile: thumbURL.path)
-                    }
-                    guard !Task.isCancelled, let img = decoded else { return }
+                    guard let img = ImagePipeline.downsample(url: thumbURL, maxPixelSize: 512), !Task.isCancelled else { return }
                     let art = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
                     await MainActor.run { [weak self] in
                         guard let self, self.activeItem?.id == itemID else { return }
-                        self.cachedArtwork = art
-                        self.publishNowPlayingInfo()
+                        self.cachedArtwork = art; self.publishNowPlayingInfo()
                     }
                 }
             }
@@ -540,17 +273,8 @@ final class MusicPlayerManager: ObservableObject {
     }
 
     private func cleanupPlayerObservers() {
-        itemStatusObs?.invalidate()
-        itemStatusObs = nil
-        timeControlObs?.invalidate()
-        timeControlObs = nil
-        if let obs = timeObserver, let p = player {
-            p.removeTimeObserver(obs)
-        }
-        timeObserver = nil
-        if let endObserver {
-            NotificationCenter.default.removeObserver(endObserver)
-        }
-        endObserver = nil
+        itemStatusObs?.invalidate(); itemStatusObs = nil; timeControlObs?.invalidate(); timeControlObs = nil
+        if let obs = timeObserver, let p = player { p.removeTimeObserver(obs) }; timeObserver = nil
+        if let obs = endObserver { NotificationCenter.default.removeObserver(obs) }; endObserver = nil
     }
 }

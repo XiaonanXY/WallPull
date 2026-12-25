@@ -412,11 +412,22 @@ impl LocalSendHub {
         let mut by_id = HashMap::with_capacity(items.len());
         let has_ffmpeg = crate::media::find_executable("ffmpeg.exe").is_some();
         for w in items {
-            let resolved = resolve_wallpaper_asset_path(w, None);
+            let is_scene_img = w.original_type.eq_ignore_ascii_case("scene") && w.item_type == "image";
+            let composed_scene_poster = if is_scene_img && !w.workshop_directory.is_empty() {
+                crate::live_scene::existing_scene_live_poster(&w.workshop_id, Path::new(&w.workshop_directory))
+            } else {
+                None
+            };
+            let resolved = composed_scene_poster
+                .clone()
+                .unwrap_or_else(|| resolve_wallpaper_asset_path(w, None));
             let path = Path::new(&resolved);
             if !path.is_file() {
                 continue;
             }
+            let effective_preview_path = composed_scene_poster
+                .clone()
+                .unwrap_or_else(|| w.preview_path.clone());
             let raw_file_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -451,12 +462,19 @@ impl LocalSendHub {
                 mime_for_path(path, &w.item_type)
             };
             let file_size = fs::metadata(path).map(|m| m.len() as i64).unwrap_or(w.file_size);
-            let asset_paths: Vec<String> = w
+            let mut asset_paths: Vec<String> = w
                 .asset_paths
                 .as_ref()
                 .map(|list| list.iter().filter(|p| Path::new(p).is_file()).cloned().collect())
                 .filter(|v: &Vec<String>| !v.is_empty())
                 .unwrap_or_else(|| vec![resolved.clone()]);
+            if let Some(ref poster) = composed_scene_poster {
+                if !asset_paths.is_empty() {
+                    asset_paths[0] = poster.clone();
+                } else {
+                    asset_paths.push(poster.clone());
+                }
+            }
             let asset_count = asset_paths.len();
             let has_scene_layers = w.item_type == "image"
                 && !w.workshop_directory.is_empty()
@@ -537,7 +555,7 @@ impl LocalSendHub {
                 is_favorite: fav_set.contains(&w.id),
                 source_path: resolved,
                 asset_paths,
-                preview_path: w.preview_path.clone(),
+                preview_path: effective_preview_path,
                 preview_video_path,
                 workshop_directory: w.workshop_directory.clone(),
             };
