@@ -36,7 +36,6 @@ struct WallPullIPadApp: App {
                         localSend.handleAppDidBecomeActive()
                     } else {
                         ThemeRippleController.shared.cancelAllImmediately()
-                        SpringCardDragController.shared.cancelAllImmediately()
                         vault.flushCatalogSaveNow()
                     }
                 }

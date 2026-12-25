@@ -125,7 +125,6 @@ struct VaultGalleryView: View {
     @State private var frameTracker = CardFrameTracker()
     @State private var studioItem: VaultItem?
     @State private var isSelecting = false
-    @State private var isSpringDragMode = false
     @State private var selectedIDs: Set<String> = []
     @State private var pendingSendItems: [VaultItem]?
     @State private var showPeerActionSheet = false
@@ -141,6 +140,7 @@ struct VaultGalleryView: View {
 
     private var effectiveScheme: ColorScheme { vault.appearanceMode.colorScheme ?? colorScheme }
     private var isFullscreenModalOpen: Bool { selectedItemForDetail != nil || studioItem != nil || catalogPreviewSession != nil }
+    private var shouldPauseGalleryVideos: Bool { isFullscreenModalOpen || showSettingsSheet || showLocalSendSheet || showDuplicateModal }
 
     private func toggleSelection(_ id: String, enterMode: Bool = false) {
         if enterMode && !isSelecting { isSelecting = true }
@@ -257,7 +257,7 @@ struct VaultGalleryView: View {
                 }
             }
         )
-        .onChange(of: isFullscreenModalOpen) { GalleryVideoPreviewCoordinator.shared.setPaused($0, reason: "fullscreenModal") }
+        .onChange(of: shouldPauseGalleryVideos) { GalleryVideoPreviewCoordinator.shared.setPaused($0, reason: "modalOpen") }
         .wallPullFeedbackOverlay(vault: vault, localSend: localSend, musicPlayer: musicPlayer, bottomPadding: feedbackPad, hideFloatingOverlap: showSettingsSheet || isFullscreenModalOpen || showLocalSendSheet)
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: isSelecting)
         .preferredColorScheme(vault.statusBarAppearanceMode.colorScheme)
@@ -279,7 +279,6 @@ struct VaultGalleryView: View {
     }
 
     private func openItemWithFlip(_ item: VaultItem) {
-        SpringCardDragController.shared.cancelAllImmediately()
         if item.mediaType == .video && musicPlayer.isPlaying { musicPlayer.pausePlayback() }
         detailCoverImage = thumbCover(for: item); detailOriginRect = frameTracker.rect(for: item.id)
         isClosingDetail = false; selectedItemForDetail = item
@@ -321,21 +320,8 @@ struct VaultGalleryView: View {
 
             WallPullPillButton(title: isSelecting ? i18n.t.done : i18n.t.select, fontSize: 13, foreground: isSelecting ? .white : .primary, fill: isSelecting ? vault.accentColor : pillFill, hPad: 12, height: 30) {
                 isSelecting.toggle()
-                if isSelecting { isSpringDragMode = false; SpringCardDragController.shared.cancelAllImmediately() } else { selectedIDs.removeAll() }
+                if !isSelecting { selectedIDs.removeAll() }
             }
-            Button {
-                withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
-                    isSpringDragMode.toggle()
-                    if isSpringDragMode { isSelecting = false; selectedIDs.removeAll() } else { SpringCardDragController.shared.cancelAllImmediately() }
-                }
-                Haptics.impact(.light)
-            } label: {
-                SpringDragHandIcon(active: isSpringDragMode).foregroundStyle(isSpringDragMode ? Color.white : Color.primary)
-                    .frame(width: 30, height: 30).background(isSpringDragMode ? vault.accentColor : pillFill, in: Circle())
-                    .wallPullMinimumHitArea(30, horizontal: false)
-            }
-            .buttonStyle(StickerPressButtonStyle())
-            .accessibilityLabel(isSpringDragMode ? "关闭卡片拖拽把玩模式" : "开启卡片拖拽把玩模式")
 
             WallPullIslandDivider()
             HeaderPeerStatusPill(localSend: localSend, disconnectedLabel: vault.customDisconnectedLabel.isEmpty ? i18n.t.connectPC : vault.effectiveDisconnectedLabel, colorScheme: colorScheme) { showLocalSendSheet = true }
@@ -411,9 +397,9 @@ struct VaultGalleryView: View {
                                         previewVideoURL: vault.galleryPreviewVideoURL(for: item), accentColor: vault.accentColor,
                                         aspectMode: vault.cardAspectMode, showCaption: vault.showCardCaptions,
                                         showFileSizeInSubtitle: vault.sortMode == .size, autoPlayVideo: vault.autoPlayGalleryVideos,
-                                        isGalleryPaused: isFullscreenModalOpen, thumbRevision: vault.thumbRevision,
+                                        isGalleryPaused: shouldPauseGalleryVideos, thumbRevision: vault.thumbRevision,
                                         frameTracker: frameTracker, isSelecting: isSelecting, isSelected: selectedIDs.contains(item.id),
-                                        isSpringDragMode: isSpringDragMode, isNewlyLanded: vault.newlyLandedIDs.contains(item.id),
+                                        isNewlyLanded: vault.newlyLandedIDs.contains(item.id),
                                         colorScheme: colorScheme, onSettledLanding: { vault.markLandedCompleted(item.id) },
                                         onTap: { if isSelecting { toggleSelection(item.id) } else { openItemWithFlip(item) } },
                                         onToggleSelectItem: { toggleSelection(item.id, enterMode: true) },
