@@ -182,7 +182,14 @@ struct WallPullColorSwatchRow: View {
     @Binding var selectedHex: String; let palette: [String]
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var hSizeClass
-    @State private var hexInput = ""
+    @State private var hexInput: String
+
+    init(selectedHex: Binding<String>, palette: [String]) {
+        self._selectedHex = selectedHex
+        self.palette = palette
+        self._hexInput = State(initialValue: selectedHex.wrappedValue)
+    }
+
     var body: some View {
         let swatches = HStack(spacing: 12) {
             ForEach(palette, id: \.self) { hex in
@@ -209,7 +216,6 @@ struct WallPullColorSwatchRow: View {
                 swatches
             }
         }
-        .onAppear { hexInput = selectedHex }
         .onChange(of: selectedHex) { if normalizeHexColor(hexInput) != $0 { hexInput = $0 } }
     }
 }
@@ -235,29 +241,27 @@ struct WallPullCenteredModal<Content: View>: View {
         GeometryReader { geo in
             let w = min(maxWidth, max(280, geo.size.width - (geo.size.width < 420 ? 16 : 44)))
             let h = min(maxHeight, max(220, geo.size.height - (geo.size.height < 500 ? 16 : 28)))
-            let scale: CGFloat = reduceMotion ? 1 : (phase == .open ? 1 : (phase == .entering ? 0.96 : 0.97))
-            let yOff: CGFloat = reduceMotion ? 0 : (phase == .open ? 0 : (phase == .entering ? 12 : 8))
+            let scale: CGFloat = reduceMotion ? 1 : (phase == .open ? 1 : (phase == .entering ? 0.92 : 0.95))
+            let deg: Double = reduceMotion ? 0 : (phase == .open ? 0 : (phase == .entering ? 13 : 8))
+            let yOff: CGFloat = reduceMotion ? 0 : (phase == .open ? 0 : (phase == .entering ? 20 : 14))
             let modalShape = RoundedRectangle(cornerRadius: 24, style: .continuous)
             ZStack {
-                Color.black.opacity(colorScheme == .dark ? 0.54 : 0.32).ignoresSafeArea()
+                Color.black.opacity(colorScheme == .dark ? 0.56 : 0.34).ignoresSafeArea()
                     .opacity(phase == .open ? 1 : 0).onTapGesture { triggerAnimatedDismiss() }
-                // Render shadow on a static backing shape and remove expensive 3D perspective tilt
-                // so opening Settings / LAN Transfer stays locked at 120Hz with zero re-rasterization.
+                // Preserve exact 1.0.5 3D tilt + 22pt shadow feel; attach shadow to the backing shape
+                // so CoreAnimation avoids re-masking the entire modal subtree offscreen every frame.
                 content(triggerAnimatedDismiss).frame(width: w, height: h)
-                    .background(WallPullPalette.canvas(colorScheme), in: modalShape)
+                    .background(WallPullPalette.canvas(colorScheme))
                     .clipShape(modalShape)
                     .overlay(modalShape.strokeBorder(WallPullPalette.hairline(colorScheme), lineWidth: 1))
-                    .background(
-                        modalShape.fill(WallPullPalette.canvas(colorScheme))
-                            .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.16), radius: 14, y: 8)
-                    )
-                    .opacity(phase == .open ? 1 : 0)
-                    .scaleEffect(scale)
+                    .background(modalShape.fill(WallPullPalette.canvas(colorScheme)).shadow(color: .black.opacity(0.24), radius: 22, y: 12))
+                    .opacity(phase == .open ? 1 : 0).scaleEffect(scale)
+                    .rotation3DEffect(.degrees(deg), axis: (x: 1, y: 0, z: 0), anchor: UnitPoint(x: 0.5, y: 0.6), perspective: 0.42)
                     .offset(y: yOff)
             }
             .frame(width: geo.size.width, height: geo.size.height).allowsHitTesting(phase != .exiting)
             .onAppear {
-                withAnimation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.88)) { phase = .open }
+                withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .interpolatingSpring(mass: 1.08, stiffness: 140, damping: 23)) { phase = .open }
             }
         }
     }

@@ -140,7 +140,6 @@ struct VaultGalleryView: View {
 
     private var effectiveScheme: ColorScheme { vault.appearanceMode.colorScheme ?? colorScheme }
     private var isFullscreenModalOpen: Bool { selectedItemForDetail != nil || studioItem != nil || catalogPreviewSession != nil }
-    private var shouldPauseGalleryVideos: Bool { isFullscreenModalOpen || showSettingsSheet || showLocalSendSheet || showDuplicateModal }
 
     private func toggleSelection(_ id: String, enterMode: Bool = false) {
         if enterMode && !isSelecting { isSelecting = true }
@@ -257,7 +256,7 @@ struct VaultGalleryView: View {
                 }
             }
         )
-        .onChange(of: shouldPauseGalleryVideos) { GalleryVideoPreviewCoordinator.shared.setPaused($0, reason: "modalOpen") }
+        .onChange(of: isFullscreenModalOpen) { GalleryVideoPreviewCoordinator.shared.setPaused($0, reason: "fullscreenModal") }
         .wallPullFeedbackOverlay(vault: vault, localSend: localSend, musicPlayer: musicPlayer, bottomPadding: feedbackPad, hideFloatingOverlap: showSettingsSheet || isFullscreenModalOpen || showLocalSendSheet)
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: isSelecting)
         .preferredColorScheme(vault.statusBarAppearanceMode.colorScheme)
@@ -397,7 +396,7 @@ struct VaultGalleryView: View {
                                         previewVideoURL: vault.galleryPreviewVideoURL(for: item), accentColor: vault.accentColor,
                                         aspectMode: vault.cardAspectMode, showCaption: vault.showCardCaptions,
                                         showFileSizeInSubtitle: vault.sortMode == .size, autoPlayVideo: vault.autoPlayGalleryVideos,
-                                        isGalleryPaused: shouldPauseGalleryVideos, thumbRevision: vault.thumbRevision,
+                                        isGalleryPaused: isFullscreenModalOpen, thumbRevision: vault.thumbRevision,
                                         frameTracker: frameTracker, isSelecting: isSelecting, isSelected: selectedIDs.contains(item.id),
                                         isNewlyLanded: vault.newlyLandedIDs.contains(item.id),
                                         colorScheme: colorScheme, onSettledLanding: { vault.markLandedCompleted(item.id) },

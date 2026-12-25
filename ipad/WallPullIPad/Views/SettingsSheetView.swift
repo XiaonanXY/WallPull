@@ -10,10 +10,12 @@ struct SettingsSheetView: View {
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @EnvironmentObject private var i18n: WallPullI18n
 
+    private final class AnchorBox { weak var view: UIView? }
+
     @State private var isCheckingUpdate = false
     @State private var updatePrompt: (tag: String, url: URL)?
-    @State private var appearanceAnchorView: UIView?
-    @State private var accentAnchorView: UIView?
+    @State private var appearanceAnchor = AnchorBox()
+    @State private var accentAnchor = AnchorBox()
 
     private var isCompact: Bool { hSizeClass == .compact }
 
@@ -54,15 +56,15 @@ struct SettingsSheetView: View {
 
     private var sectionsBody: some View {
         let pillFill = WallPullPalette.elevatedPill(colorScheme), hairline = WallPullPalette.hairline(colorScheme)
-        let appearanceBinding = Binding(get: { vault.appearanceMode }, set: { ThemeRippleController.shared.switchAppearance(vault: vault, to: $0, from: appearanceAnchorView) })
-        let accentBinding = Binding(get: { vault.accentHex }, set: { ThemeRippleController.shared.switchAccentHex(vault: vault, to: $0, from: accentAnchorView) })
+        let appearanceBinding = Binding(get: { vault.appearanceMode }, set: { ThemeRippleController.shared.switchAppearance(vault: vault, to: $0, from: appearanceAnchor.view) })
+        let accentBinding = Binding(get: { vault.accentHex }, set: { ThemeRippleController.shared.switchAccentHex(vault: vault, to: $0, from: accentAnchor.view) })
 
         return VStack(spacing: 8) {
             WallPullSectionCard(title: i18n.t.appearanceGroup, contentPadding: 12, contentSpacing: 8) {
                 VStack(alignment: .leading, spacing: 8) {
                     adaptiveRow(i18n.t.appearanceMode) {
                         let pill = WallPullSegmentedPill(options: AppearanceMode.allCases, selection: appearanceBinding, label: { i18n.t.appearanceLabels($0) }, height: 32)
-                            .background(UIViewAnchor { if appearanceAnchorView !== $0 { appearanceAnchorView = $0 } })
+                            .background(UIViewAnchor { appearanceAnchor.view = $0 })
                         if isCompact { ScrollView(.horizontal, showsIndicators: false) { pill } } else { pill }
                     }
                     adaptiveRow(i18n.t.cardAspect) {
@@ -71,7 +73,7 @@ struct SettingsSheetView: View {
                     }
                     adaptiveRow(i18n.t.accentColor) {
                         WallPullColorSwatchRow(selectedHex: accentBinding, palette: AppInfoConstants.themePalette)
-                            .background(UIViewAnchor { if accentAnchorView !== $0 { accentAnchorView = $0 } })
+                            .background(UIViewAnchor { accentAnchor.view = $0 })
                     }
                     Divider()
                     WallPullSwitchRow(title: i18n.t.autoPlayVideos, isOn: $vault.autoPlayGalleryVideos, accentColor: vault.accentColor)
