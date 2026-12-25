@@ -5,6 +5,7 @@ import { ArrowsOut, CaretLeft, CaretRight, Desktop, X } from '@phosphor-icons/re
 import { clamp, corsMode, parseResolutionRatio } from '../appConfig.js'
 import useEscapeLayer, { hasHigherOverlayLayer } from '../hooks/useEscapeLayer.js'
 import { preloadImageUrl } from '../utils/mediaRevealState.js'
+import { useI18n } from '../i18n/index.jsx'
 import { evictIdleDetailVideos, prewarmDetailVideo } from '../utils/videoElementPool.js'
 import ShinyText from './reactbits/ShinyText.jsx'
 import MediaSurface from './MediaSurface.jsx'
@@ -23,6 +24,7 @@ export default function QuickLookOverlay({
   prevItem = null,
   nextItem = null,
   isNative = false,
+  enable2dLiveRender = false,
   paused = false,
   projectPreview = null,
   getScenePoster = null,
@@ -33,6 +35,7 @@ export default function QuickLookOverlay({
   onClose,
 }) {
   const open = Boolean(item)
+  const { t } = useI18n()
   const itemId = item?.id || null
   const reduceMotion = useReducedMotion()
   const [viewport, setViewport] = useState(() => ({ w: globalThis.innerWidth || 1280, h: globalThis.innerHeight || 860 }))
@@ -108,8 +111,9 @@ export default function QuickLookOverlay({
   const stepNav = useCallback(dir => {
     if ((dir < 0 && !hasPrev) || (dir > 0 && !hasNext)) return
     if (item && !reduceMotion) {
-      const sceneSnap = item.originalType === 'scene' && item.type !== 'video' ? (getScenePoster?.(item.id) || '') : ''
-      const ghostSrc = sceneSnap || (item.type === 'video' ? item.previewUrl : item.mediaUrl || item.previewUrl) || ''
+      const isScene = item.originalType === 'scene' && item.type !== 'video'
+      const sceneSnap = isScene ? (getScenePoster?.(item.id) || '') : ''
+      const ghostSrc = sceneSnap || (item.type === 'video' || isScene ? item.previewUrl || item.mediaUrl : item.mediaUrl || item.previewUrl) || ''
       if (ghostSrc) {
         setExitGhost({ key: `${item.id}:${Date.now()}`, src: ghostSrc, dir })
         if (exitGhostTimerRef.current) globalThis.clearTimeout(exitGhostTimerRef.current)
@@ -127,7 +131,7 @@ export default function QuickLookOverlay({
     const activeLiveRatio = itemId && liveSceneRatioState.id === itemId ? liveSceneRatioState.ratio : null
     const activeIntrinsicRatio = itemId && intrinsicRatioState.id === itemId ? intrinsicRatioState.ratio : null
     const parsedRatio = parseResolutionRatio(item?.resolution)
-    const rawRatio = activeLiveRatio || activeIntrinsicRatio || parsedRatio
+    const rawRatio = parsedRatio || activeIntrinsicRatio || activeLiveRatio
     const hasExactRatio = Number.isFinite(rawRatio) && rawRatio > 0
     const ratio = clamp(hasExactRatio ? rawRatio : 16 / 9, 0.25, 4.5)
 
@@ -186,7 +190,7 @@ export default function QuickLookOverlay({
         <motion.div
           role="dialog"
           aria-modal="true"
-          aria-label={`极速预览：${item.title}`}
+          aria-label={t.qlPreviewAria(item.title)}
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -197,7 +201,7 @@ export default function QuickLookOverlay({
           {hasPrev ? (
             <button
               type="button"
-              aria-label="上一张壁纸"
+              aria-label={t.qlPrev}
               onClick={e => { e.stopPropagation(); e.currentTarget?.blur?.(); stepNav(-1) }}
               className="absolute left-5 z-20 inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-black/50 text-white backdrop-blur-md transition hover:scale-105 hover:bg-black/75"
             >
@@ -222,29 +226,30 @@ export default function QuickLookOverlay({
                 aria-hidden="true"
                 draggable="false"
                 decoding="async"
-                initial={{ opacity: 1, x: 0, scale: 1 }}
-                animate={{ opacity: [1, 1, 0], x: -exitGhost.dir * 38, scale: 0.975 }}
-                transition={{ duration: 0.28, times: [0, 0.72, 1], ease: QL_SLIDE_EASE }}
+                initial={{ opacity: 1, x: 0 }}
+                animate={{ opacity: [1, 1, 0], x: -exitGhost.dir * 28 }}
+                transition={{ duration: 0.24, times: [0, 0.68, 1], ease: QL_SLIDE_EASE }}
                 className={`pointer-events-none absolute inset-0 z-[1] h-full w-full select-none ${frameLayout.hasExactRatio ? 'object-cover' : 'object-contain'}`}
               />
             ) : null}
             <motion.div
               key={item.id}
-              initial={navState.dir === 0 ? false : reduceMotion ? { opacity: 0 } : { opacity: 0.001, x: navState.dir * 38, scale: 0.99 }}
-              animate={{ opacity: 1, x: 0, scale: 1 }}
-              transition={reduceMotion ? { duration: 0.1 } : { duration: 0.26, ease: QL_SLIDE_EASE }}
+              initial={navState.dir === 0 ? false : reduceMotion ? { opacity: 0 } : { opacity: 0.001, x: navState.dir * 28 }}
+              animate={{ opacity: 1, x: 0 }}
+              transition={reduceMotion ? { duration: 0.1 } : { duration: 0.22, ease: QL_SLIDE_EASE }}
               className="relative z-[2] h-full w-full"
             >
               <MediaSurface
                 item={item}
                 priority={12}
                 fit={frameLayout.hasExactRatio ? 'cover' : 'contain'}
+                targetSize={{ width: frameLayout.width, height: frameLayout.height }}
                 interactive
                 paused={paused}
                 onIntrinsicSize={handleIntrinsicSize}
                 onLiveSceneState={handleLiveSceneState}
-                livePreviewEnabled={Boolean(isNative && item.originalType === 'scene' && item.canRunOriginal && item.type !== 'video' && projectPreview?.liveScene)}
-                liveOpenDelayMs={navState.count > 0 ? 150 : 0}
+                livePreviewEnabled={Boolean(enable2dLiveRender && isNative && item.originalType === 'scene' && item.canRunOriginal && item.type !== 'video' && projectPreview?.liveScene)}
+                liveOpenDelayMs={navState.count > 0 ? 35 : 0}
                 liveRevision={projectPreview?.revisionById?.get(item.id) || 0}
                 liveScene={projectPreview?.liveScene || null}
               />
@@ -254,7 +259,7 @@ export default function QuickLookOverlay({
           {hasNext ? (
             <button
               type="button"
-              aria-label="下一张壁纸"
+              aria-label={t.qlNext}
               onClick={e => { e.stopPropagation(); e.currentTarget?.blur?.(); stepNav(1) }}
               className="absolute right-5 z-20 inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-black/50 text-white backdrop-blur-md transition hover:scale-105 hover:bg-black/75"
             >
@@ -274,18 +279,18 @@ export default function QuickLookOverlay({
               onClick={e => { e.currentTarget?.blur?.(); onSetDesktop?.(item) }}
               className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-white/12 px-2.5 py-1 font-medium text-white transition hover:bg-white/22 disabled:opacity-45"
             >
-              <Desktop size={13} weight="bold" />设为桌面
+              <Desktop size={13} weight="bold" />{t.qlSetDesktop}
             </button>
             <button
               type="button"
               onClick={() => handleOpenDetail(item)}
               className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-primary px-2.5 py-1 font-medium text-primary-content transition hover:brightness-110"
             >
-              <ArrowsOut size={13} weight="bold" />打开详情
+              <ArrowsOut size={13} weight="bold" />{t.qlOpenDetail}
             </button>
             <button
               type="button"
-              aria-label="关闭极速预览"
+              aria-label={t.qlClose}
               onClick={onClose}
               className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-white/75 transition hover:bg-white/15 hover:text-white"
             >

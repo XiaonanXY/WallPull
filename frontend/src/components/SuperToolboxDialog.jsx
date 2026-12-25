@@ -7,37 +7,20 @@ import {
 } from '@phosphor-icons/react'
 import { clamp, formatBytes, getMediaFormatTone, inferExtFromTask, isLocalImportedWorkshop } from '../appConfig.js'
 import { useToolboxTask, useUpscalerDownloadProgress } from '../hooks/useActivityStore.js'
+import { useI18n } from '../i18n/index.jsx'
+import { arcMotion } from './arc/arcMotion.js'
 import FfmpegStatusBanner from './ui/FfmpegStatusBanner.jsx'
 import ParticleWorkStage from './ui/ParticleFileStage.jsx'
 import SegmentedControl from './ui/SegmentedControl.jsx'
 import SidebarModalShell from './ui/SidebarModalShell.jsx'
 import SpringProgressBar from './ui/SpringProgressBar.jsx'
 
-const SIDEBAR_SECTIONS = [
-  { id: 'format', label: '格式转换', subtitle: '批量转换本地图片、视频与常见音频格式', icon: ArrowsLeftRight },
-  { id: 'cleanup', label: '空间整理', subtitle: '查找重复壁纸、工坊体检清理僵尸目录、迁移目录与压缩视频', icon: SlidersHorizontal },
-  { id: 'archive', label: '离线备份', subtitle: '独立离线备份，防删库且不干扰原目录', icon: Vault },
-  { id: 'unpack', label: '文件解包', subtitle: '解包 Wallpaper Engine 的 .pkg 与 .tex 素材文件', icon: Package },
-  { id: 'upscaler', label: '超分引擎', subtitle: '按需下载管理图片与视频双引擎超分及补帧模型', icon: MagicWand },
-]
-
-const FORMAT_GROUPS = [
-  { heading: '图片格式', items: [{ value: 'png', label: 'PNG 无损' }, { value: 'jpg', label: 'JPG' }, { value: 'webp', label: 'WebP' }, { value: 'avif', label: 'AVIF' }, { value: 'ico', label: 'ICO 图标' }] },
-  { heading: '视频处理', items: [{ value: 'mp4', label: 'MP4 H.264' }, { value: 'mp4-h265', label: 'MP4 H.265' }, { value: 'gif', label: 'GIF 动图' }, { value: 'mute-mp4', label: '静音视频' }] },
-  { heading: '音频提取与转换', items: [{ value: 'mp3', label: 'MP3' }, { value: 'flac', label: 'FLAC 无损' }, { value: 'wav', label: 'WAV' }, { value: 'ogg', label: 'OGG' }] },
-]
-
-const BADGE_OPTIONS = [{ value: false, label: '隐藏角标' }, { value: true, label: '显示角标' }]
-const UPSCALER_KIND_OPTIONS = [
-  { value: 'video', label: '视频超分 / 补帧引擎' },
-  { value: 'image', label: '图片 / 2D 场景引擎' },
-]
-
 export default function SuperToolboxDialog({
   open, onCancelTask, onClose, wallpapers = [], favoriteIds = [], toolboxFiles = [], setToolboxFiles,
   migrationStatus = null, settings = {}, persistSettings, isNative, sendNativeMessage,
   onOpenDuplicates, onOpenWorkshopHealth, upscalerState = null, ffmpegStatus = null,
 }) {
+  const { t } = useI18n()
   const { busy, progress: taskProgress, cancelling } = useToolboxTask()
   const dlStreamProg = useUpscalerDownloadProgress()
   const [sidebarTab, setSidebarTab] = useState('format')
@@ -100,18 +83,32 @@ export default function SuperToolboxDialog({
   }, [largeVideos, selectedVideoIds])
   const allVideosSelected = largeVideos.length > 0 && largeVideos.every(v => activeVideoIds.includes(v.id))
 
+  const localizedSections = useMemo(() => ([
+    { id: 'format', label: t.tbFormatLabel, subtitle: t.tbFormatSub, icon: ArrowsLeftRight },
+    { id: 'cleanup', label: t.tbCleanupLabel, subtitle: t.tbCleanupSub, icon: SlidersHorizontal },
+    { id: 'archive', label: t.tbArchiveLabel, subtitle: t.tbArchiveSub, icon: Vault },
+    { id: 'unpack', label: t.tbUnpackLabel, subtitle: t.tbUnpackSub, icon: Package },
+    { id: 'upscaler', label: t.tbUpscalerLabel, subtitle: t.tbUpscalerSub, icon: MagicWand },
+  ]), [t])
+
+  const localizedFormatGroups = useMemo(() => ([
+    { heading: t.tbFmtImage, items: [{ value: 'png', label: 'PNG' }, { value: 'jpg', label: 'JPG' }, { value: 'webp', label: 'WebP' }, { value: 'avif', label: 'AVIF' }, { value: 'ico', label: 'ICO' }] },
+    { heading: t.tbFmtVideo, items: [{ value: 'mp4', label: 'MP4 H.264' }, { value: 'mp4-h265', label: 'MP4 H.265' }, { value: 'gif', label: 'GIF' }, { value: 'mute-mp4', label: 'Mute MP4' }] },
+    { heading: t.tbFmtAudio, items: [{ value: 'mp3', label: 'MP3' }, { value: 'flac', label: 'FLAC' }, { value: 'wav', label: 'WAV' }, { value: 'ogg', label: 'OGG' }] },
+  ]), [t])
+
   const archiveButtonLabel =
-    activeTaskKind === 'archive' ? '正在备份…'
-      : liveFavoriteIds.length > 0 && unarchivedFavoriteIds.length === 0 ? '已全部备份'
-      : archivedFavoriteCount > 0 ? `备份新增收藏 (${unarchivedFavoriteIds.length})`
-      : `备份全部收藏 (${liveFavoriteIds.length})`
+    activeTaskKind === 'archive' ? t.tbArchiveRunning
+      : liveFavoriteIds.length > 0 && unarchivedFavoriteIds.length === 0 ? t.tbArchiveAllDone
+      : archivedFavoriteCount > 0 ? t.tbArchiveNew(unarchivedFavoriteIds.length)
+      : t.tbArchiveAll(liveFavoriteIds.length)
 
   return (
     <SidebarModalShell
       open={Boolean(open)} onClose={onClose} priority={50}
-      ariaLabel="工具箱" closeAriaLabel="关闭工具箱" navAriaLabel="工具箱功能分类" pillLayoutId="toolbox-sidebar-active-pill"
+      ariaLabel={t.tbTitle} closeAriaLabel={t.tbCloseAria} navAriaLabel={t.tbNavAria} pillLayoutId="toolbox-sidebar-active-pill"
       panelClassName="h-[min(86vh,556px)] w-full max-w-[880px]" sidebarClassName="md:w-[200px]" bodyClassName="px-6 py-4"
-      sections={SIDEBAR_SECTIONS} activeSection={sidebarTab} onSelectSection={setSidebarTab}
+      sections={localizedSections} activeSection={sidebarTab} onSelectSection={setSidebarTab}
       topBanner={
         <>
           {ffmpegStatus && !ffmpegStatus.available ? (
@@ -145,8 +142,8 @@ export default function SuperToolboxDialog({
                         <div className="flex flex-wrap items-center justify-between gap-2.5">
                           <div className="flex min-w-0 flex-1 items-center gap-2">
                             <span className="h-2 w-2 shrink-0 rounded-full bg-primary animate-pulse" aria-hidden="true" />
-                            <span className="truncate text-xs font-medium text-base-content">{taskProgress.message || '正在处理…'}</span>
-                            {savedLabel ? <span className="shrink-0 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">已省 {savedLabel}</span> : null}
+                            <span className="truncate text-xs font-medium text-base-content">{taskProgress.message || t.tbProcessing}</span>
+                            {savedLabel ? <span className="shrink-0 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">{t.tbSavedSpace(savedLabel)}</span> : null}
                           </div>
                           <div className="flex shrink-0 items-center gap-2">
                             {etaLabel ? <span className="text-[11px] tabular-nums text-base-content/55">{etaLabel}</span> : null}
@@ -154,7 +151,7 @@ export default function SuperToolboxDialog({
                             {onCancelTask && taskProgress.cancellable === true ? (
                               <button type="button" disabled={cancelling} onClick={onCancelTask} className="btn btn-ghost btn-xs h-6.5 gap-1 rounded-full px-2 text-error hover:bg-error/10">
                                 <StopCircle size={13} weight="fill" />
-                                <span>{cancelling ? '正在终止…' : '停止'}</span>
+                                <span>{cancelling ? t.tbStopping : t.tbStop}</span>
                               </button>
                             ) : null}
                           </div>
@@ -172,7 +169,7 @@ export default function SuperToolboxDialog({
       sidebarHeader={
         <div className="flex items-center gap-2.5 px-5 pt-5 pb-3">
           <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-primary/14 text-primary-ink"><Toolbox size={16} weight="fill" /></span>
-          <h2 className="text-[17px] font-semibold">工具箱</h2>
+          <h2 className="text-[17px] font-semibold">{t.tbTitle}</h2>
         </div>
       }
       renderSectionAccessory={(sec, active) => {
@@ -183,10 +180,10 @@ export default function SuperToolboxDialog({
       {sidebarTab === 'format' ? (
         <div className="space-y-3.5 rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="flex items-center gap-2 text-sm font-semibold"><ArrowsLeftRight size={16} weight="bold" className="text-primary-ink" />批量格式转换</h3>
+            <h3 className="flex items-center gap-2 text-sm font-semibold"><ArrowsLeftRight size={16} weight="bold" className="text-primary-ink" />{t.tbFmtBatchTitle}</h3>
             <div className="flex items-center gap-1.5">
-              {toolboxFiles.length > 0 ? <button type="button" className="btn btn-ghost btn-xs" onClick={() => setToolboxFiles([])}><Trash size={13} />清空</button> : null}
-              <button type="button" className="btn btn-primary btn-xs rounded-full px-3" disabled={!isNative} onClick={() => sendNativeMessage('toolbox.media.pick', {})}><FolderOpen size={13} weight="bold" />添加文件…</button>
+              {toolboxFiles.length > 0 ? <button type="button" className="btn btn-ghost btn-xs" onClick={() => setToolboxFiles([])}><Trash size={13} />{t.tbClear}</button> : null}
+              <button type="button" className="btn btn-primary btn-xs rounded-full px-3" disabled={!isNative} onClick={() => sendNativeMessage('toolbox.media.pick', {})}><FolderOpen size={13} weight="bold" />{t.tbAddFiles}</button>
             </div>
           </div>
 
@@ -198,10 +195,10 @@ export default function SuperToolboxDialog({
                   ext={inferExtFromTask(taskProgress?.message, 'convert', targetFormat)}
                   status={activeTaskKind === 'convert' ? 'active' : 'done'}
                   progress={activeTaskKind === 'convert' ? taskProgress?.overallPercent ?? null : 100}
-                  heading={activeTaskKind === 'convert' ? '正在批量转换格式…' : '格式转换已完成'}
+                  heading={activeTaskKind === 'convert' ? t.tbConverting : t.tbConverted}
                   subtitle={activeTaskKind === 'convert'
-                    ? (taskProgress?.message || '移动鼠标可引导粒子流汇入目标文档')
-                    : '转换结果已输出到保存目录，可继续添加文件。'}
+                    ? (taskProgress?.message || t.tbConvertingSub)
+                    : t.tbConvertedSub}
                   cancellable={taskProgress?.cancellable !== false}
                   cancelling={cancelling}
                   onCancel={onCancelTask}
@@ -209,16 +206,16 @@ export default function SuperToolboxDialog({
               ) : !toolboxFiles.length ? (
                 <div className="flex h-full min-h-40 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-base-300 bg-base-100/65 px-3 py-5 text-center">
                   <div className="flex items-center justify-center gap-1 whitespace-nowrap">
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-500/12 px-2 py-1 text-[11px] font-medium whitespace-nowrap text-sky-600 dark:text-sky-300"><ImageIcon size={12} weight="duotone" />图片</span>
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-violet-500/12 px-2 py-1 text-[11px] font-medium whitespace-nowrap text-violet-600 dark:text-violet-300"><FilmStrip size={12} weight="duotone" />视频</span>
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-rose-500/12 px-2 py-1 text-[11px] font-medium whitespace-nowrap text-rose-600 dark:text-rose-300"><MusicNotes size={12} weight="duotone" />音频</span>
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-500/12 px-2 py-1 text-[11px] font-medium whitespace-nowrap text-sky-600 dark:text-sky-300"><ImageIcon size={12} weight="duotone" />{t.mediaImage}</span>
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-violet-500/12 px-2 py-1 text-[11px] font-medium whitespace-nowrap text-violet-600 dark:text-violet-300"><FilmStrip size={12} weight="duotone" />{t.mediaVideo}</span>
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-rose-500/12 px-2 py-1 text-[11px] font-medium whitespace-nowrap text-rose-600 dark:text-rose-300"><MusicNotes size={12} weight="duotone" />{t.mediaAudio}</span>
                   </div>
                   <div className="space-y-0.5">
-                    <p className="text-xs font-semibold text-base-content">添加本地文件</p>
-                    <p className="text-[11px] text-base-content/62">支持图片、视频与音频混合转换</p>
+                    <p className="text-xs font-semibold text-base-content">{t.tbAddLocal}</p>
+                    <p className="text-[11px] text-base-content/62">{t.tbAddLocalSub}</p>
                   </div>
                   <button type="button" disabled={!isNative} onClick={() => sendNativeMessage('toolbox.media.pick', {})} className="btn btn-xs wp-action-btn h-7 gap-1 rounded-full px-3 text-[11px]">
-                    <FolderOpen size={12} weight="bold" />选择本地文件
+                    <FolderOpen size={12} weight="bold" />{t.tbPickLocal}
                   </button>
                 </div>
               ) : (
@@ -245,7 +242,7 @@ export default function SuperToolboxDialog({
             <div className="space-y-3 lg:col-span-8">
               <LayoutGroup id="toolbox-format-pill">
                 <div className="space-y-2.5 rounded-xl border border-base-300/70 bg-base-100/60 p-3">
-                  {FORMAT_GROUPS.map(group => (
+                  {localizedFormatGroups.map(group => (
                     <div key={group.heading} className="space-y-1.5">
                       <p className="text-[11px] font-semibold text-base-content/68">{group.heading}</p>
                       <div className="wv-segmented w-fit max-w-full flex-nowrap overflow-x-auto" role="group" aria-label={group.heading}>
@@ -262,7 +259,7 @@ export default function SuperToolboxDialog({
                               {active ? (
                                 <motion.span
                                   layoutId="toolbox-format-pill"
-                                  transition={{ type: 'spring', duration: 0.28, bounce: 0 }}
+                                  transition={arcMotion.spring.snappy}
                                   aria-hidden="true"
                                   className="wv-segmented__pill"
                                 />
@@ -282,7 +279,7 @@ export default function SuperToolboxDialog({
                   onClick={() => sendNativeMessage('toolbox.media.convert', { paths: toolboxFiles.map(f => f.path), targetFormat, stripMetadata: true, trimTransparency: false })}
                 >
                   {activeTaskKind === 'convert' ? <span className="loading loading-spinner loading-xs" /> : <Lightning size={15} weight="fill" />}
-                  {activeTaskKind === 'convert' ? '正在转换…' : `开始转换 (${toolboxFiles.length})`}
+                  {activeTaskKind === 'convert' ? t.tbConvertingBtn : t.tbStartConvert(toolboxFiles.length)}
                 </button>
               </div>
             </div>
@@ -306,12 +303,12 @@ export default function SuperToolboxDialog({
 
         const groups = isVideoKind
           ? [
-              { heading: '极速流畅引擎', list: vidFast, pill: 'bg-amber-500/14 text-amber-700 dark:text-amber-300' },
-              { heading: '高画质专精引擎', list: vidHq, pill: 'bg-violet-500/14 text-violet-700 dark:text-violet-300' },
+              { heading: t.tbFastGroup, list: vidFast, pill: 'bg-amber-500/14 text-amber-700 dark:text-amber-300' },
+              { heading: t.tbHqGroup, list: vidHq, pill: 'bg-violet-500/14 text-violet-700 dark:text-violet-300' },
             ]
           : [
-              { heading: 'Vulkan 极速引擎', list: imgVk, pill: 'bg-sky-500/14 text-sky-700 dark:text-sky-300' },
-              { heading: 'DirectML 高画质引擎', list: imgOnnx, pill: 'bg-violet-500/14 text-violet-700 dark:text-violet-300' },
+              { heading: t.tbVulkanGroup, list: imgVk, pill: 'bg-sky-500/14 text-sky-700 dark:text-sky-300' },
+              { heading: t.tbOnnxGroup, list: imgOnnx, pill: 'bg-violet-500/14 text-violet-700 dark:text-violet-300' },
             ]
 
         const grpA = (isVideoKind ? vidV2x : imgVk).filter(m => !m.custom)
@@ -324,8 +321,8 @@ export default function SuperToolboxDialog({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <SegmentedControl
                 layoutId="toolbox-upscaler-kind"
-                ariaLabel="切换图片或视频超分引擎"
-                options={UPSCALER_KIND_OPTIONS}
+                ariaLabel={t.tbUpscalerLabel}
+                options={[{ value: 'video', label: t.tbUpscalerVideoTab }, { value: 'image', label: t.tbUpscalerImageTab }]}
                 value={upscalerKindTab}
                 itemClassName="text-xs"
                 onChange={setUpscalerKindTab}
@@ -333,11 +330,11 @@ export default function SuperToolboxDialog({
               <div className="flex items-center gap-1.5">
                 {!isVideoKind ? (
                   <button type="button" disabled={!isNative || downloading} onClick={() => sendNativeMessage('upscaler.import-custom.request', {})} className="btn btn-ghost btn-xs h-7 gap-1 rounded-full px-2.5 text-xs">
-                    <Plus size={12} weight="bold" />导入模型
+                    <Plus size={12} weight="bold" />{t.tbImportModel}
                   </button>
                 ) : null}
                 <button type="button" disabled={!isNative} onClick={() => sendNativeMessage('upscaler.open-dir.request', {})} className="btn btn-ghost btn-xs h-7 gap-1 rounded-full px-2.5 text-xs">
-                  <FolderOpen size={12} weight="bold" />目录
+                  <FolderOpen size={12} weight="bold" />{t.tbDirBtn}
                 </button>
               </div>
             </div>
@@ -346,13 +343,13 @@ export default function SuperToolboxDialog({
               <div className="rounded-2xl border border-primary/25 bg-primary/8 p-4">
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <p className="truncate text-xs font-semibold">{dlProg?.currentItem || '正在下载超分组件…'}</p>
+                    <p className="truncate text-xs font-semibold">{dlProg?.currentItem || t.tbDownloadingModels}</p>
                     <p className="mt-0.5 tabular-nums text-[11px] text-base-content/68">
                       {dlProg?.totalBytes > 0 ? `${dlProg.downloadedBytes > 0 ? formatBytes(dlProg.downloadedBytes) : '0 B'} / ${formatBytes(dlProg.totalBytes)}` : `${Math.round(dlProg?.percent || 0)}%`}
                     </p>
                   </div>
                   <button type="button" onClick={() => sendNativeMessage('upscaler.download.cancel', {})} className="btn btn-xs btn-error btn-soft h-7 gap-1 rounded-full px-3 text-xs">
-                    <Stop size={11} weight="fill" />取消
+                    <Stop size={11} weight="fill" />{t.cancel}
                   </button>
                 </div>
                 <SpringProgressBar value={dlProg?.percent || 5} height={6} className="mt-2.5" />
@@ -363,7 +360,7 @@ export default function SuperToolboxDialog({
               <div className="flex flex-wrap items-center gap-1.5">
                 {allReady ? (
                   <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/12 px-3 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                    <CheckCircle size={14} weight="fill" />{isVideoKind ? '双视频引擎已全部就绪' : '双引擎专精模型已全部就绪'}
+                    <CheckCircle size={14} weight="fill" />{isVideoKind ? t.tbVideoAllReady : t.tbImageAllReady}
                   </span>
                 ) : (
                   <>
@@ -374,7 +371,7 @@ export default function SuperToolboxDialog({
                         onClick={() => sendNativeMessage('upscaler.download.request', { targets: [isVideoKind ? 'engine:video2x' : 'engine:vulkan'] })}
                         className="btn btn-xs wp-action-btn h-7 gap-1 rounded-full px-3 text-xs"
                       >
-                        <CloudArrowDown size={13} weight="bold" />{isVideoKind ? '仅下载 Video2X 引擎 (188MB)' : '仅下载 Vulkan 套件'}
+                        <CloudArrowDown size={13} weight="bold" />{isVideoKind ? t.tbDlVideo2x : t.tbDlVulkan}
                       </button>
                     ) : null}
                     {!allBReady ? (
@@ -384,7 +381,7 @@ export default function SuperToolboxDialog({
                         onClick={() => sendNativeMessage('upscaler.download.request', { targets: [isVideoKind ? 'engine:vonnx' : 'engine:onnx'] })}
                         className="btn btn-xs wp-action-btn h-7 gap-1 rounded-full px-3 text-xs"
                       >
-                        <CloudArrowDown size={13} weight="bold" />{isVideoKind ? '仅下载 ONNX 视频套件 (8MB)' : '仅下载 ONNX 套件'}
+                        <CloudArrowDown size={13} weight="bold" />{isVideoKind ? t.tbDlVonnx : t.tbDlOnnx}
                       </button>
                     ) : null}
                     <button
@@ -393,7 +390,7 @@ export default function SuperToolboxDialog({
                       onClick={() => sendNativeMessage('upscaler.download.request', { targets: [isVideoKind ? 'video:all' : 'all'] })}
                       className="btn btn-primary btn-xs h-7 gap-1 rounded-full px-3 text-xs"
                     >
-                      <Sparkle size={12} weight="fill" />{isVideoKind ? '两个视频引擎全部下载' : '两个引擎全部下载'}
+                      <Sparkle size={12} weight="fill" />{isVideoKind ? t.tbDlBothVideo : t.tbDlBothImage}
                     </button>
                   </>
                 )}
@@ -412,7 +409,7 @@ export default function SuperToolboxDialog({
                       </div>
                       {m.installed ? (
                         <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                          <CheckCircle size={13} weight="fill" />已就绪
+                          <CheckCircle size={13} weight="fill" />{t.tbReady}
                         </span>
                       ) : (
                         <button
@@ -437,36 +434,36 @@ export default function SuperToolboxDialog({
         <div className="space-y-4">
           <div className="grid grid-cols-1 items-stretch gap-3.5 md:grid-cols-3">
             <div className="flex h-full flex-col justify-between rounded-2xl border border-base-300/75 bg-base-200/42 p-4">
-              <h3 className="flex items-center gap-2 text-sm font-semibold"><MagnifyingGlass size={16} weight="bold" className="shrink-0 text-primary-ink" />重复壁纸</h3>
+              <h3 className="flex items-center gap-2 text-sm font-semibold"><MagnifyingGlass size={16} weight="bold" className="shrink-0 text-primary-ink" />{t.tbDupTitle}</h3>
               <div className="mt-4">
-                <button type="button" className="btn btn-sm wp-action-btn" disabled={!isNative} onClick={() => { onClose?.(); onOpenDuplicates?.() }}>扫描重复壁纸</button>
+                <button type="button" className="btn btn-sm wp-action-btn" disabled={!isNative} onClick={() => { onClose?.(); onOpenDuplicates?.() }}>{t.tbDupBtn}</button>
               </div>
             </div>
 
             <div className="flex h-full flex-col justify-between rounded-2xl border border-base-300/75 bg-base-200/42 p-4">
-              <h3 className="flex items-center gap-2 text-sm font-semibold"><ShieldWarning size={16} weight="fill" className="shrink-0 text-amber-500" />工坊体检</h3>
+              <h3 className="flex items-center gap-2 text-sm font-semibold"><ShieldWarning size={16} weight="fill" className="shrink-0 text-amber-500" />{t.tbHealthTitle}</h3>
               <div className="mt-4">
-                <button type="button" className="btn btn-sm wp-action-btn" onClick={() => { onClose?.(); onOpenWorkshopHealth?.() }}>开始工坊体检</button>
+                <button type="button" className="btn btn-sm wp-action-btn" onClick={() => { onClose?.(); onOpenWorkshopHealth?.() }}>{t.tbHealthBtn}</button>
               </div>
             </div>
 
             <div className="flex h-full flex-col justify-between rounded-2xl border border-base-300/75 bg-base-200/42 p-4">
               <div>
-                <h3 className="flex items-center gap-2 text-sm font-semibold"><HardDrive size={16} weight="fill" className="shrink-0 text-primary-ink" />目录迁移</h3>
+                <h3 className="flex items-center gap-2 text-sm font-semibold"><HardDrive size={16} weight="fill" className="shrink-0 text-primary-ink" />{t.tbMigrateTitle}</h3>
                 <p className="mt-1 select-text break-all text-xs leading-relaxed text-base-content/68">
-                  {migrationStatus?.workshopRoot ? `当前目录：${migrationStatus.workshopRoot}（${migrationStatus.totalBytes > 0 ? formatBytes(migrationStatus.totalBytes) : '0 B'}）` : '正在检测工坊目录…'}
+                  {migrationStatus?.workshopRoot ? t.tbMigrateCurrent(migrationStatus.workshopRoot, migrationStatus.totalBytes > 0 ? formatBytes(migrationStatus.totalBytes) : '0 B') : t.tbMigrateDetecting}
                 </p>
               </div>
               {migrationStatus?.isJunction ? (
                 <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-500/12 px-3 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                  <span className="min-w-0 truncate">已映射至：{migrationStatus.linkTarget}</span>
-                  <button type="button" className="btn btn-ghost btn-xs shrink-0 gap-1" disabled={!isNative || !migrationStatus.linkTarget} onClick={() => sendNativeMessage('shell.open-path.request', { path: migrationStatus.linkTarget })}><FolderOpen size={13} weight="bold" />打开目录</button>
+                  <span className="min-w-0 truncate">{t.tbMigrateMapped(migrationStatus.linkTarget)}</span>
+                  <button type="button" className="btn btn-ghost btn-xs shrink-0 gap-1" disabled={!isNative || !migrationStatus.linkTarget} onClick={() => sendNativeMessage('shell.open-path.request', { path: migrationStatus.linkTarget })}><FolderOpen size={13} weight="bold" />{t.spOpenDir}</button>
                 </div>
               ) : (
                 <div className="mt-4">
                   <button type="button" className="btn btn-outline btn-primary btn-sm" disabled={!isNative || busy || !migrationStatus?.workshopRoot} onClick={() => sendNativeMessage('toolbox.migration.execute', {})}>
                     {activeTaskKind === 'migration' ? <span className="loading loading-spinner loading-xs" /> : null}
-                    {activeTaskKind === 'migration' ? '正在迁移…' : '迁移到其他磁盘'}
+                    {activeTaskKind === 'migration' ? t.tbMigrateRunning : t.tbMigrateBtn}
                   </button>
                 </div>
               )}
@@ -475,15 +472,15 @@ export default function SuperToolboxDialog({
 
           <div className="rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
             <div className="flex flex-wrap items-center justify-between gap-2.5">
-              <h3 className="flex items-center gap-2 text-sm font-semibold"><FilmStrip size={16} weight="fill" className="shrink-0 text-primary-ink" />视频压缩</h3>
+              <h3 className="flex items-center gap-2 text-sm font-semibold"><FilmStrip size={16} weight="fill" className="shrink-0 text-primary-ink" />{t.tbSlimTitle}</h3>
               <div className="flex items-center gap-1.5">
-                {largeVideos.length > 0 ? <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSelectedVideoIds(allVideosSelected ? [] : largeVideos.map(v => v.id))}>{allVideosSelected ? '清空选择' : '全选'}</button> : null}
+                {largeVideos.length > 0 ? <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSelectedVideoIds(allVideosSelected ? [] : largeVideos.map(v => v.id))}>{allVideosSelected ? t.tbClearSel : t.tbSelectAll}</button> : null}
                 <button
                   type="button" className="btn btn-primary btn-sm" disabled={!isNative || busy || (!activeVideoIds.length && !largeVideos.length)}
                   onClick={() => sendNativeMessage('wallpapers.slim-videos.request', { ids: activeVideoIds.length ? activeVideoIds : largeVideos.map(v => v.id) })}
                 >
                   {activeTaskKind === 'slim-videos' ? <span className="loading loading-spinner loading-xs" /> : null}
-                  {activeTaskKind === 'slim-videos' ? '正在压缩…' : activeVideoIds.length > 0 ? `压缩已选 (${activeVideoIds.length})` : `全部压缩 (${largeVideos.length})`}
+                  {activeTaskKind === 'slim-videos' ? t.tbSlimming : activeVideoIds.length > 0 ? t.tbSlimSelected(activeVideoIds.length) : t.tbSlimAll(largeVideos.length)}
                 </button>
               </div>
             </div>
@@ -506,7 +503,7 @@ export default function SuperToolboxDialog({
                   )
                 })}
               </div>
-            ) : <p className="mt-3 text-xs text-base-content/68">当前壁纸库内暂无超过 35 MB 的大体积视频文件。</p>}
+            ) : <p className="mt-3 text-xs text-base-content/68">{t.tbNoLargeVideo}</p>}
           </div>
         </div>
       ) : null}
@@ -515,20 +512,20 @@ export default function SuperToolboxDialog({
         <div className="rounded-2xl border border-base-300/75 bg-base-200/42 p-5">
           <div className="flex flex-wrap items-center gap-2">
             <Vault size={17} weight="fill" className="shrink-0 text-primary-ink" />
-            <h3 className="text-sm font-semibold">收藏离线备份</h3>
-            <span className="rounded-full bg-base-300/60 px-2.5 py-0.5 text-[11px] font-medium text-base-content/75 tabular-nums">已收藏 {liveFavoriteIds.length} 项 · 已备份 {archivedFavoriteCount} 项</span>
+            <h3 className="text-sm font-semibold">{t.tbArchiveTitle}</h3>
+            <span className="rounded-full bg-base-300/60 px-2.5 py-0.5 text-[11px] font-medium text-base-content/75 tabular-nums">{t.tbArchiveStats(liveFavoriteIds.length, archivedFavoriteCount)}</span>
           </div>
-          {migrationStatus?.archiveDirectory ? <p className="mt-2 select-text break-all text-xs text-base-content/68">备份目录：{migrationStatus.archiveDirectory}</p> : null}
+          {migrationStatus?.archiveDirectory ? <p className="mt-2 select-text break-all text-xs text-base-content/68">{t.tbArchiveDir(migrationStatus.archiveDirectory)}</p> : null}
           <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" className="btn btn-primary btn-sm" disabled={!isNative || busy || !unarchivedFavoriteIds.length} onClick={() => sendNativeMessage('wallpapers.archive-offline.request', { ids: unarchivedFavoriteIds })}>
                 {activeTaskKind === 'archive' ? <span className="loading loading-spinner loading-xs" /> : null}{archiveButtonLabel}
               </button>
-              <button type="button" className="btn btn-sm wp-action-btn gap-1.5" disabled={!isNative} onClick={() => sendNativeMessage('wallpapers.open-archive-dir.request', {})}><FolderOpen size={15} weight="bold" />打开目录</button>
+              <button type="button" className="btn btn-sm wp-action-btn gap-1.5" disabled={!isNative} onClick={() => sendNativeMessage('wallpapers.open-archive-dir.request', {})}><FolderOpen size={15} weight="bold" />{t.spOpenDir}</button>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs text-base-content/65">卡片备份角标</span>
-              <SegmentedControl layoutId="archive-badge-pill" ariaLabel="卡片备份角标显示方式" options={BADGE_OPTIONS} value={Boolean(settings?.showArchivedBadge)} itemClassName="text-xs" onChange={showArchivedBadge => persistSettings?.({ showArchivedBadge })} />
+              <span className="text-xs text-base-content/65">{t.tbArchiveBadgeLabel}</span>
+              <SegmentedControl layoutId="archive-badge-pill" ariaLabel={t.tbArchiveBadgeLabel} options={[{ value: false, label: t.tbBadgeHide }, { value: true, label: t.tbBadgeShow }]} value={Boolean(settings?.showArchivedBadge)} itemClassName="text-xs" onChange={showArchivedBadge => persistSettings?.({ showArchivedBadge })} />
             </div>
           </div>
         </div>
@@ -539,12 +536,12 @@ export default function SuperToolboxDialog({
           ext={inferExtFromTask(taskProgress?.message, 'unpack')}
           status={activeTaskKind === 'unpack' ? 'active' : recentDoneKind === 'unpack' ? 'done' : 'idle'}
           progress={activeTaskKind === 'unpack' ? taskProgress?.overallPercent ?? null : recentDoneKind === 'unpack' ? 100 : 0}
-          heading={activeTaskKind === 'unpack' ? '正在解包场景素材…' : recentDoneKind === 'unpack' ? '素材解包已完成' : '解包 .pkg / .tex 素材包'}
+          heading={activeTaskKind === 'unpack' ? t.tbUnpackActive : recentDoneKind === 'unpack' ? t.tbUnpackDone : t.tbUnpackIdle}
           subtitle={activeTaskKind === 'unpack'
-            ? (taskProgress?.message || '移动鼠标可引导粒子流汇入像素文档')
+            ? (taskProgress?.message || t.tbUnpackActiveSub)
             : recentDoneKind === 'unpack'
-              ? '已将里面的图片与素材导出到所选目录。'
-              : '选取本地 Wallpaper Engine 场景资源包或贴图文件，将里面的图片与素材还原导出到指定目录。'}
+              ? t.tbUnpackDoneSub
+              : t.tbUnpackIdleSub}
           cancellable={taskProgress?.cancellable !== false}
           cancelling={cancelling}
           onCancel={onCancelTask}
@@ -556,7 +553,7 @@ export default function SuperToolboxDialog({
               className="btn btn-primary btn-sm h-8 gap-1.5 rounded-full px-4"
             >
               {activeTaskKind === 'unpack' ? <span className="loading loading-spinner loading-xs" /> : <Package size={14} weight="bold" />}
-              <span>{activeTaskKind === 'unpack' ? '正在解包…' : '选择文件解包'}</span>
+              <span>{activeTaskKind === 'unpack' ? t.tbUnpackRunningBtn : t.tbUnpackBtn}</span>
             </button>
           }
         />

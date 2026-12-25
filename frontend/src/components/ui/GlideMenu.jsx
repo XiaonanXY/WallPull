@@ -62,7 +62,7 @@ export default function GlideMenu({
   })
 
   useLayoutEffect(() => {
-    if (phase !== 'open' || !menuRef.current || !rootRef.current) return
+    if (phase !== 'open' || !menuRef.current || !rootRef.current) return undefined
     const el = menuRef.current
     const r = rootRef.current.getBoundingClientRect()
     const need = el.offsetHeight + 8
@@ -75,16 +75,17 @@ export default function GlideMenu({
     )
     el.style.transitionDuration = instant.current ? '0ms' : ''
     el.dataset.state = 'closed'
-    void el.offsetHeight
-    el.dataset.state = 'open'
     const p = pillRef.current
     if (p) {
       p.style.transition = 'none'
       p.style.transform = 'translateY(0px)'
       p.style.opacity = '0'
-      void p.offsetHeight
-      p.style.transition = ''
     }
+    const raf = globalThis.requestAnimationFrame(() => {
+      if (el.isConnected) el.dataset.state = 'open'
+      if (p && p.isConnected) p.style.transition = ''
+    })
+    return () => globalThis.cancelAnimationFrame(raf)
   }, [phase, placement])
 
   const getRowOffset = useCallback(actionIndex => {
@@ -135,7 +136,7 @@ export default function GlideMenu({
   const runAction = (actionIndex, viaKey) => {
     const row = actionRows[actionIndex]
     if (!row || row.disabled) return
-    close('instant')
+    close('pop')
     if (viaKey) triggerRef.current?.focus({ preventScroll: true })
     else triggerRef.current?.blur()
     row.onSelect?.()

@@ -11,8 +11,10 @@
   },
   "dependencies": {
     "@phosphor-icons/react": "^2.1.10",
+    "lucide-react-motion": "^0.5.1",
     "misans": "^5.0.0",
     "motion": "^12.42.2",
+    "qrcode-generator": "^2.0.4",
     "react": "^19.2.7",
     "react-dom": "^19.2.7"
   },

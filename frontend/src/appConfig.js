@@ -84,7 +84,7 @@ export const GALLERY_LIVE_SCENE_MODES = [
 
 export const APP_INFO = {
   name: 'WallPull',
-  version: '1.0.5',
+  version: '1.0.8',
   author: 'Xiaonan',
   license: 'GNU GPL-3.0',
   repoUrl: 'https://github.com/XiaonanXY/WallPull',
@@ -104,7 +104,7 @@ export const DEFAULT_SETTINGS = {
   showArchivedBadge: false,
   favoriteIds: [], localsendEnabled: true, localsendAlias: 'WallPull PC',
   mediaFilter: 'all', specFilter: 'all', ratingFilter: 'all', sortBy: 'default', colorFilter: null,
-  customFfmpegPath: null, galleryCardLayout: 'square', gallery2dPreviewMode: 'all', customTitles: {}, hiddenIds: [],
+  customFfmpegPath: null, galleryCardLayout: 'square', gallery2dPreviewMode: 'all', enable2dLiveRender: false, customTitles: {}, hiddenIds: [],
 }
 
 export const MOCK_WALLPAPERS = Array.from({ length: 18 }, (_, i) => ({

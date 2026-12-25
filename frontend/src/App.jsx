@@ -1,7 +1,7 @@
 import { Suspense, lazy, startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowsClockwise, CheckSquare, DownloadSimple, Eye, EyeSlash, FadersHorizontal,
-  FolderOpen, GearSix, Heart, PaperPlaneTilt, Toolbox, Trash, UploadSimple, WarningCircle, X,
+  CheckSquare, DownloadSimple,
+  FolderOpen, Heart, PaperPlaneTilt, Trash, WarningCircle, X,
 } from '@phosphor-icons/react'
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'motion/react'
 import CardContextMenu from './components/CardContextMenu.jsx'
@@ -13,15 +13,18 @@ import WallpaperDetailDialog from './components/WallpaperDetailDialog.jsx'
 import WallpaperGalleryGrid from './components/WallpaperGalleryGrid.jsx'
 import WallpaperLensOverlay from './components/WallpaperLensOverlay.jsx'
 import AnimatedPagination from './components/ui/AnimatedPagination.jsx'
+import AppIcon from './components/ui/AppIcon.jsx'
 import BlurDistanceTabs from './components/ui/BlurDistanceTabs.jsx'
 import FloatingActivityIsland from './components/ui/FloatingActivityIsland.jsx'
+import LanguageMenu from './components/ui/LanguageMenu.jsx'
 import { EmptyGalleryPixelStage } from './components/ui/PixelFlowShowcase.jsx'
 import SeekSearch from './components/ui/SeekSearch.jsx'
+import { getT, useI18n } from './i18n/index.jsx'
 import StackedToaster from './components/ui/StackedToaster.jsx'
 import ThemeToggleIcon from './components/ui/ThemeToggleIcon.jsx'
 import LatticeLoader from './components/reactbits/LatticeLoader.jsx'
+import ClickPulse from './components/ui/ClickPulse.jsx'
 import ShinyText from './components/reactbits/ShinyText.jsx'
-import TargetCursor from './components/reactbits/TargetCursor.jsx'
 import TechText from './components/reactbits/TechText.jsx'
 import useNativeBridge from './hooks/useNativeBridge.js'
 import { hasHigherOverlayLayer } from './hooks/useEscapeLayer.js'
@@ -78,7 +81,6 @@ const [
 const ZH_COLLATOR = new Intl.Collator('zh-CN')
 const EMPTY_COLOR_COUNTS = { dark: 0, light: 0, blue: 0, purple: 0, green: 0, warm: 0 }
 const CAPTION_BTN = 'wv-caption-btn inline-flex h-12 w-[46px] items-center justify-center border-0 bg-transparent text-base-content/80 outline-none transition-colors'
-const CURSOR_TARGETS = ".holo-card__rotor, .fusion-magnet-inner, .wp-sek-skin, .wp-compare-knob, button:not(.wake-slider__handle):not(.wv-caption-btn):not(.wp-sek-hit):not(.wp-sek-clear):not(:disabled), input:not([type='range']):not(.wp-sek-field):not(:disabled), .glide-select__trigger:not(:disabled), .glide-select__option"
 
 function LazyDialog({ mounted, children }) {
   return mounted ? <Suspense fallback={null}>{children}</Suspense> : null
@@ -110,24 +112,25 @@ function LibraryStatusBadges({ loading, isDark, sparkColor }) {
         <ShinyText text={status} color={isDark ? '#a0a0b4' : '#6d5f7c'} shineColor={isDark ? '#ffffff' : sparkColor} speed={1.8} />
       ) : null}
       {!loading && colorIndexProgress.running ? (
-        <LatticeLoader pattern="dots" cellSize={3.5} gap={1.5} fontSize={12} color={sparkColor} label={`色彩索引 ${colorIndexProgress.indexed}/${colorIndexProgress.total}`} />
+        <LatticeLoader pattern="dots" cellSize={3.5} gap={1.5} fontSize={12} color={sparkColor} label={getT().colorIndexing(colorIndexProgress.indexed, colorIndexProgress.total)} />
       ) : null}
     </div>
   )
 }
 
 function WindowCaptionButtons({ isMaximized, sendNativeMessage }) {
+  const { t } = useI18n()
   const buttons = [
-    { msg: 'window.minimize', label: '最小化', cls: 'hover:bg-base-content/8 hover:text-base-content', icon: <path d="M0 5h10" stroke="currentColor" strokeWidth="1" /> },
+    { msg: 'window.minimize', label: t.winMin, cls: 'hover:bg-base-content/8 hover:text-base-content', icon: <path d="M0 5h10" stroke="currentColor" strokeWidth="1" /> },
     {
       msg: 'window.toggle-maximize',
-      label: isMaximized ? '还原窗口' : '最大化',
+      label: isMaximized ? t.winRestore : t.winMax,
       cls: 'hover:bg-base-content/8 hover:text-base-content',
       icon: isMaximized
         ? <><rect x="0.5" y="2.5" width="7" height="7" stroke="currentColor" strokeWidth="1" /><path d="M2.5 2.5V0.5H9.5V7.5H7.5" stroke="currentColor" strokeWidth="1" /></>
         : <rect x="0.5" y="0.5" width="9" height="9" stroke="currentColor" strokeWidth="1" />,
     },
-    { msg: 'window.close', label: '关闭', cls: 'hover:bg-[#c42b1c] hover:text-white', icon: <path d="M1 1l8 8M9 1L1 9" stroke="currentColor" strokeWidth="1.05" /> },
+    { msg: 'window.close', label: t.winClose, cls: 'hover:bg-[#c42b1c] hover:text-white', icon: <path d="M1 1l8 8M9 1L1 9" stroke="currentColor" strokeWidth="1.05" /> },
   ]
   return (
     <div className="absolute top-0 right-0 flex h-12 items-stretch" style={{ WebkitAppRegion: 'no-drag' }}>
@@ -141,6 +144,7 @@ function WindowCaptionButtons({ isMaximized, sendNativeMessage }) {
 }
 
 export default function App() {
+  const { lang, t } = useI18n()
   const [page, setPage] = useState('library')
   const [filter, setFilter] = useState('all')
   const [filterTransitionDir, setFilterTransitionDir] = useState(1)
@@ -200,8 +204,9 @@ export default function App() {
       && (!payload?.wallpaperId || upscaleTargetRef.current.item?.id === payload.wallpaperId)
       && (upscaleTargetRef.current.assetIndex ?? null) === completedAssetIdx
     const dims = payload?.width && payload?.height ? `${payload.width}×${payload.height}` : ''
-    const kindTitle = payload?.isVideo ? 'AI 视频超分完成' : payload?.isScene ? '2D 逐层超分完成' : 'AI 图片超分完成'
-    const layerTag = payload?.isScene && payload?.upscaledLayers ? `已超分 ${payload.upscaledLayers} 层` : ''
+    const curT = getT()
+    const kindTitle = payload?.isVideo ? curT.toastUpscaleVideoDone : payload?.isScene ? curT.toastUpscaleSceneDone : curT.toastUpscaleImageDone
+    const layerTag = payload?.isScene && payload?.upscaledLayers ? curT.toastUpscaleLayers(payload.upscaledLayers) : ''
     const summaryBits = [layerTag, dims].filter(Boolean).join(' · ')
     const wpTitle = bgUpscaleTargetRef.current?.item?.title || ''
     if (isOpenForSame) {
@@ -212,14 +217,14 @@ export default function App() {
       setCompletedTask({
         kind: 'upscale',
         title: kindTitle,
-        subtitle: [summaryBits, wpTitle].filter(Boolean).join(' · ') || '点击查看并保存成品',
-        actionLabel: '查看并保存',
+        subtitle: [summaryBits, wpTitle].filter(Boolean).join(' · ') || curT.toastViewSaveSub,
+        actionLabel: curT.toastViewSave,
         wallpaperId: payload?.wallpaperId ?? bgUpscaleTargetRef.current?.item?.id ?? null,
       })
       dismissToastsByActionKind('open-upscale-result')
       showToast(
-        `${kindTitle}${summaryBits ? `（${summaryBits}）` : ''}，点此查看并保存`,
-        { actionLabel: '查看并保存', actionKind: 'open-upscale-result', persistent: true },
+        `${kindTitle}${summaryBits ? ` (${summaryBits})` : ''}`,
+        { actionLabel: curT.toastViewSave, actionKind: 'open-upscale-result', persistent: true },
       )
     }
   }, [])
@@ -231,13 +236,14 @@ export default function App() {
       clearCompletedTask('scene-record')
       dismissToastsByActionKind('open-scene-record-result')
     } else {
+      const curT = getT()
       const dims = payload?.width && payload?.height ? `${payload.width}×${payload.height}` : ''
       const wpTitle = payload?.title || bgSceneRecordTargetRef.current?.title || ''
       setCompletedTask({
         kind: 'scene-record',
-        title: '动态视频录制完成',
-        subtitle: [dims, wpTitle].filter(Boolean).join(' · ') || '点击查看录制成品',
-        actionLabel: '查看结果',
+        title: curT.toastRecordDone,
+        subtitle: [dims, wpTitle].filter(Boolean).join(' · ') || curT.toastRecordSub,
+        actionLabel: curT.toastViewResult,
         wallpaperId: payload?.wallpaperId ?? bgSceneRecordTargetRef.current?.id ?? null,
       })
     }
@@ -433,15 +439,16 @@ export default function App() {
     setCheckingUpdate(true)
     if (isNative) { sendNativeMessage('app.check-update.request', { currentVersion: meta.appVersion }); return }
     try {
+      const curT = getT()
       const resp = await globalThis.fetch('https://api.github.com/repos/XiaonanXY/WallPull/releases/latest', { headers: { Accept: 'application/vnd.github+json' } })
-      if (resp.status === 403) { showToast('GitHub API 当前触发频率限制，请点击「GitHub 链接」查看最新版本', { status: 'error', actionLabel: '前往发布页', actionUrl: APP_INFO.releasesUrl }); return }
-      if (!resp.ok) throw new Error(`检查更新失败（状态码 ${resp.status}）`)
+      if (resp.status === 403) { showToast(curT.toastUpdateRateLimit, { status: 'error', actionLabel: curT.toastGoReleases, actionUrl: APP_INFO.releasesUrl }); return }
+      if (!resp.ok) throw new Error(curT.toastUpdateStatusErr(resp.status))
       const data = await resp.json(), tag = String(data?.tag_name || '').trim()
-      if (!tag) throw new Error('GitHub 响应中缺少版本号信息。')
+      if (!tag) throw new Error(curT.toastUpdateMissingTag)
       if (isNewerVersion(tag, meta.appVersion)) {
-        showToast(`发现新版本 ${tag}（当前 v${meta.appVersion}）`, { actionLabel: '前往发布页', actionUrl: data?.html_url || APP_INFO.releasesUrl })
-      } else showToast(`当前已是最新版本（v${meta.appVersion}）`)
-    } catch (err) { showToast(err?.message || '无法连接到 GitHub 检查更新，请稍后再试。', { status: 'error' }) }
+        showToast(curT.toastUpdateFound(tag, meta.appVersion), { actionLabel: curT.toastGoReleases, actionUrl: data?.html_url || APP_INFO.releasesUrl })
+      } else showToast(curT.toastUpdateLatest(meta.appVersion))
+    } catch (err) { showToast(err?.message || getT().toastUpdateFail, { status: 'error' }) }
     finally { setCheckingUpdate(false) }
   }, [checkingUpdate, isNative, meta.appVersion, sendNativeMessage, setCheckingUpdate])
 
@@ -451,7 +458,7 @@ export default function App() {
     if (!info || cur.downloading || !isNative || !info.downloadUrl) return
     setCloudUpdateState(prev => ({
       ...prev, downloading: true, error: '',
-      progress: { stage: 'connecting', message: '正在连接 GitHub Releases 下载服务器…', downloadedBytes: 0, totalBytes: info.assetSize || 0, percent: 0, bytesPerSecond: 0 },
+      progress: { stage: 'connecting', message: getT().toastConnectingUpdate, downloadedBytes: 0, totalBytes: info.assetSize || 0, percent: 0, bytesPerSecond: 0 },
     }))
     sendNativeMessage('app.update.download.request', {
       latestTag: info.latestTag, downloadUrl: info.downloadUrl, sha256Url: info.sha256Url || null, assetSize: info.assetSize || null,
@@ -594,13 +601,15 @@ export default function App() {
   const safePage = Math.min(currentPage, pageCount)
   const visibleWallpapers = useMemo(() => filteredWallpapers.slice((safePage - 1) * pageSize, safePage * pageSize), [filteredWallpapers, pageSize, safePage])
 
+  const enable2dLiveRender = Boolean(settings.enable2dLiveRender)
+
   useEffect(() => {
-    if (!isNative || !visibleWallpapers.length) return
+    if (!enable2dLiveRender || !isNative || !visibleWallpapers.length) return
     const missingIds = visibleWallpapers
       .filter(w => w.originalType === 'scene' && w.canRunOriginal && w.type !== 'video' && !w.sceneCardClipUrl)
       .map(w => w.id)
     if (missingIds.length) sendNativeMessage('wallpapers.scene-clip.prioritize', { ids: missingIds })
-  }, [isNative, sendNativeMessage, visibleWallpapers])
+  }, [enable2dLiveRender, isNative, sendNativeMessage, visibleWallpapers])
 
   useEffect(() => {
     const syncHidden = () => {
@@ -751,7 +760,7 @@ export default function App() {
     const cur = Array.isArray(savedSettingsRef.current.favoriteIds) ? savedSettingsRef.current.favoriteIds : []
     const exists = cur.includes(id)
     persistSettings({ favoriteIds: exists ? cur.filter(v => v !== id) : [...cur, id] })
-    showToast(exists ? '已取消收藏' : '已加入收藏 ♥')
+    showToast(exists ? getT().toastFavRemoved : getT().toastFavAdded)
   }, [persistSettings, savedSettingsRef])
 
   const saveCustomTitle = useCallback((id, nextAlias) => {
@@ -766,7 +775,7 @@ export default function App() {
       const baseOrig = prev.originalTitle || prev.title
       return clean ? { ...prev, originalTitle: baseOrig, title: clean } : { ...prev, originalTitle: undefined, title: baseOrig }
     })
-    showToast(clean ? `已更新备注名：${clean}` : '已恢复原始壁纸名称')
+    showToast(clean ? getT().toastRenamed(clean) : getT().toastRenameReset)
   }, [persistSettings, savedSettingsRef])
 
   const toggleHiddenWallpaper = useCallback(itemOrIds => {
@@ -778,7 +787,7 @@ export default function App() {
     const next = allHidden ? cur.filter(id => !ids.includes(id)) : [...new Set([...cur, ...ids])]
     persistSettings({ hiddenIds: next })
     setSelectedIds(prev => prev.filter(id => !ids.includes(id)))
-    showToast(allHidden ? `已恢复显示 ${ids.length} 项壁纸` : `已隐藏 ${ids.length} 项壁纸（可在「筛选与排序」中随时找回）`)
+    showToast(allHidden ? getT().toastUnhidden(ids.length) : getT().toastHidden(ids.length))
   }, [persistSettings, savedSettingsRef])
 
   const openWorkshopHealth = useCallback((checkOnline = true) => {
@@ -846,7 +855,7 @@ export default function App() {
   const handleStudioPreviewChange = useCallback((wallpaperId, layerIndices) => { if (!isNative || !wallpaperId) return; setStudioState(p => (p.open ? { ...p, rendering: true } : p)); sendNativeMessage('wallpapers.scene-studio.preview', { id: wallpaperId, layerIndices }) }, [isNative, sendNativeMessage, setStudioState])
   const handleStudioExport = useCallback(payload => { if (isNative) sendNativeMessage('wallpapers.scene-studio.export', payload) }, [isNative, sendNativeMessage])
   const openDuplicateInspector = useCallback(() => { setDupState({ open: true, loading: isNative, error: '', result: isNative ? null : { groups: [], totalReclaimableBytes: 0, scannedCount: 0 } }); if (isNative) sendNativeMessage('wallpapers.duplicates.scan', {}) }, [isNative, sendNativeMessage, setDupState])
-  const handleCaptureVideoFrame = useCallback((videoEl, item) => { try { setFrameCaptureState({ capture: captureVideoFrameToPng(videoEl), heading: `${item?.title || '视频'} · 截帧`, suggestedName: item?.title || 'wallpull-frame' }) } catch (err) { showToast(err?.message || '截取当前视频帧失败') } }, [])
+  const handleCaptureVideoFrame = useCallback((videoEl, item) => { try { setFrameCaptureState({ capture: captureVideoFrameToPng(videoEl), heading: `${item?.title || getT().mediaVideo} · ${getT().dtCaptureFrame}`, suggestedName: item?.title || 'wallpull-frame' }) } catch (err) { showToast(err?.message || getT().toastFrameFail) } }, [])
   const handlePngAction = useCallback((mode, dataUrl, stem) => { if (isNative && dataUrl) sendNativeMessage('media.png-action.request', { mode, dataUrl, stem }) }, [isNative, sendNativeMessage])
 
   const handleCropAction = useCallback((mode, rect, stem) => {
@@ -940,20 +949,17 @@ export default function App() {
     exit: dir => (reduceMotion ? { opacity: 0 } : { opacity: 0, x: -dir * 28, pointerEvents: 'none' }),
   }
 
+  const translatedTypeFilters = useMemo(() => ([
+    { value: 'all', label: t.filterAll },
+    { value: 'image', label: t.filterImage },
+    { value: 'video', label: t.filterVideo },
+    { value: 'favorite', label: t.filterFav },
+  ]), [t.filterAll, t.filterFav, t.filterImage, t.filterVideo])
+
   return (
     <MotionConfig reducedMotion="user">
       <ClickSpark sparkColor={sparkColor} sizePercent={sparkSize}>
-        <TargetCursor
-          targetSelector={CURSOR_TARGETS}
-          cursorColor={isDark ? '#f8fafc' : '#18181b'}
-          haloColor={isDark ? 'rgba(0, 0, 0, 0.72)' : 'rgba(255, 255, 255, 0.9)'}
-          hoverDuration={0.14}
-          size={30}
-          cornerSize={10}
-          thickness={2.5}
-          padding={5}
-          matchRadius
-        />
+        <ClickPulse />
         <WallpaperLensOverlay />
         <div className="app-shell flex h-full flex-col bg-base-100 text-base-content">
           <header className={`navbar relative ${anyModalOpen ? 'z-30' : 'z-49'} flex h-12 min-h-12 shrink-0 items-center justify-between gap-2 border-b border-transparent pl-8 pr-40`}>
@@ -979,7 +985,7 @@ export default function App() {
                 aria-expanded={localImportState.open}
                 onClick={() => setLocalImportState(prev => ({ ...prev, open: !prev.open, error: '' }))}
               >
-                <UploadSimple size={15} weight={localImportState.open ? 'fill' : 'bold'} />导入
+                <AppIcon name="upload" size={16} /><span key={`imp-${lang}`} className="wp-lang-text-swap">{t.import}</span>
               </button>
               <button
                 type="button"
@@ -987,33 +993,31 @@ export default function App() {
                 aria-expanded={toolboxOpen}
                 onClick={() => setToolboxOpen(p => !p)}
               >
-                <Toolbox size={15} weight={toolboxOpen ? 'fill' : 'bold'} />工具箱
+                <AppIcon name="toolbox" size={16} /><span key={`tb-${lang}`} className="wp-lang-text-swap">{t.toolbox}</span>
               </button>
-              <span className="tooltip tooltip-bottom inline-flex items-center" data-tip={isDark ? '切换到浅色模式' : '切换到暗色模式'}>
-                <button
-                  type="button"
-                  data-wp-ripple-trigger="true"
-                  data-wp-theme-toggle-btn="true"
-                  className="btn btn-ghost btn-sm h-8 w-8 min-w-0 rounded-full px-0"
-                  aria-label={isDark ? '切换到浅色模式' : '切换到暗色模式'}
-                  onPointerDown={e => { if (e.button === 0) { e.preventDefault(); handleAnimatedThemeSwitch('toggle', e.currentTarget) } }}
-                  onClick={e => { if (e.detail === 0) handleAnimatedThemeSwitch('toggle', e.currentTarget) }}
-                >
-                  <ThemeToggleIcon size={16} />
-                </button>
-              </span>
-              <span className="tooltip tooltip-bottom inline-flex items-center" data-tip={page === 'settings' ? '返回壁纸库' : '打开设置'}>
-                <button
-                  type="button"
-                  className={`group btn btn-sm h-8 w-8 min-w-0 rounded-full px-0 ${page === 'settings' ? 'bg-primary/14 text-primary-ink' : 'btn-ghost'}`}
-                  aria-label="打开设置" aria-expanded={page === 'settings'}
-                  onClick={() => { flushThemeRippleSession(); if (page === 'settings') closeSettings(); else setPage('settings') }}
-                >
-                  <span className={`inline-flex transition-transform duration-300 ease-out ${page === 'settings' ? 'rotate-45' : 'group-hover:rotate-45'}`}>
-                    <GearSix size={16} weight={page === 'settings' ? 'fill' : 'bold'} />
-                  </span>
-                </button>
-              </span>
+              <button
+                type="button"
+                data-wp-ripple-trigger="true"
+                data-wp-theme-toggle-btn="true"
+                className="btn btn-ghost btn-sm h-8 w-8 min-w-0 rounded-full px-0"
+                aria-label={isDark ? t.switchLight : t.switchDark}
+                onPointerDown={e => { if (e.button === 0) { e.preventDefault(); handleAnimatedThemeSwitch('toggle', e.currentTarget) } }}
+                onClick={e => { if (e.detail === 0) handleAnimatedThemeSwitch('toggle', e.currentTarget) }}
+              >
+                <ThemeToggleIcon size={16} />
+              </button>
+              <button
+                type="button"
+                data-wp-settings-toggle="true"
+                className={`group btn btn-sm h-8 w-8 min-w-0 rounded-full px-0 ${page === 'settings' ? 'bg-primary/14 text-primary-ink' : 'btn-ghost'}`}
+                aria-label={page === 'settings' ? t.backToLibrary : t.settings}
+                aria-expanded={page === 'settings'}
+                onClick={() => { flushThemeRippleSession(); if (page === 'settings') closeSettings(); else setPage('settings') }}
+              >
+                <span className={`inline-flex transition-transform duration-300 ease-out ${page === 'settings' ? 'rotate-45' : 'group-hover:rotate-45'}`}>
+                  <AppIcon name="settings" size={17} />
+                </span>
+              </button>
               <button
                 className="group btn btn-ghost btn-sm gap-1.5"
                 type="button"
@@ -1023,12 +1027,13 @@ export default function App() {
                 {loading ? (
                   <span className="loading loading-spinner loading-xs" />
                 ) : (
-                  <span className="inline-flex transition-transform duration-300 ease-out group-hover:rotate-180">
-                    <ArrowsClockwise size={14} weight="bold" />
+                  <span className="inline-flex">
+                    <AppIcon name="refresh" size={15} />
                   </span>
                 )}
-                重新扫描
+                <span key={`rs-${lang}`} className="wp-lang-text-swap">{t.rescan}</span>
               </button>
+              <LanguageMenu />
             </div>
             {isNative && meta.customCaptionButtons ? <WindowCaptionButtons isMaximized={meta.isMaximized} sendNativeMessage={sendNativeMessage} /> : null}
           </header>
@@ -1037,16 +1042,16 @@ export default function App() {
             <main className="library-main relative mx-auto flex min-h-0 w-full max-w-[1600px] flex-1 flex-col gap-6 px-8 py-6">
               <section className="library-heading flex shrink-0 items-end justify-between gap-6">
                 <div>
-                  <h1 className="wp-shiny-text inline-block text-2xl font-semibold">本机壁纸</h1>
+                  <h1 key={`h-${lang}`} className="wp-shiny-text wp-lang-text-swap inline-block text-2xl font-semibold">{t.libraryTitle}</h1>
                   <LibraryStatusBadges loading={loading} isDark={isDark} sparkColor={sparkColor} />
                 </div>
                 <div className="library-controls flex flex-wrap items-center justify-end gap-2.5">
-                  <BlurDistanceTabs items={TYPE_FILTERS} value={filter} onChange={mediaFilter => updateFilterPreferences({ mediaFilter })} ariaLabel="壁纸类型" />
-                  <SeekSearch ref={searchInputRef} value={query} onChange={setQuery} paused={anyModalOpen} placeholder="搜索标题或 ID (Ctrl+F)" ariaLabel="搜索壁纸" />
+                  <BlurDistanceTabs items={translatedTypeFilters} value={filter} onChange={mediaFilter => updateFilterPreferences({ mediaFilter })} ariaLabel={t.typeLabel} />
+                  <SeekSearch ref={searchInputRef} value={query} onChange={setQuery} paused={anyModalOpen} placeholder={t.searchPlaceholder} ariaLabel={t.searchPlaceholder} />
                   {activeColorBucket ? (
-                    <button type="button" aria-label={`清除主色调筛选：${activeColorBucket.label}`} onClick={() => updateFilterPreferences({ colorFilter: null })} className="inline-flex h-[34px] items-center gap-1.5 rounded-full border border-base-300/80 bg-base-200/75 px-2.5 text-xs font-medium text-base-content/85 transition-colors hover:bg-base-200">
+                    <button type="button" aria-label={t.clearColorFilter(t.colorLabels?.[activeColorBucket.value] || activeColorBucket.label)} onClick={() => updateFilterPreferences({ colorFilter: null })} className="inline-flex h-[34px] items-center gap-1.5 rounded-full border border-base-300/80 bg-base-200/75 px-2.5 text-xs font-medium text-base-content/85 transition-colors hover:bg-base-200">
                       <span className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-black/15" style={{ backgroundColor: activeColorBucket.swatch }} />
-                      <span>{activeColorBucket.label}</span><X size={12} weight="bold" className="text-base-content/68" />
+                      <span>{t.colorLabels?.[activeColorBucket.value] || activeColorBucket.label}</span><X size={12} weight="bold" className="text-base-content/68" />
                     </button>
                   ) : null}
                   <div ref={filterPopoverRef} className="relative">
@@ -1056,9 +1061,9 @@ export default function App() {
                       className={`btn btn-sm h-[34px] min-h-[34px] gap-1.5 ${activeFilterCount > 0 ? 'bg-primary/12 text-primary-ink border border-primary/28 pr-2.5 pl-3' : filterPopoverOpen ? 'bg-base-100 text-primary-ink border border-primary/35 shadow-xs' : 'btn-ghost'}`}
                     >
                       <span className={`inline-flex transition-transform duration-200 ease-out ${filterPopoverOpen ? 'rotate-90' : ''}`}>
-                        <FadersHorizontal size={15} weight="bold" />
+                        <AppIcon name="filter" size={16} />
                       </span>
-                      <span>筛选与排序</span>
+                      <span key={`fs-${lang}`} className="wp-lang-text-swap">{t.filterSort}</span>
                       {activeFilterCount > 0 ? (
                         <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-primary px-1 text-[11px] font-bold text-primary-content tabular-nums" style={{ lineHeight: 1 }}>
                           <span className="block" style={{ lineHeight: 1, transform: 'translateY(1px)', textBoxTrim: 'trim-both', textBoxEdge: 'cap alphabetic' }}>{activeFilterCount}</span>
@@ -1082,10 +1087,10 @@ export default function App() {
               {showHiddenOnly ? (
                 <div className="flex shrink-0 items-center justify-between gap-3 rounded-xl border border-primary/25 bg-primary/8 px-4 py-2 text-xs">
                   <span className="inline-flex items-center gap-2 font-medium text-primary-ink">
-                    <EyeSlash size={15} weight="bold" />正在查看已隐藏壁纸（共 {hiddenCount} 项）· 右键卡片可恢复显示
+                    <AppIcon name="eyeClosed" size={15} />{t.hiddenBanner(hiddenCount)}
                   </span>
                   <button type="button" onClick={() => setShowHiddenOnly(false)} className="btn btn-xs btn-primary rounded-full px-3">
-                    <Eye size={12} weight="bold" />返回壁纸库
+                    <AppIcon name="eye" size={13} />{t.backToLibrary}
                   </button>
                 </div>
               ) : null}
@@ -1094,8 +1099,8 @@ export default function App() {
                 <div role="alert" className="flex shrink-0 items-center justify-between gap-4 rounded-xl border border-error/25 bg-error/8 px-4 py-3 text-sm text-error">
                   <div className="flex items-center gap-2"><WarningCircle size={18} weight="fill" /><span>{errorMessage}</span></div>
                   <div className="flex items-center gap-2">
-                    <button type="button" className="btn btn-sm btn-primary" onClick={() => requestScan(true)}>重试扫描</button>
-                    <button type="button" className="btn btn-sm btn-ghost" onClick={() => setErrorMessage(null)}>忽略</button>
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => requestScan(true)}>{t.retryScan}</button>
+                    <button type="button" className="btn btn-sm btn-ghost" onClick={() => setErrorMessage(null)}>{t.ignore}</button>
                   </div>
                 </div>
               ) : null}
@@ -1107,7 +1112,7 @@ export default function App() {
                       <motion.div key="gallery-grid" custom={filterTransitionDir} className="flex min-h-0 flex-1 flex-col" variants={galleryVariants} initial="enter" animate="center" exit="exit" transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}>
                         <WallpaperGalleryGrid
                           items={visibleWallpapers} mode={settings.cardMode} dragMode={settings.cardDragMode || 'spline'} layoutMode={galleryCardLayout}
-                          transitionDir={filterTransitionDir} projectPreview={projectPreview} livePreviewEnabled={isNative} ffmpegAvailable={Boolean(meta.ffmpegStatus?.available)}
+                          transitionDir={filterTransitionDir} projectPreview={projectPreview} livePreviewEnabled={Boolean(isNative && enable2dLiveRender)} ffmpegAvailable={Boolean(meta.ffmpegStatus?.available)}
                           liveSceneMode={settings.gallery2dPreviewMode || 'all'}
                           cardSize={gridLayout.cardSize} cardHeight={gridLayout.cardHeight} columnGap={gridLayout.columnGap} gridColumns={effectiveColumns}
                           selectionBorderMode={settings.selectionBorderMode} badgeScheme={settings.showArchivedBadge ? 'C' : 'B'} showSize={sortBy === 'size'} showSubscribedDate={sortBy === 'subscribed-asc' || sortBy === 'subscribed-desc'}
@@ -1139,7 +1144,7 @@ export default function App() {
                           key="selection-dock"
                           className="wp-selection-dock"
                           role="toolbar"
-                          aria-label="已选择壁纸操作"
+                          aria-label={t.selActions}
                           initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.985 }}
                           animate={{ opacity: 1, y: 0, scale: 1 }}
                           exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 5, scale: 0.985 }}
@@ -1147,7 +1152,7 @@ export default function App() {
                         >
                           <div className="flex shrink-0 items-center gap-1.5 pl-1.5 pr-0.5">
                             <CheckSquare size={15} weight="fill" className="shrink-0 text-primary-ink" />
-                            <span className="text-[13px] font-medium whitespace-nowrap tabular-nums">已选 <strong className="font-semibold text-primary-ink">{selectedIds.length}</strong> 项</span>
+                            <span className="text-[13px] font-medium whitespace-nowrap tabular-nums">{t.selCount(selectedIds.length)}</span>
                             <span className="wp-sel-bytes text-xs text-base-content/65 tabular-nums whitespace-nowrap">· {formatBytes(selectedTotalBytes)}</span>
                           </div>
                           <span className="h-3.5 w-px shrink-0 bg-base-300/90" aria-hidden="true" />
@@ -1157,61 +1162,53 @@ export default function App() {
                               className="btn btn-xs btn-ghost h-7 rounded-full px-2.5 text-xs font-medium"
                               onClick={() => setSelectedIds(allFilteredSelected ? [] : [...new Set([...selectedIds, ...filteredWallpapers.map(it => it.id)])])}
                             >
-                              <span className="wp-sel-full-text">{allFilteredSelected ? '全不选' : `全选当前 (${filteredWallpapers.length})`}</span>
-                              <span className="wp-sel-short-text">{allFilteredSelected ? '全不选' : `全选(${filteredWallpapers.length})`}</span>
+                              <span className="wp-sel-full-text">{allFilteredSelected ? t.selNone : t.selAll(filteredWallpapers.length)}</span>
+                              <span className="wp-sel-short-text">{allFilteredSelected ? t.selNone : t.selAllShort(filteredWallpapers.length)}</span>
                             </button>
-                            <span className="wp-sel-tip tooltip tooltip-top inline-flex" data-tip={allSelectedFavorited ? '取消收藏' : '批量收藏'}>
-                              <button
-                                type="button"
-                                aria-label={allSelectedFavorited ? '取消收藏' : '批量收藏'}
-                                className="wp-sel-icon-btn btn btn-xs btn-ghost h-7 gap-1 rounded-full px-2.5 text-xs font-medium"
-                                onClick={() => {
-                                  const cur = Array.isArray(savedSettingsRef.current.favoriteIds) ? savedSettingsRef.current.favoriteIds : []
-                                  const rem = new Set(selectedIds)
-                                  persistSettings({ favoriteIds: allSelectedFavorited ? cur.filter(id => !rem.has(id)) : [...new Set([...cur, ...selectedIds])] })
-                                  showToast(allSelectedFavorited ? `已取消收藏 ${selectedIds.length} 项` : `已批量收藏 ${selectedIds.length} 项 ♥`)
-                                }}
-                              >
-                                <Heart size={13.5} weight={allSelectedFavorited ? 'fill' : 'bold'} className={allSelectedFavorited ? 'text-rose-500' : ''} />
-                                <span className="wp-sel-label">{allSelectedFavorited ? '取消收藏' : '批量收藏'}</span>
-                              </button>
-                            </span>
-                            <span className="wp-sel-tip tooltip tooltip-top inline-flex" data-tip="另存到指定目录">
-                              <button
-                                type="button"
-                                aria-label="另存到指定目录"
-                                className="wp-sel-icon-btn btn btn-xs btn-ghost h-7 gap-1 rounded-full px-2.5 text-xs font-medium"
-                                disabled={!isNative}
-                                onClick={() => sendNativeMessage('wallpapers.export-as.request', { ids: selectedIds })}
-                              >
-                                <FolderOpen size={13.5} weight="bold" />
-                                <span className="wp-sel-label">另存到…</span>
-                              </button>
-                            </span>
-                            <span className="wp-sel-tip tooltip tooltip-top inline-flex" data-tip="删除所选壁纸">
-                              <button
-                                type="button"
-                                aria-label="删除所选壁纸"
-                                className="wp-sel-icon-btn btn btn-xs btn-ghost h-7 gap-1 rounded-full px-2.5 text-xs font-medium text-error hover:bg-error/10"
-                                disabled={!isNative}
-                                onClick={() => { const picked = displayWallpapers.filter(w => selectedSet.has(w.id)); if (picked.length) setDeleteTargets(picked) }}
-                              >
-                                <Trash size={13.5} weight="bold" />
-                                <span className="wp-sel-label">删除</span>
-                              </button>
-                            </span>
-                            <span className="wp-sel-tip tooltip tooltip-top inline-flex" data-tip="发送到 iPad">
-                              <button
-                                type="button"
-                                aria-label="发送到 iPad"
-                                className="wp-sel-icon-btn btn btn-xs btn-ghost h-7 gap-1 rounded-full px-2.5 text-xs font-medium text-primary-ink hover:bg-primary/10"
-                                disabled={!isNative}
-                                onClick={() => dispatchLocalSendRequest('localsend.send.request', { ids: selectedIds, targetMode: 'vault' })}
-                              >
-                                <PaperPlaneTilt size={13.5} weight="bold" />
-                                <span className="wp-sel-label">发到 iPad</span>
-                              </button>
-                            </span>
+                            <button
+                              type="button"
+                              aria-label={allSelectedFavorited ? t.removeFav : t.batchFav}
+                              className="wp-sel-icon-btn btn btn-xs btn-ghost h-7 gap-1 rounded-full px-2.5 text-xs font-medium"
+                              onClick={() => {
+                                const cur = Array.isArray(savedSettingsRef.current.favoriteIds) ? savedSettingsRef.current.favoriteIds : []
+                                const rem = new Set(selectedIds)
+                                persistSettings({ favoriteIds: allSelectedFavorited ? cur.filter(id => !rem.has(id)) : [...new Set([...cur, ...selectedIds])] })
+                                showToast(allSelectedFavorited ? getT().toastBatchFavRemoved(selectedIds.length) : getT().toastBatchFavAdded(selectedIds.length))
+                              }}
+                            >
+                              <Heart size={13.5} weight={allSelectedFavorited ? 'fill' : 'bold'} className={allSelectedFavorited ? 'text-rose-500' : ''} />
+                              <span className="wp-sel-label">{allSelectedFavorited ? t.removeFav : t.batchFav}</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={t.saveToTip}
+                              className="wp-sel-icon-btn btn btn-xs btn-ghost h-7 gap-1 rounded-full px-2.5 text-xs font-medium"
+                              disabled={!isNative}
+                              onClick={() => sendNativeMessage('wallpapers.export-as.request', { ids: selectedIds })}
+                            >
+                              <FolderOpen size={13.5} weight="bold" />
+                              <span className="wp-sel-label">{t.saveTo}</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={t.delTip}
+                              className="wp-sel-icon-btn btn btn-xs btn-ghost h-7 gap-1 rounded-full px-2.5 text-xs font-medium text-error hover:bg-error/10"
+                              disabled={!isNative}
+                              onClick={() => { const picked = displayWallpapers.filter(w => selectedSet.has(w.id)); if (picked.length) setDeleteTargets(picked) }}
+                            >
+                              <Trash size={13.5} weight="bold" />
+                              <span className="wp-sel-label">{t.del}</span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={t.sendIpadTip}
+                              className="wp-sel-icon-btn btn btn-xs btn-ghost h-7 gap-1 rounded-full px-2.5 text-xs font-medium text-primary-ink hover:bg-primary/10"
+                              disabled={!isNative}
+                              onClick={() => dispatchLocalSendRequest('localsend.send.request', { ids: selectedIds, targetMode: 'vault' })}
+                            >
+                              <PaperPlaneTilt size={13.5} weight="bold" />
+                              <span className="wp-sel-label">{t.sendIpad}</span>
+                            </button>
                             <button
                               type="button"
                               className="btn btn-xs btn-primary h-7 gap-1 rounded-full px-3 text-xs font-semibold"
@@ -1219,18 +1216,16 @@ export default function App() {
                               onClick={() => sendNativeMessage('wallpapers.export.request', { ids: selectedIds })}
                             >
                               <DownloadSimple size={13.5} weight="bold" />
-                              <span>导出<span className="wp-sel-cta-suffix">全部</span></span>
+                              <span>{t.exportBtn}<span className="wp-sel-cta-suffix">{t.exportAllSuffix}</span></span>
                             </button>
-                            <span className="tooltip tooltip-top inline-flex" data-tip="取消选择 (Esc)">
-                              <button
-                                type="button"
-                                className="btn btn-xs btn-ghost h-7 w-7 min-w-0 rounded-full p-0"
-                                aria-label="取消选择"
-                                onClick={() => setSelectedIds([])}
-                              >
-                                <X size={13.5} weight="bold" />
-                              </button>
-                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost h-7 w-7 min-w-0 rounded-full p-0"
+                              aria-label={t.clearSel}
+                              onClick={() => setSelectedIds([])}
+                            >
+                              <X size={13.5} weight="bold" />
+                            </button>
                           </div>
                         </motion.div>
                       ) : (
@@ -1242,7 +1237,7 @@ export default function App() {
                           transition={{ duration: reduceMotion ? 0.06 : 0.12, ease: [0.22, 1, 0.36, 1] }}
                           className="inline-flex h-9 items-center text-sm text-base-content/68 tabular-nums"
                         >
-                          共 {filteredWallpapers.length} 项
+                          {t.totalCount(filteredWallpapers.length)}
                         </motion.span>
                       )}
                     </AnimatePresence>
@@ -1284,6 +1279,7 @@ export default function App() {
           {mountedDetail ? (
             <WallpaperDetailDialog
               item={detailItem} originRect={detailOriginRect} isDark={isDark} projectPreview={projectPreview}
+              enable2dLiveRender={enable2dLiveRender}
               getScenePoster={getCachedScenePosterUrl}
               isFavorited={detailItem ? favoriteSet.has(detailItem.id) : false}
               hasPrev={detailIndex > 0} hasNext={detailIndex >= 0 && detailIndex < filteredWallpapers.length - 1}
@@ -1482,6 +1478,7 @@ export default function App() {
               prevItem={quickLookIndex > 0 ? filteredWallpapers[quickLookIndex - 1] : null}
               nextItem={quickLookIndex >= 0 && quickLookIndex < filteredWallpapers.length - 1 ? filteredWallpapers[quickLookIndex + 1] : null}
               isNative={isNative}
+              enable2dLiveRender={enable2dLiveRender}
               paused={Boolean(meta.windowHidden || pairingPromptState)}
               projectPreview={projectPreview}
               getScenePoster={getCachedScenePosterUrl}

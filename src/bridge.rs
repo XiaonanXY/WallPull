@@ -13,9 +13,9 @@ use crate::actions::{
     slim_workshop_videos, unpack_external_packages, upgrade_scene_pkg_in_place,
 };
 use crate::live_scene::LiveScenes;
+use crate::boss_curtain::BossCurtain;
 use crate::boss_key::{
-    BossKeyRuntime, BossKeyStatus, DesktopWallpaperSnapshot, execute_activate_default_wallpaper,
-    execute_restore_previous_wallpaper,
+    BossKeyRuntime, BossKeyStatus, DesktopWallpaperSnapshot, execute_restore_previous_wallpaper,
 };
 use crate::clipboard::{copy_media_to_clipboard, copy_text_to_clipboard};
 use crate::duplicates::analyze_duplicates;
@@ -230,6 +230,7 @@ pub enum UiCommand {
         id: String,
         path: PathBuf,
     },
+    BossCurtainImageReady,
     BossKeyCompleted {
         request_id: Option<String>,
         entering_boss_mode: bool,
@@ -308,6 +309,7 @@ pub struct AppController {
     pub last_random_desktop_id: Option<String>,
     pub last_applied_desktop: Option<(WallpaperItem, Option<usize>, SystemTime)>,
     pub boss_key: BossKeyRuntime,
+    pub boss_curtain: BossCurtain,
     pub exiting_explicitly: bool,
     pub self_test: bool,
 }
@@ -463,12 +465,17 @@ impl AppController {
             last_random_desktop_id: None,
             last_applied_desktop: None,
             boss_key: BossKeyRuntime::load_persisted(self_test),
+            boss_curtain: BossCurtain::default(),
             exiting_explicitly: false,
             self_test,
         });
         app.sync_watcher_roots();
         let _ = app.sync_boss_key_hotkey();
         if !self_test {
+            let (curtain_tx, curtain_hwnd) = (app.tx.clone(), hwnd.0 as isize);
+            app.boss_curtain.prewarm_image(move || {
+                send_ui(&curtain_tx, curtain_hwnd, UiCommand::BossCurtainImageReady);
+            });
             let (clip_tx, clip_hwnd) = (app.tx.clone(), hwnd.0 as isize);
             app.scene_card_clips.ensure_started(Arc::new(move |id, path| {
                 let _ = clip_tx.send(UiCommand::SceneClipReady { id, path });
@@ -530,7 +537,13 @@ impl AppController {
 
     fn clear_boss_key_on_manual_desktop(&mut self) {
         if self.boss_key.active {
+            self.boss_curtain.hide();
             self.boss_key.clear_active_mode(self.self_test);
+            if self.boss_key.curtain_paused_we.swap(false, Ordering::AcqRel) {
+                std::thread::spawn(|| {
+                    let _ = crate::we_bridge::set_we_paused_and_muted(false);
+                });
+            }
             let st = self
                 .boss_key
                 .status_snapshot(self.settings.boss_key_enabled, &self.settings.boss_key_shortcut);
@@ -548,40 +561,11 @@ impl AppController {
     }
 
     pub fn trigger_boss_key(&mut self, from_hotkey: bool, request_id: Option<String>) {
-        if self
-            .boss_key
-            .busy
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
         let entering = !self.boss_key.active;
-        if !entering
-            && !self
-                .boss_key
-                .snapshot
-                .as_ref()
-                .is_some_and(DesktopWallpaperSnapshot::is_restorable)
-        {
-            self.boss_key.clear_active_mode(self.self_test);
-            self.boss_key.busy.store(false, Ordering::SeqCst);
-            let mut val = serde_json::to_value(self.boss_key.status_snapshot(
-                self.settings.boss_key_enabled,
-                &self.settings.boss_key_shortcut,
-            ))
-            .unwrap_or_default();
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("justRestored".into(), json!(true));
-                obj.insert("silent".into(), json!(from_hotkey));
-                obj.insert("message".into(), json!("已退出老板键默认壁纸模式"));
-            }
-            self.post_json("boss-key.status", val, request_id.as_deref());
-            return;
-        }
 
-        let mut hidden_window = false;
         if entering {
+            // Instant Scheme A: show click-through desktop curtain below icons; never fight WE with closeWallpaper.
+            let mut hidden_window = false;
             self.post_json("boss-key.pause-media", json!({}), None);
             if from_hotkey
                 && self.settings.boss_key_hide_window
@@ -594,33 +578,97 @@ impl AppController {
                 self.set_window_hidden_to_tray(true);
                 hidden_window = true;
             }
+            if !self.self_test {
+                let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
+                self.boss_curtain.show(move || {
+                    send_ui(&tx, hwnd, UiCommand::BossCurtainImageReady);
+                });
+            }
+            self.boss_key.active = true;
+            let mut val = serde_json::to_value(self.boss_key.status_snapshot(
+                self.settings.boss_key_enabled,
+                &self.settings.boss_key_shortcut,
+            ))
+            .unwrap_or_default();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("justActivated".into(), json!(true));
+                obj.insert("hiddenWindow".into(), json!(hidden_window));
+                obj.insert(
+                    "message".into(),
+                    json!("已切换为 Windows 默认壁纸（再次触发立即恢复）"),
+                );
+            }
+            self.post_json("boss-key.status", val, request_id.as_deref());
+
+            let paused_flag = Arc::clone(&self.boss_key.curtain_paused_we);
+            if !self.self_test {
+                std::thread::spawn(move || {
+                    if crate::we_bridge::set_we_paused_and_muted(true) {
+                        paused_flag.store(true, Ordering::Release);
+                    }
+                });
+            }
+            return;
         }
 
-        let tx = self.tx.clone();
-        let hwnd = self.hwnd.0 as isize;
-        let snap_clone = self.boss_key.snapshot.clone();
-        let last_applied = self.last_applied_desktop.clone();
-        std::thread::spawn(move || {
-            let result = if entering {
-                execute_activate_default_wallpaper(snap_clone, last_applied)
-                    .map(|s| Some(Box::new(s)))
-            } else if let Some(ref snap) = snap_clone {
-                execute_restore_previous_wallpaper(snap).map(|_| None)
-            } else {
-                Ok(None)
-            };
-            send_ui(
-                &tx,
-                hwnd,
-                UiCommand::BossKeyCompleted {
-                    request_id,
-                    entering_boss_mode: entering,
-                    hidden_window,
-                    from_hotkey,
-                    result,
-                },
+        // Legacy upgrade guard: if an older build persisted an SPI_SETDESKWALLPAPER snapshot, restore it once.
+        if let Some(snap) = self.boss_key.snapshot.clone()
+            && snap.is_restorable()
+        {
+            if self
+                .boss_key
+                .busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            let busy_status = self
+                .boss_key
+                .status_snapshot(self.settings.boss_key_enabled, &self.settings.boss_key_shortcut);
+            self.post_json(
+                "boss-key.status",
+                serde_json::to_value(busy_status).unwrap_or_default(),
+                None,
             );
-        });
+            let tx = self.tx.clone();
+            let hwnd = self.hwnd.0 as isize;
+            std::thread::spawn(move || {
+                let result = execute_restore_previous_wallpaper(&snap).map(|_| None);
+                send_ui(
+                    &tx,
+                    hwnd,
+                    UiCommand::BossKeyCompleted {
+                        request_id,
+                        entering_boss_mode: false,
+                        hidden_window: false,
+                        from_hotkey,
+                        result,
+                    },
+                );
+            });
+            return;
+        }
+
+        // Instant Scheme A restore: hide curtain at t=0ms and unpause/unmute WE asynchronously.
+        self.boss_curtain.hide();
+        self.boss_key.clear_active_mode(self.self_test);
+        let mut val = serde_json::to_value(self.boss_key.status_snapshot(
+            self.settings.boss_key_enabled,
+            &self.settings.boss_key_shortcut,
+        ))
+        .unwrap_or_default();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("justRestored".into(), json!(true));
+            obj.insert("silent".into(), json!(from_hotkey));
+            obj.insert("message".into(), json!("已恢复之前的桌面壁纸"));
+        }
+        self.post_json("boss-key.status", val, request_id.as_deref());
+        if self.boss_key.curtain_paused_we.swap(false, Ordering::AcqRel) && !self.self_test {
+            std::thread::spawn(|| {
+                let _ = crate::we_bridge::set_we_paused_and_muted(false);
+            });
+        }
     }
 
     pub fn apply_random_desktop_from_tray(&mut self, favorites_only: bool) {
@@ -711,6 +759,10 @@ impl AppController {
         self.live_scenes.shutdown();
         self.scene_card_clips.shutdown();
         self.boss_key.unregister(self.hwnd);
+        self.boss_curtain.destroy();
+        if self.boss_key.curtain_paused_we.swap(false, Ordering::AcqRel) {
+            let _ = crate::we_bridge::set_we_paused_and_muted(false);
+        }
         self.localsend.stop();
         self.settings_saver.flush();
         if let Ok(guard) = self.watcher_cancel.lock()
@@ -818,8 +870,11 @@ impl AppController {
                 .1
                 .map(|(hi, lo)| format!(" --use-adapter-luid={hi},{lo}"))
                 .unwrap_or_default();
+            // Keep video frame-rate throttling disabled while leaving Chromium's native display
+            // compositor scheduling (FrameIntervalDecider / VideoFrameRateForDisplayCompositor)
+            // intact so high-refresh displays (120–180 Hz) don't thrash on looping cards.
             format!(
-                "--enable-gpu-rasterization{luid_arg} --ignore-gpu-blocklist --disable-features=ThrottleFrameRateOnManyVideos,SingleVideoFrameRateThrottling,UseVideoFrameRateForDisplayCompositor,UseFrameIntervalDecider,FrameIntervalDecider"
+                "--enable-gpu-rasterization{luid_arg} --ignore-gpu-blocklist --disable-features=ThrottleFrameRateOnManyVideos,SingleVideoFrameRateThrottling"
             )
         };
         let browser_args = browser_args_owned.as_str();
@@ -1938,6 +1993,9 @@ impl AppController {
                         );
                     }
                 }
+                UiCommand::BossCurtainImageReady => {
+                    self.boss_curtain.on_decoded_image_ready();
+                }
                 UiCommand::BossKeyCompleted {
                     request_id,
                     entering_boss_mode,
@@ -1983,6 +2041,11 @@ impl AppController {
                                 }
                                 self.set_window_hidden_to_tray(false);
                             }
+                            let st = self.boss_key.status_snapshot(
+                                self.settings.boss_key_enabled,
+                                &self.settings.boss_key_shortcut,
+                            );
+                            self.post_json("boss-key.status", serde_json::to_value(st).unwrap_or_default(), None);
                             self.post_json("error", json!({ "message": msg }), request_id.as_deref());
                         }
                     }
@@ -2186,7 +2249,9 @@ impl AppController {
                 let id = read_id(Some(p)).ok_or("缺少壁纸标识。")?;
                 let tx = self.tx.clone();
                 let hwnd = self.hwnd.0 as isize;
-                let started = if self.self_test {
+                let started = if !self.settings.enable_2d_live_render {
+                    Err("2D 实时渲染已在设置中关闭。".into())
+                } else if self.self_test {
                     Err("自检模式无法播放场景。".into())
                 } else {
                     self.find_wallpaper(Some(&id)).and_then(|item| {
@@ -3647,7 +3712,7 @@ impl AppController {
                     self.live_scenes.invalidate(&w.id);
                     crate::scene_card_cache::invalidate_scene_card_clip(&w.workshop_id);
                     self.scene_card_clips.forget_item(&w.id);
-                    if !self.self_test {
+                    if !self.self_test && self.settings.enable_2d_live_render {
                         self.scene_card_clips.enqueue(w.clone(), true);
                     }
                     self.post_json(
@@ -3659,7 +3724,7 @@ impl AppController {
                 })
             }
             "wallpapers.scene-clip.prioritize" => {
-                if !self.self_test {
+                if !self.self_test && self.settings.enable_2d_live_render {
                     let ids = read_ids(payload);
                     for id in ids.into_iter().rev() {
                         if let Some(w) = self.wallpapers.get(&id)
@@ -3691,7 +3756,7 @@ impl AppController {
                     self.live_scenes.invalidate(&w.id);
                     crate::scene_card_cache::invalidate_scene_card_clip(&w.workshop_id);
                     self.scene_card_clips.forget_item(&w.id);
-                    if !self.self_test {
+                    if !self.self_test && self.settings.enable_2d_live_render {
                         self.scene_card_clips.enqueue(w.clone(), true);
                     }
                     self.post_json(
@@ -4390,6 +4455,8 @@ impl AppController {
                     self.clear_dynamic_media_hosts();
                     self.map_initial_media_roots();
                     self.spawn_cache_size_refresh();
+                } else if prev.enable_2d_live_render && !self.settings.enable_2d_live_render {
+                    self.live_scenes.clear();
                 }
                 self.settings_saver.enqueue(self.settings.clone());
                 if watcher_changed {
@@ -5892,7 +5959,7 @@ impl AppController {
             }
         });
 
-        let scene_card_clip_url = if meta.can_run_original && item.item_type != "video" {
+        let scene_card_clip_url = if self.settings.enable_2d_live_render && meta.can_run_original && item.item_type != "video" {
             let existing = crate::scene_card_cache::existing_scene_card_clip(
                 &item.workshop_id,
                 Path::new(&item.workshop_directory),
@@ -5909,6 +5976,13 @@ impl AppController {
             None
         };
 
+        let card_preview_url = if item.item_type != "video" && meta.can_run_original {
+            crate::live_scene::existing_scene_card_poster(&item.workshop_id, Path::new(&item.workshop_directory))
+                .and_then(|p| self.try_build_media_url(&p))
+        } else {
+            None
+        };
+
         let has_audio = !audio_tracks.is_empty();
         let asset_count = asset_urls.len().max(1);
 
@@ -5920,6 +5994,7 @@ impl AppController {
             original_type: item.original_type.clone(),
             has_preview: preview_url.is_some(),
             preview_url,
+            card_preview_url,
             preview_video_url,
             scene_card_clip_url,
             media_url,

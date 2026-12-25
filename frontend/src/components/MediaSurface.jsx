@@ -80,6 +80,7 @@ export default function MediaSurface({
   videoElementRef = null,
   onIntrinsicSize = null,
   onCaptureFrame = null,
+  targetSize = null,
 }) {
   const surfaceRootRef = useRef(null)
   const poolHostRef = useRef(null)
@@ -102,10 +103,11 @@ export default function MediaSurface({
   const onIntrinsicSizeRef = useRef(onIntrinsicSize)
   onIntrinsicSizeRef.current = onIntrinsicSize
 
-  const [liveStatus, setLiveStatus] = useState('idle')
+  const [_liveStatus, setLiveStatus] = useState('idle')
   const [imgFallbackActive, setImgFallbackActive] = useState(false)
   const isPresent = useIsPresent()
   const validPreviewUrl = item.previewUrl && !isLegacySquarePreviewUrl(item.previewUrl) ? item.previewUrl : ''
+  const validCardPreviewUrl = item.cardPreviewUrl && !isLegacySquarePreviewUrl(item.cardPreviewUrl) ? item.cardPreviewUrl : ''
   const validPreviewVideoUrl = item.previewVideoUrl && !isLegacySquarePreviewUrl(item.previewVideoUrl) ? item.previewVideoUrl : ''
   const isSceneCard = !interactive && item.originalType === 'scene' && item.canRunOriginal && item.type !== 'video'
   const sceneClipUrl = isSceneCard ? (item.sceneCardClipUrl || '') : ''
@@ -115,8 +117,12 @@ export default function MediaSurface({
     livePreviewEnabled && liveScene && item.originalType === 'scene' && item.canRunOriginal && item.type !== 'video'
     && (interactive || (!sceneClipUrl && !ffmpegAvailable))
   )
-  const preferLivePosterInDetail = liveEligible && Boolean(item.hasSceneLayers) && liveStatus !== 'static' && liveStatus !== 'error' && Boolean(validPreviewUrl)
-  const primaryImageSrc = overrideImageSrc || (interactive ? (preferLivePosterInDetail ? validPreviewUrl : item.mediaUrl || validPreviewUrl) : validPreviewUrl || item.mediaUrl)
+  // Never fall back to raw unpacked scene.pkg sprite atlases/displacement textures when live GL is off;
+  // always show the composed cover (-v4.jpg poster or Workshop preview.jpg) for 2D scene wallpapers.
+  const isSceneItem = item.originalType === 'scene' && item.type !== 'video'
+  const hasMatchedLivePoster = Boolean(validPreviewUrl && /-v[234]\.jpg(?:[?#]|$)/i.test(validPreviewUrl))
+  const preferPreviewInDetail = Boolean(isSceneItem && validPreviewUrl && (!liveEligible || hasMatchedLivePoster))
+  const primaryImageSrc = overrideImageSrc || (interactive ? (preferPreviewInDetail ? validPreviewUrl : item.mediaUrl || validPreviewUrl) : validCardPreviewUrl || validPreviewUrl || item.mediaUrl)
   const imageSrc = imgFallbackActive && item.mediaUrl && primaryImageSrc !== item.mediaUrl ? item.mediaUrl : primaryImageSrc
   const videoSrc = interactive ? item.mediaUrl : (isSceneCardClip ? sceneClipUrl : (validPreviewVideoUrl || item.mediaUrl))
   const revealKey = `${item.id}:${isVideoRender ? videoSrc : imageSrc}`
@@ -621,6 +627,7 @@ export default function MediaSurface({
           revision={liveRevision}
           fit={fit}
           ratio={sceneRatio}
+          targetSize={targetSize}
           interactive={interactive}
           transport={liveScene}
           onState={handleLiveSceneStateInternal}

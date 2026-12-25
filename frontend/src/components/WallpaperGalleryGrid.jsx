@@ -11,10 +11,11 @@ import { SPARK_EVENT } from './ClickSpark.jsx'
 import { clamp, formatBytes, formatShortDate, parseResolutionDimensions, prefersReducedMotion } from '../appConfig.js'
 import { saveVideoTime } from '../utils/mediaRevealState.js'
 import useSpringCard from '../hooks/useSpringCard.js'
+import { useI18n } from '../i18n/index.jsx'
 
 const CARD_RADIUS = 16
 const LIVE_HOVER_DELAY_MS = 180
-const DARK_PILL = 'inline-flex items-center gap-1 rounded-full bg-black/62 border border-white/14 px-2 py-0.5 text-[11px] font-medium text-white/95'
+const DARK_PILL = 'inline-flex items-center gap-1 rounded-full bg-black/56 border border-white/10 px-2 py-0.5 text-[11px] font-medium text-white/92'
 const EASE_OUT = [0.22, 1, 0.36, 1]
 const EXIT_EASE = [0.32, 0.72, 0, 1]
 
@@ -24,12 +25,12 @@ function computeAdaptiveCardHeight(item, cardSize, fallbackRatio = 0) {
   return Math.max(88, Math.round(cardSize / clamp(ratio, 0.56, 2.4)))
 }
 
-function makeSlotVariants(x, y, wasVisible, allReplaced, col, cols, dirHint, reduced) {
+function makeSlotVariants(x, y, width, height, wasVisible, allReplaced, col, cols, dirHint, reduced) {
   if (reduced) {
     return {
-      initial: { x, y, opacity: 0 },
-      animate: { x, y, opacity: 1, transition: { duration: 0.06 } },
-      exit: { x, y, opacity: 0, pointerEvents: 'none', transition: { duration: 0.06 } },
+      initial: { x, y, width, height, opacity: 0 },
+      animate: { x, y, width, height, opacity: 1, transition: { duration: 0.06 } },
+      exit: { x, y, width, height, opacity: 0, pointerEvents: 'none', transition: { duration: 0.06 } },
     }
   }
   const waveIdx = dirHint < 0 ? Math.max(0, cols - 1 - col) : col
@@ -37,12 +38,16 @@ function makeSlotVariants(x, y, wasVisible, allReplaced, col, cols, dirHint, red
     initial: {
       x: x + dirHint * (allReplaced ? 64 : 14),
       y: allReplaced ? y : y + 8,
+      width,
+      height,
       opacity: 0,
       scale: allReplaced ? 1 : 0.985,
     },
     animate: {
       x,
       y,
+      width,
+      height,
       opacity: 1,
       scale: 1,
       transition: wasVisible
@@ -54,6 +59,8 @@ function makeSlotVariants(x, y, wasVisible, allReplaced, col, cols, dirHint, red
     exit: ({ dir = 1, replaced = false } = {}) => ({
       x: x - dir * (replaced ? 64 : 18),
       y,
+      width,
+      height,
       opacity: 0,
       scale: replaced ? 1 : 0.985,
       pointerEvents: 'none',
@@ -68,6 +75,7 @@ const PreviewCard = memo(function PreviewCard({
   liveRevision = 0, liveScene = null, onContextMenuItem, onToggleFavorite, onSelect, onToggleSelect, onHoverItem, onIntrinsicRatio,
 }) {
   const selectModsRef = useRef({ shiftKey: false, ctrlKey: false })
+  const { t } = useI18n()
   const showArchiveBadge = badgeScheme === 'C' && Boolean(item.isArchivedOffline)
   const resolvedHeight = cardHeight || cardSize
   const { width: resW, height: resH } = parseResolutionDimensions(item?.resolution)
@@ -106,18 +114,18 @@ const PreviewCard = memo(function PreviewCard({
         ) : null}
         {onToggleFavorite ? (
           <div className="fusion-fav-wrap absolute top-2.5 right-2.5 z-10 opacity-0 transition-opacity" onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
-            <PulseHeart liked={favorited} onChange={() => onToggleFavorite(item.id)} size={17} corner={999} pillColor="rgba(0, 0, 0, 0.44)" idleColor="rgba(255, 255, 255, 0.92)" likedColor="#ff4d6d" label={favorited ? '取消收藏' : '加入收藏'} />
+            <PulseHeart liked={favorited} onChange={() => onToggleFavorite(item.id)} size={17} corner={999} pillColor="rgba(0, 0, 0, 0.44)" idleColor="rgba(255, 255, 255, 0.92)" likedColor="#ff4d6d" label={favorited ? t.removeFav : t.addFav} />
           </div>
         ) : null}
         {item.assetCount > 1 || item.hasAudio || item.hasSceneLayers || showArchiveBadge ? (
           <div data-spring-badges className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 flex flex-wrap items-center gap-1.5">
-            {item.hasSceneLayers ? <span aria-hidden="true" className="inline-flex items-center gap-1 rounded-full bg-primary/92 px-2 py-0.5 text-[11px] font-medium text-primary-content shadow-xs"><Stack size={11} weight="bold" />可拆图层</span> : null}
-            {item.assetCount > 1 ? <span aria-hidden="true" className={DARK_PILL}>{item.assetCount} 张</span> : null}
-            {item.hasAudio ? <span aria-hidden="true" className={DARK_PILL}><MusicNotes size={11} weight="fill" />配乐</span> : null}
-            {showArchiveBadge ? <span aria-hidden="true" className="fusion-archive-badge inline-flex items-center gap-1 rounded-full bg-emerald-600/92 px-2 py-0.5 text-[11px] font-medium text-white opacity-0 transition-opacity"><ShieldCheck size={11} weight="fill" />已备份</span> : null}
+            {item.hasSceneLayers ? <span aria-hidden="true" className={DARK_PILL}><Stack size={11} weight="bold" />{t.badgeLayers}</span> : null}
+            {item.assetCount > 1 ? <span aria-hidden="true" className={DARK_PILL}>{t.badgePhotos(item.assetCount)}</span> : null}
+            {item.hasAudio ? <span aria-hidden="true" className={DARK_PILL}><MusicNotes size={11} weight="fill" />{t.badgeAudio}</span> : null}
+            {showArchiveBadge ? <span aria-hidden="true" className="fusion-archive-badge inline-flex items-center gap-1 rounded-full bg-emerald-600/92 px-2 py-0.5 text-[11px] font-medium text-white opacity-0 transition-opacity"><ShieldCheck size={11} weight="fill" />{t.badgeArchived}</span> : null}
           </div>
         ) : null}
-        {item.type === 'video' ? <span aria-hidden="true" className={`pointer-events-none absolute right-2.5 bottom-2.5 z-10 tracking-tight ${DARK_PILL}`}>{item.duration || '视频'}</span> : null}
+        {item.type === 'video' ? <span aria-hidden="true" className={`pointer-events-none absolute right-2.5 bottom-2.5 z-10 tracking-tight ${DARK_PILL}`}>{item.duration || t.mediaVideo}</span> : null}
       </BorderGlow>
     </div>
   )
@@ -125,7 +133,7 @@ const PreviewCard = memo(function PreviewCard({
   const content = mode === 'magnet'
     ? <Magnet magnetStrength={7} wrapperClassName="fusion-magnet" innerClassName="fusion-magnet-inner">{mediaPanel}</Magnet>
     : mode === 'tilt'
-      ? <HoloCard width={cardSize} aspectRatio={cardSize / resolvedHeight} radius={CARD_RADIUS} tiltMax={15} hoverScale={1.03}>{mediaPanel}</HoloCard>
+      ? <HoloCard width={cardSize} aspectRatio={cardSize / resolvedHeight} radius={CARD_RADIUS} tiltMax={7} hoverScale={1.018}>{mediaPanel}</HoloCard>
       : mediaPanel
 
   return (
@@ -162,6 +170,7 @@ const WallpaperGalleryGrid = memo(function WallpaperGalleryGrid({
   skeletonCount = 0, paused = false,
 }) {
   const reduceMotion = prefersReducedMotion()
+  const { t } = useI18n()
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
   const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds])
   const selectionMode = selectedIds.length > 0
@@ -246,14 +255,14 @@ const WallpaperGalleryGrid = memo(function WallpaperGalleryGrid({
   const transitionMeta = useMemo(() => ({ dir: transitionDir, replaced: allReplaced }), [allReplaced, transitionDir])
 
   return (
-    <section className="fusion-stage" aria-label="壁纸预览" data-columns={gridColumns} style={{ '--card-size': `${cardSize}px`, '--card-height': `${resolvedCardHeight}px`, '--grid-columns': gridColumns || 'auto-fit' }}>
+    <section className="fusion-stage" aria-label={t.galleryLabel} data-columns={gridColumns} style={{ '--card-size': `${cardSize}px`, '--card-height': `${resolvedCardHeight}px`, '--grid-columns': gridColumns || 'auto-fit' }}>
       <div ref={gridRef} className="fusion-grid" style={{ width: `${layoutPlan.totalWidth}px`, height: `${layoutPlan.totalHeight}px` }}>
         <AnimatePresence initial={false} custom={transitionMeta}>
         {layoutPlan.renderSlots.map(({ item, slotHeight, x, y, col }) => {
           const dateSuffix = showSubscribedDate ? formatShortDate(item.subscribedAt) : ''
-          const metaLabel = `${item.type === 'video' ? '视频' : '图片'}${item.resolution ? `  ${item.resolution}` : ''}${showSize ? ` · ${formatBytes(item.folderSize || item.fileSize)}` : ''}${dateSuffix ? ` · ${dateSuffix}` : ''}`
+          const metaLabel = `${item.type === 'video' ? t.mediaVideo : t.mediaImage}${item.resolution ? `  ${item.resolution}` : ''}${showSize ? ` · ${formatBytes(item.folderSize || item.fileSize)}` : ''}${dateSuffix ? ` · ${dateSuffix}` : ''}`
           const wasAlreadyVisible = !prevSnapshot.mounted || prevSnapshot.ids.has(item.id)
-          const slotVariants = makeSlotVariants(x, y, wasAlreadyVisible, allReplaced, col, cols, transitionDir, reduceMotion)
+          const slotVariants = makeSlotVariants(x, y, cardSize, slotHeight + 52, wasAlreadyVisible, allReplaced, col, cols, transitionDir, reduceMotion)
           const cardLiveEnabled = Boolean(
             livePreviewEnabled
             && (liveSceneMode === 'all' || (liveSceneMode === 'hover' && liveHoverId === item.id)),
@@ -266,7 +275,6 @@ const WallpaperGalleryGrid = memo(function WallpaperGalleryGrid({
               initial={wasAlreadyVisible ? false : 'initial'}
               animate="animate"
               exit="exit"
-              style={{ width: `${cardSize}px`, height: `${slotHeight + 52}px` }}
               className="fusion-grid-slot" data-spring-slot data-spring-card-id={item.id}
             >
               <div className="fusion-card-positioner" data-spring-mover>
@@ -281,16 +289,10 @@ const WallpaperGalleryGrid = memo(function WallpaperGalleryGrid({
                 />
               </div>
               <div className="fusion-meta">
-                <p
-                  className="fusion-meta-title wp-shiny-text block w-full truncate font-medium"
-                  style={{ '--wp-shine-delay': `${-(col * 0.28).toFixed(2)}s` }}
-                >
+                <p className="fusion-meta-title block w-full truncate font-medium">
                   {item.title}
                 </p>
-                <p
-                  className="fusion-meta-sub wp-shiny-text mt-1 block w-full truncate text-sm"
-                  style={{ '--wp-shine-delay': `${-(col * 0.28 + 0.2).toFixed(2)}s` }}
-                >
+                <p className="fusion-meta-sub mt-0.5 block w-full truncate text-xs">
                   {metaLabel}
                 </p>
               </div>

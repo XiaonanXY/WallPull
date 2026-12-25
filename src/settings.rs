@@ -450,6 +450,7 @@ pub fn sanitize_settings(u: AppSettings) -> AppSettings {
             &["all", "hover", "detail"],
             "all",
         ),
+        enable_2d_live_render: u.enable_2d_live_render,
         custom_titles,
         hidden_ids,
     }

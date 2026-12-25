@@ -24,6 +24,7 @@ struct LocalSendSheetView: View {
     @State private var isSubmittingPair: Bool = false
     @State private var pairingErrorText: String = ""
     @State private var pairingShakeCount: Int = 0
+    @State private var showQRScanner: Bool = false
 
     private enum CatalogTypeOpt: String, CaseIterable, Identifiable {
         case all = "全部"
@@ -146,6 +147,18 @@ struct LocalSendSheetView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("共 \(unimportedFilteredCatalog.count) 项未入库，约 \(formatFileSize(unimportedTotalBytes))。")
+        }
+        .fullScreenCover(isPresented: $showQRScanner) {
+            WallPullQRScannerSheetView(
+                localSend: localSend,
+                accentColor: vault.accentColor,
+                onPairedSuccess: { peer in
+                    localSend.selectPeer(peer)
+                    tab = .catalog
+                    Task { await localSend.fetchPCCatalog(from: peer) }
+                },
+                onClose: { showQRScanner = false }
+            )
         }
     }
 
@@ -274,6 +287,22 @@ struct LocalSendSheetView: View {
                 .font(.system(size: 22, weight: .bold, design: .rounded))
             Spacer()
             HStack(spacing: 8) {
+                Button {
+                    showQRScanner = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.system(size: 13, weight: .bold))
+                        Text("扫码配对")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 13)
+                    .frame(height: 34)
+                    .background(vault.accentColor, in: Capsule())
+                }
+                .buttonStyle(StickerPressButtonStyle())
+
                 Button {
                     Task { await localSend.scanNetwork() }
                 } label: {
@@ -458,6 +487,22 @@ struct LocalSendSheetView: View {
                                 .padding(.vertical, 9)
                                 .background(WallPullPalette.track(colorScheme), in: Capsule())
                                 .overlay(Capsule().strokeBorder(WallPullPalette.hairline(colorScheme), lineWidth: 1))
+                        }
+                        .buttonStyle(StickerPressButtonStyle())
+
+                        Button {
+                            showQRScanner = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "qrcode.viewfinder")
+                                    .font(.system(size: 13, weight: .bold))
+                                Text("扫码")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(vault.accentColor, in: Capsule())
                         }
                         .buttonStyle(StickerPressButtonStyle())
                     }

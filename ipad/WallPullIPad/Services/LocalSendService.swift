@@ -805,15 +805,68 @@ final class LocalSendService: ObservableObject {
         }
     }
 
-    func connectManualIP(_ rawInput: String) async -> Bool {
-        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        let hostPort = trimmed.split(separator: ":")
-        let ip = String(hostPort[0])
-        let customPort = hostPort.count > 1 ? Int(hostPort[1]) : nil
-        let ports = customPort.map { [$0] } ?? Self.wallpullPorts
-        let infoData = (try? JSONEncoder().encode(deviceInfo(announce: nil))) ?? Data()
+    struct WallPullQRPayload: Sendable, Equatable {
+        let host: String
+        let port: Int?
+        let pin: String?
+    }
 
+    enum QRPairOutcome {
+        case paired(LocalSendPeer)
+        case connectedNeedsPin(LocalSendPeer)
+        case pinRejected(LocalSendPeer, String)
+        case invalidQR
+        case unreachable(String)
+    }
+
+    nonisolated static func parseWallPullQRPayload(_ raw: String) -> WallPullQRPayload? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 256, !trimmed.contains(" ") else { return nil }
+
+        let candidate: String
+        if trimmed.contains("://") {
+            candidate = trimmed
+        } else {
+            candidate = "http://\(trimmed)"
+        }
+
+        guard let comps = URLComponents(string: candidate) else { return nil }
+        let scheme = (comps.scheme ?? "http").lowercased()
+        guard scheme == "http" || scheme == "https" || scheme == "wallpull" else { return nil }
+
+        let queryItems = comps.queryItems ?? []
+        let queryHost = queryItems.first(where: { $0.name.lowercased() == "host" || $0.name.lowercased() == "ip" })?.value
+        let rawHost: String
+        if scheme == "wallpull", let qh = queryHost, !qh.isEmpty {
+            rawHost = qh
+        } else if let h = comps.host, !h.isEmpty {
+            rawHost = h
+        } else {
+            return nil
+        }
+
+        let allowedHost = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-:"))
+        guard rawHost.unicodeScalars.allSatisfy({ allowedHost.contains($0) }),
+              !rawHost.hasPrefix("."), !rawHost.hasSuffix(".") else {
+            return nil
+        }
+
+        let portFromQuery = queryItems.first(where: { $0.name.lowercased() == "port" })?.value.flatMap(Int.init)
+        let resolvedPort = comps.port ?? portFromQuery
+        if let p = resolvedPort, !(1...65535).contains(p) { return nil }
+
+        let rawPin = queryItems.first(where: { $0.name.lowercased() == "pin" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validPin: String?
+        if let rp = rawPin, rp.count == 4, rp.allSatisfy(\.isNumber) {
+            validPin = rp
+        } else {
+            validPin = nil
+        }
+        return WallPullQRPayload(host: rawHost, port: resolvedPort, pin: validPin)
+    }
+
+    private func probeAndConnectPeer(ip: String, ports: [Int]) async -> LocalSendPeer? {
+        let infoData = (try? JSONEncoder().encode(deviceInfo(announce: nil))) ?? Data()
         for port in ports {
             for scheme in ["http", "https"] {
                 guard let url = URL(string: "\(scheme)://\(ip):\(port)/api/localsend/v2/register") else { continue }
@@ -838,13 +891,47 @@ final class LocalSendService: ObservableObject {
                     )
                     upsertPeer(peer)
                     selectPeer(peer)
-                    vault?.showToast("已连接：\(peer.alias)")
-                    return true
+                    return peer
                 }
             }
         }
+        return nil
+    }
+
+    func connectManualIP(_ rawInput: String) async -> Bool {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let hostPort = trimmed.split(separator: ":")
+        let ip = String(hostPort[0])
+        let customPort = hostPort.count > 1 ? Int(hostPort[1]) : nil
+        let ports = customPort.map { [$0] } ?? Self.wallpullPorts
+        if let peer = await probeAndConnectPeer(ip: ip, ports: ports) {
+            vault?.showToast("已连接：\(peer.alias)")
+            return true
+        }
         vault?.showToast("未能在 \(trimmed) 检测到 WallPull 服务（请确认端口为 53417）", isError: true)
         return false
+    }
+
+    func connectAndPairFromQR(_ rawPayload: String, onStage: @MainActor (String) -> Void) async -> QRPairOutcome {
+        guard let parsed = Self.parseWallPullQRPayload(rawPayload) else {
+            return .invalidQR
+        }
+        let ports = parsed.port.map { [$0] } ?? Self.wallpullPorts
+        onStage("正在连接 \(parsed.host)…")
+        guard let peer = await probeAndConnectPeer(ip: parsed.host, ports: ports) else {
+            return .unreachable("未能在 \(parsed.host) 检测到 WallPull 服务")
+        }
+        guard let pin = parsed.pin else {
+            vault?.showToast("已发现「\(peer.alias)」，请输入 4 位配对码")
+            return .connectedNeedsPin(peer)
+        }
+        onStage("正在校验配对码…")
+        let (ok, message) = await pair(with: peer, pin: pin)
+        if ok {
+            return .paired(peer)
+        }
+        return .pinRejected(peer, message)
     }
 
     func fetchPCCatalog(from peer: LocalSendPeer) async {

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef } from 'react'
-import { clamp, prefersReducedMotion } from '../appConfig.js'
+import { prefersReducedMotion } from '../appConfig.js'
 
 /**
- * Shared critically-damped sliding pill spring engine with velocity-proportional blur,
- * driving both BlurDistanceTabs and AnimatedPagination with zero duplicated math.
+ * Shared critically-damped sliding pill spring engine.
+ * Kept strictly compositor-only (translate3d + width) to avoid per-frame WebView2
+ * blur-layer invalidations over live wallpaper videos.
  */
-export default function useBlurSpringPill({ omega = 9.5, maxBlur = 3.5, onFrame = null } = {}) {
+export default function useBlurSpringPill({ omega = 12.5, onFrame = null } = {}) {
   const pillRef = useRef(null)
   const moveRef = useRef(null)
   const rafRef = useRef(0)
@@ -31,15 +32,14 @@ export default function useBlurSpringPill({ omega = 9.5, maxBlur = 3.5, onFrame 
     [omega],
   )
 
-  const applyFrame = useCallback((x, w, blurPx) => {
+  const applyFrame = useCallback((x, w) => {
     const pill = pillRef.current
     if (pill) {
       pill.style.transform = `translate3d(${x.toFixed(2)}px, 0px, 0px)`
       pill.style.width = `${Math.max(0, w).toFixed(2)}px`
       pill.style.opacity = w > 0 ? '1' : '0'
-      pill.style.filter = blurPx > 0.04 ? `blur(${blurPx.toFixed(2)}px)` : 'none'
     }
-    onFrameRef.current?.(x, w, blurPx)
+    onFrameRef.current?.(x, w, 0)
   }, [])
 
   const snapTo = useCallback(
@@ -57,7 +57,7 @@ export default function useBlurSpringPill({ omega = 9.5, maxBlur = 3.5, onFrame 
         vw0: 0,
         at: now,
       }
-      applyFrame(target.left, target.width, 0)
+      applyFrame(target.left, target.width)
     },
     [applyFrame],
   )
@@ -88,23 +88,17 @@ export default function useBlurSpringPill({ omega = 9.5, maxBlur = 3.5, onFrame 
         const move = moveRef.current
         if (!move) return
         const { x, vx, w, vw } = evalSpring(move, t)
-        const dx = move.toX - move.fromX
-        let blurPx = 0
-        if (!prefersReducedMotion() && Math.abs(dx) > 1) {
-          const p = clamp((x - move.fromX) / dx, 0, 1)
-          blurPx = clamp(Math.abs(dx) / Math.max(1, maxSpanRef.current), 0, 1) * maxBlur * 4 * p * (1 - p)
-        }
         if (Math.abs(x - move.toX) <= 0.06 && Math.abs(vx) <= 0.6 && Math.abs(w - move.toW) <= 0.06 && Math.abs(vw) <= 0.6) {
           moveRef.current = { fromX: move.toX, toX: move.toX, vx0: 0, fromW: move.toW, toW: move.toW, vw0: 0, at: t }
-          applyFrame(move.toX, move.toW, 0)
+          applyFrame(move.toX, move.toW)
           return
         }
-        applyFrame(x, w, blurPx)
+        applyFrame(x, w)
         rafRef.current = globalThis.requestAnimationFrame(tick)
       }
       rafRef.current = globalThis.requestAnimationFrame(tick)
     },
-    [applyFrame, evalSpring, maxBlur, snapTo],
+    [applyFrame, evalSpring, snapTo],
   )
 
   useEffect(() => () => {

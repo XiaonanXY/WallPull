@@ -1779,8 +1779,11 @@ fn try_read_project(
                     has_prev = true;
                     gen_scene_preview = true;
                 }
-            if verified_type == "image"
-                && let Some(thumb) = create_image_thumbnail_cancellable(
+            if verified_type == "image" {
+                if preview_path.is_some() && has_large_transparent_cutout(Path::new(&asset.source_path)) {
+                    asset.preview_path = clean_path_str(preview_path.as_deref().unwrap_or(Path::new(&asset.source_path)));
+                    has_prev = true;
+                } else if let Some(thumb) = create_image_thumbnail_cancellable(
                     Path::new(&asset.source_path),
                     &format!("{workshop_id}-scene-img-{}", index + 1),
                     ffmpeg,
@@ -1789,6 +1792,7 @@ fn try_read_project(
                     asset.preview_path = thumb;
                     has_prev = true;
                 }
+            }
             if verified_type == "video"
                 && asset
                     .preview_video_path
@@ -2054,6 +2058,14 @@ fn format_duration(seconds: f64) -> String {
     } else {
         format!("{mins}:{secs:02}")
     }
+}
+
+fn has_large_transparent_cutout(path: &Path) -> bool {
+    let Ok(img) = crate::image_capture::load_oriented_image(path) else { return false };
+    let sample = img.resize_exact(32, 32, image::imageops::FilterType::Nearest).to_rgba8();
+    let total = 32usize * 32usize;
+    let transparent = sample.pixels().filter(|px| px[3] < 240).count();
+    transparent * 4 >= total
 }
 
 fn find_preview(project_dir: &Path) -> Option<PathBuf> {

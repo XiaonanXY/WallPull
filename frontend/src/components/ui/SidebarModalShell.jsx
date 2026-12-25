@@ -1,5 +1,7 @@
 import { X } from '@phosphor-icons/react'
-import { motion, useReducedMotion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { arcMotion } from '../arc/arcMotion.js'
+import AppIcon from './AppIcon.jsx'
 import ModalShell from './ModalShell.jsx'
 
 /**
@@ -69,12 +71,12 @@ export default function SidebarModalShell({
                     transition={
                       reduceMotion
                         ? { duration: 0.08 }
-                        : { type: 'spring', stiffness: 460, damping: 36 }
+                        : arcMotion.spring.snappy
                     }
                   />
                 ) : null}
                 <span className="relative z-10 flex items-center gap-2.5">
-                  <Icon size={16} weight="regular" />
+                  {sec.iconName ? <AppIcon name={sec.iconName} size={17} /> : <Icon size={16} weight="regular" />}
                   <span>{sec.label}</span>
                 </span>
                 {renderSectionAccessory?.(sec, isActive) ?? null}
@@ -110,9 +112,25 @@ export default function SidebarModalShell({
         {topBanner}
 
         <div className={`wp-subtle-scroll flex min-h-0 flex-1 flex-col overflow-y-auto ${bodyClassName}`}>
-          <div className="flex flex-col">
-            {children}
-          </div>
+          <AnimatePresence mode="wait" initial={false}>
+            <motion.div
+              key={activeSection}
+              className="flex flex-col"
+              initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+              transition={
+                reduceMotion
+                  ? { duration: 0.08 }
+                  : {
+                      opacity: { duration: 0.15, ease: arcMotion.ease.enter },
+                      y: { duration: 0.2, ease: arcMotion.ease.enter },
+                    }
+              }
+            >
+              {children}
+            </motion.div>
+          </AnimatePresence>
         </div>
 
         {footer}

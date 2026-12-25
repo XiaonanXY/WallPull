@@ -32,13 +32,22 @@ export default function GlideSelect({
   useEscapeLayer(phase === 'open', 90, () => { close('instant') })
 
   useLayoutEffect(() => {
-    if (phase !== 'open' || !menuRef.current || !rootRef.current) return
+    if (phase !== 'open' || !menuRef.current || !rootRef.current) return undefined
     const el = menuRef.current, r = rootRef.current.getBoundingClientRect(), need = el.offsetHeight + 6
     setSide(placement === 'bottom' && r.bottom + need > window.innerHeight ? 'top' : placement === 'top' && r.top - need < 0 ? 'bottom' : placement)
     el.style.transitionDuration = instant.current ? '0ms' : ''
-    el.dataset.state = 'closed'; void el.offsetHeight; el.dataset.state = 'open'
+    el.dataset.state = 'closed'
     const p = pillRef.current
-    if (p) { p.style.transition = 'none'; p.style.transform = `translateY(${Math.max(0, selected) * STEP}px)`; p.style.opacity = '0'; void p.offsetHeight; p.style.transition = '' }
+    if (p) {
+      p.style.transition = 'none'
+      p.style.transform = `translateY(${Math.max(0, selected) * STEP}px)`
+      p.style.opacity = '0'
+    }
+    const raf = globalThis.requestAnimationFrame(() => {
+      if (el.isConnected) el.dataset.state = 'open'
+      if (p && p.isConnected) p.style.transition = ''
+    })
+    return () => globalThis.cancelAnimationFrame(raf)
   }, [phase, placement, selected])
 
   useLayoutEffect(() => {
@@ -72,9 +81,9 @@ export default function GlideSelect({
     const it = items[i]
     if (it && it.value !== value) {
       onChange?.(it.value, it)
-      if (!viaKey && rootRef.current) rootRef.current.dataset.swap = ''
+      if (rootRef.current) rootRef.current.dataset.swap = ''
     }
-    close('instant')
+    close('pop')
     if (viaKey) triggerRef.current?.focus({ preventScroll: true })
     else triggerRef.current?.blur()
   }

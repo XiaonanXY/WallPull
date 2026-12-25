@@ -178,6 +178,8 @@ pub struct AppSettings {
     #[serde(default = "default_gallery_2d_preview_mode")]
     pub gallery_2d_preview_mode: String,
     #[serde(default)]
+    pub enable_2d_live_render: bool,
+    #[serde(default)]
     pub custom_titles: HashMap<String, String>,
     #[serde(default)]
     pub hidden_ids: Vec<String>,
@@ -221,6 +223,7 @@ impl Default for AppSettings {
             custom_cache_directory: None,
             gallery_card_layout: default_gallery_card_layout(),
             gallery_2d_preview_mode: default_gallery_2d_preview_mode(),
+            enable_2d_live_render: false,
             custom_titles: HashMap::new(),
             hidden_ids: Vec::new(),
         }
@@ -494,6 +497,7 @@ pub struct WallpaperPayloadItem {
     pub item_type: String,
     pub original_type: String,
     pub preview_url: Option<String>,
+    pub card_preview_url: Option<String>,
     pub preview_video_url: Option<String>,
     pub scene_card_clip_url: Option<String>,
     pub media_url: String,

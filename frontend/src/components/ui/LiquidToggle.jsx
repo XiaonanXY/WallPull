@@ -23,12 +23,12 @@ export default function LiquidToggle({ checked = false, onChange, disabled = fal
   checkedRef.current = Boolean(checked)
 
   const x = useMotionValue(checked ? openX : shutX)
-  const easedVel = useSpring(useVelocity(x), { stiffness: 380, damping: 32, mass: 0.55 })
-  const swell = useSpring(hot && !disabled && !reduced ? 1.06 : 1, { stiffness: 380, damping: 32, mass: 0.55 })
-  const lengthen = v => (reduced ? 1 : 1 + Math.min(0.42, Math.abs(v) / spec.velDivisor) * (clamp(stretch, 0, 100) / 100))
+  const easedVel = useSpring(useVelocity(x), { stiffness: 420, damping: 32, mass: 0.48 })
+  const swell = useSpring(hot && !disabled && !reduced ? 1.05 : 1, { stiffness: 420, damping: 32, mass: 0.48 })
+  const lengthen = v => (reduced ? 1 : 1 + Math.min(0.28, Math.abs(v) / spec.velDivisor) * (clamp(stretch, 0, 100) / 100))
   const scaleX = useTransform([easedVel, swell], ([v, s]) => lengthen(v) * s)
   const scaleY = useTransform([easedVel, swell], ([v, s]) => s / lengthen(v))
-  const settleSpring = useMemo(() => (reduced ? { duration: 0.12 } : { type: 'spring', stiffness: 210, damping: 21.5, mass: 0.85 }), [reduced])
+  const settleSpring = useMemo(() => (reduced ? { duration: 0.12 } : { type: 'spring', stiffness: 320, damping: 26, mass: 0.72 }), [reduced])
 
   useEffect(() => {
     if (held) return undefined

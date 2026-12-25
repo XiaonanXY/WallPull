@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "WallPull"
-version = "1.0.5"
+version = "1.0.8"
 dependencies = [
  "apolline-scene",
  "glow",

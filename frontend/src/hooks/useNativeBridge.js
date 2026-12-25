@@ -10,6 +10,7 @@ import {
   suspendVideosForItems,
 } from '../utils/videoElementPool.js'
 import { pauseGlobalAudio } from './useGlobalAudio.js'
+import { getT } from '../i18n/store.js'
 import {
   clearCompletedTask,
   resetToolboxTask,
@@ -66,7 +67,7 @@ const APP_STATE_META_FIELDS = [
 ]
 
 const SCALAR_ITEM_KEYS = [
-  'id', 'workshopId', 'title', 'type', 'originalType', 'previewUrl', 'previewVideoUrl', 'sceneCardClipUrl', 'mediaUrl',
+  'id', 'workshopId', 'title', 'type', 'originalType', 'previewUrl', 'cardPreviewUrl', 'previewVideoUrl', 'sceneCardClipUrl', 'mediaUrl',
   'resolution', 'duration', 'fileSize', 'folderSize', 'hasAudio', 'hasPreview', 'hasSceneLayers',
   'canRunOriginal', 'isArchivedOffline', 'isVaultOnly', 'isWeLocalProject', 'isSlimmableMp4',
   'colorBucket', 'subscribedAt', 'contentRating', 'customizableCount', 'assetCount', 'activeAssetIndex',
@@ -396,19 +397,13 @@ export default function useNativeBridge({
 
   const requestScan = useCallback(
     (force = false) => {
-      callbacksRef.current?.resetProjectPreviews?.()
-      resetRevealedMedia()
-      if (force) {
-        resetColorCache()
-        callbacksRef.current?.onClearSceneCache?.()
-      }
+      // Keep existing cards, video elements, and live scene caches mounted during rescan so
+      // clicking "重新扫描" performs a smooth in-place diff instead of blanking/tearing out <video> nodes.
       streamedScanMapRef.current.clear()
-      setWallpapers([])
       setErrorMessage(null)
       setScanProgress(null)
-      callbacksRef.current.setCurrentPage(1)
       setLoading(true)
-      setLibraryStatus(force ? '正在强制重新扫描创意工坊…' : '正在解析创意工坊中的原图与原视频…')
+      setLibraryStatus(force ? '正在后台重新扫描创意工坊…' : '正在解析创意工坊中的原图与原视频…')
       const requestId = sendNativeMessage('wallpapers.scan.request', { force: Boolean(force) })
       reqRefs.current.scan = requestId
       reqRefs.current.scanInFlight = Boolean(requestId)
@@ -547,14 +542,14 @@ export default function useNativeBridge({
         case 'ffmpeg.download.result':
           if (payload?.status) patchMeta({ ffmpegStatus: payload.status })
           setFfmpegDownloadState({ downloading: false, progress: null, error: '' })
-          showToast('FFmpeg 音视频组件已下载安装就绪')
+          showToast(getT().toastFfmpegReady)
           break
         case 'ffmpeg.download.cancelled':
           setFfmpegDownloadState({ downloading: false, progress: null, error: '' })
-          showToast(payload?.message || '已取消 FFmpeg 下载')
+          showToast(payload?.message || getT().toastFfmpegCancel)
           break
         case 'ffmpeg.download.error': {
-          const msg = payload?.message || 'FFmpeg 下载失败，请稍后重试'
+          const msg = payload?.message || getT().toastFfmpegFail
           setFfmpegDownloadState({ downloading: false, progress: null, error: msg })
           showToast(msg, { status: 'error' })
           break
@@ -595,15 +590,15 @@ export default function useNativeBridge({
         case 'upscaler.download.result':
           setUpscalerDownloadProgress(null)
           setUpscalerState(prev => ({ ...prev, downloading: false, downloadProgress: null, downloadError: '', status: payload?.status ?? prev.status }))
-          showToast('AI 超分模型与引擎已下载就绪')
+          showToast(getT().toastModelsReady)
           break
         case 'upscaler.download.cancelled':
           setUpscalerDownloadProgress(null)
           setUpscalerState(prev => ({ ...prev, downloading: false, downloadProgress: null }))
-          showToast(payload?.message || '已取消模型下载')
+          showToast(payload?.message || getT().toastModelsCancel)
           break
         case 'upscaler.download.error': {
-          const msg = payload?.message || '模型下载失败，请稍后重试'
+          const msg = payload?.message || getT().toastModelsFail
           setUpscalerDownloadProgress(null)
           setUpscalerState(prev => ({ ...prev, downloading: false, downloadProgress: null, downloadError: msg }))
           showToast(msg, { status: 'error' })
@@ -686,8 +681,8 @@ export default function useNativeBridge({
           if (!requestId || requestId === r.localImport) r.localImport = null
           const imported = Array.isArray(payload?.items) ? payload.items : []
           setLocalImportState(prev => ({ ...prev, importing: false, progress: null, items: imported, error: '', seq: prev.seq + 1 }))
-          if (imported.length === 1) showToast(`已导入壁纸：${imported[0].title}`)
-          else if (imported.length > 1) showToast(`已导入 ${imported.length} 项本地壁纸`)
+          if (imported.length === 1) showToast(getT().toastImportedOne(imported[0].title))
+          else if (imported.length > 1) showToast(getT().toastImportedMany(imported.length))
           break
         }
         case 'settings.value':
@@ -732,13 +727,21 @@ export default function useNativeBridge({
             }
             startTransition(() => {
               setWallpapers(prev => {
+                let changed = false
                 let next
                 if (payload?.prepend) {
                   const ids = new Set(incoming.map(it => it.id))
                   next = [...incoming, ...prev.filter(it => !ids.has(it.id))]
+                  changed = true
                 } else {
                   const byId = new Map(prev.map(it => [it.id, it]))
-                  incoming.forEach(it => byId.set(it.id, it))
+                  for (const it of incoming) {
+                    const old = byId.get(it.id)
+                    if (old && sameWallpaperItem(old, it)) continue
+                    byId.set(it.id, it)
+                    changed = true
+                  }
+                  if (!changed) return prev
                   next = [...byId.values()]
                 }
                 reconcileDetailItem(next, !r.scanInFlight)
@@ -760,8 +763,8 @@ export default function useNativeBridge({
           applyLibraryPayload(payload, false)
           const added = Number(payload?.addedCount) || 0
           const removed = Number(payload?.removedCount) || 0
-          if (added > 0) showToast(added === 1 && payload?.firstAddedTitle ? `已自动同步新订阅：${payload.firstAddedTitle}` : `已自动同步 ${added} 个新订阅壁纸`)
-          else if (removed > 0) showToast(`已同步移除 ${removed} 个已退订壁纸`)
+          if (added > 0) showToast(added === 1 && payload?.firstAddedTitle ? getT().toastSyncedOne(payload.firstAddedTitle) : getT().toastSyncedMany(added))
+          else if (removed > 0) showToast(getT().toastRemovedMany(removed))
           break
         }
         case 'localsend.pairing.required':
@@ -778,7 +781,7 @@ export default function useNativeBridge({
           break
         case 'localsend.pair.result':
           if (payload?.ok) {
-            showToast(payload.message || '配对成功')
+            showToast(payload.message || getT().toastPaired)
             const p = pairingPromptRef.current?.pendingAction
             setPairingPromptState(prev => (prev ? { ...prev, submitting: false, verified: true, error: '' } : null))
             scheduleManagedTimeout(() => {

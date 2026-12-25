@@ -134,7 +134,7 @@ function isAllowedFrameUrl(url) {
   return url.origin === globalThis.location.origin && url.pathname.startsWith('/live-scene/')
 }
 
-function renderSize(element, fit, ratio, interactive = false) {
+function renderSize(element, fit, ratio, interactive = false, targetSize = null) {
   const dpr = globalThis.devicePixelRatio || 1
   if (!interactive) {
     const cw = element?.clientWidth || 0
@@ -154,13 +154,17 @@ function renderSize(element, fit, ratio, interactive = false) {
     outH = Math.max(256, Math.round((outH * k) / 32) * 32)
     return { width: outW, height: outH }
   }
-  let width = element.clientWidth, height = element.clientHeight
+  // Prefer precomputed final container dimensions so 2D scenes never render at a mid-transition size and zoom!
+  let width = targetSize?.width > 0 ? targetSize.width : element.clientWidth
+  let height = targetSize?.height > 0 ? targetSize.height : element.clientHeight
   if (fit === 'cover' && ratio > 0) {
     width = Math.max(width, height * ratio)
     height = Math.max(height, width / ratio)
   }
-  let outW = Math.max(1, Math.ceil(width * dpr))
-  let outH = Math.max(1, Math.ceil(height * dpr))
+  // Supersample interactive previews (at least 2× within INTERACTIVE_MAX_EDGE) so live 2D scenes stay razor-sharp.
+  const sharpScale = Math.max(dpr, 2)
+  let outW = Math.max(1, Math.ceil(width * sharpScale))
+  let outH = Math.max(1, Math.ceil(height * sharpScale))
   const maxDim = Math.max(outW, outH)
   if (maxDim > INTERACTIVE_MAX_EDGE) {
     const k = INTERACTIVE_MAX_EDGE / maxDim
@@ -180,7 +184,7 @@ function drawFrame({ serial, width, height, rgba, bitmap }, ctx) {
   if (serial) ctx.canvas.dataset.sceneSerial = String(serial)
 }
 
-export default function SceneLiveSurface({ id, active, suspended = false, highPriority = false, openDelayMs = 0, revision, fit, ratio, interactive, transport, onState }) {
+export default function SceneLiveSurface({ id, active, suspended = false, highPriority = false, openDelayMs = 0, revision, fit, ratio, targetSize = null, interactive, transport, onState }) {
   const isPresent = useIsPresent()
   const surfaceRef = useRef(null)
   const onStateRef = useRef(onState)
@@ -191,10 +195,10 @@ export default function SceneLiveSurface({ id, active, suspended = false, highPr
   const reopenRef = useRef(null)
   const snapshotRef = useRef(null)
   const resizeRef = useRef(null)
-  const specRef = useRef({ fit, ratio })
+  const specRef = useRef({ fit, ratio, targetSize })
   onStateRef.current = onState
   suspendedRef.current = suspended
-  specRef.current = { fit, ratio }
+  specRef.current = { fit, ratio, targetSize }
   const [painted, setPainted] = useState(false)
 
   useEffect(() => {
@@ -248,8 +252,9 @@ export default function SceneLiveSurface({ id, active, suspended = false, highPr
 
     if (workerSlot) {
       workerSlot.lastId = id
-      workerSlot.worker.postMessage({ type: 'paintCached', slotId: workerSlot.slotId, id })
-    } else {
+      // Never stretch the low-res <=960px card snapshot inside the large interactive preview modal.
+      if (!interactive) workerSlot.worker.postMessage({ type: 'paintCached', slotId: workerSlot.slotId, id })
+    } else if (!interactive) {
       const cached = getCachedSceneFrame(id)
       if (cached && !paintedRef.current) {
         try {
@@ -372,7 +377,7 @@ export default function SceneLiveSurface({ id, active, suspended = false, highPr
     function open(onSettled = null) {
       const key = `${transport.revision}-${revision}-${globalThis.crypto?.randomUUID?.() || String(++nextLease)}`
       lease = key; serial = 0
-      requestedSize = renderSize(canvas, specRef.current.fit, specRef.current.ratio, interactive)
+      requestedSize = renderSize(canvas, specRef.current.fit, specRef.current.ratio, interactive, specRef.current.targetSize)
       const ps = paintedSizeRef.current
       notify(paintedRef.current ? 'playing' : 'loading', paintedRef.current && ps.h > 0 ? ps.w / ps.h : undefined)
       const ok = transport.open({ id, lease: key, interactive: Boolean(interactive), ...requestedSize }, result => {
@@ -459,7 +464,7 @@ export default function SceneLiveSurface({ id, active, suspended = false, highPr
       globalThis.clearTimeout(resizeTimer)
       resizeTimer = globalThis.setTimeout(() => {
         if (closed || !lease) return
-        const size = renderSize(canvas, specRef.current.fit, specRef.current.ratio, true)
+        const size = renderSize(canvas, specRef.current.fit, specRef.current.ratio, true, specRef.current.targetSize)
         if (size.width !== requestedSize.width || size.height !== requestedSize.height) { requestedSize = size; transport.resize({ lease, ...size }) }
       }, 120)
     }

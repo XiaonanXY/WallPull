@@ -28,7 +28,7 @@ export default function BlurDistanceTabs({ items, value, onChange, ariaLabel = '
     }
   }, [])
 
-  const { pillRef, maxSpanRef, snapTo, animateTo } = useBlurSpringPill({ omega: 9, maxBlur: 4, onFrame })
+  const { pillRef, maxSpanRef, snapTo, animateTo } = useBlurSpringPill({ omega: 12, onFrame })
 
   const measureTabs = useCallback(() => {
     const root = rootRef.current

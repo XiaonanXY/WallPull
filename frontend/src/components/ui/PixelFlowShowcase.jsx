@@ -1,11 +1,13 @@
 import { useState } from 'react'
 import { ArrowsClockwise, FolderOpen, MagnifyingGlass } from '@phosphor-icons/react'
 import PixelFlowField from './PixelFlowField.jsx'
+import { useI18n } from '../../i18n/index.jsx'
 
 function ScatterCircleButton({ onScatter, spinCount = 0, compact = false }) {
+  const { t } = useI18n()
   return (
     <button
-      type="button" aria-label="打散重组" onClick={onScatter}
+      type="button" aria-label={t.emptyScatter} onClick={onScatter}
       className={`pointer-events-auto inline-flex items-center justify-center rounded-full border border-base-300/80 bg-base-100/82 text-base-content/72 shadow-sm backdrop-blur-md transition-colors hover:bg-base-100 hover:text-base-content active:scale-95 cursor-pointer ${compact ? 'h-7 w-7' : 'h-8 w-8'}`}
     >
       <ArrowsClockwise size={compact ? 13 : 15} weight="bold" style={{ transform: `rotate(${spinCount * 360}deg)`, transition: 'transform 620ms cubic-bezier(0.22, 1, 0.36, 1)' }} />
@@ -28,6 +30,7 @@ export function EmptyGalleryPixelStage({
   variant = 'no-match', displayText = 'WallPull PC', isDark = false, accentColor = '#7c3aed',
   matchedSkippedEntry = null, onOpenSkippedFolder = null, onResetFilters = null, onOpenSettings = null, onRequestScan = null,
 }) {
+  const { t } = useI18n()
   const [scatterSignal, setScatterSignal] = useState(0)
   const isNoMatch = variant === 'no-match'
   const showSkipped = isNoMatch && Boolean(matchedSkippedEntry)
@@ -43,28 +46,28 @@ export function EmptyGalleryPixelStage({
               </div>
               <div className="min-w-0">
                 <p className="text-[15px] font-semibold text-base-content break-words">
-                  {showSkipped ? `已定位工坊项目 ${matchedSkippedEntry.workshopId || ''}`.trim() : isNoMatch ? '没有匹配的壁纸' : '未发现可展示的本机壁纸'}
+                  {showSkipped ? t.emptySkippedTitle(matchedSkippedEntry.workshopId) : isNoMatch ? t.emptyNoMatchTitle : t.emptyLibTitle}
                 </p>
                 <p className="mt-1 text-xs leading-relaxed text-base-content/65 break-words">
                   {showSkipped
-                    ? `「${matchedSkippedEntry.title || matchedSkippedEntry.workshopId}」未能提取可展示的原图或视频（${matchedSkippedEntry.message || '暂不支持的壁纸格式'}）。`
+                    ? t.emptySkippedDesc(matchedSkippedEntry.title || matchedSkippedEntry.workshopId, matchedSkippedEntry.message)
                     : isNoMatch
-                      ? '换个关键词试试，或一键清空当前筛选条件回到完整画廊。'
-                      : '请确认 Wallpaper Engine 创意工坊目录已正确配置后重新扫描。'}
+                      ? t.emptyNoMatchDesc
+                      : t.emptyLibDesc}
                 </p>
               </div>
               <div className="mt-0.5 flex flex-wrap items-center justify-center gap-2">
                 {showSkipped ? (
                   <>
-                    {onOpenSkippedFolder ? <button type="button" className="btn btn-primary btn-sm" onClick={() => onOpenSkippedFolder(matchedSkippedEntry)}>打开原文件夹</button> : null}
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => onResetFilters?.()}>清除全部筛选条件</button>
+                    {onOpenSkippedFolder ? <button type="button" className="btn btn-primary btn-sm" onClick={() => onOpenSkippedFolder(matchedSkippedEntry)}>{t.emptyOpenDir}</button> : null}
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => onResetFilters?.()}>{t.emptyResetFilters}</button>
                   </>
                 ) : isNoMatch ? (
-                  <button type="button" className="btn btn-primary btn-sm" onClick={() => onResetFilters?.()}>清除全部筛选条件</button>
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => onResetFilters?.()}>{t.emptyResetFilters}</button>
                 ) : (
                   <>
-                    <button type="button" className="btn btn-primary btn-sm" onClick={() => onOpenSettings?.()}>前往设置检测目录</button>
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => onRequestScan?.()}>重新扫描</button>
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => onOpenSettings?.()}>{t.emptyOpenSettings}</button>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => onRequestScan?.()}>{t.rescan}</button>
                   </>
                 )}
               </div>

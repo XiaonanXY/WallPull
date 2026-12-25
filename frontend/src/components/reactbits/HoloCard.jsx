@@ -59,14 +59,12 @@ export default function HoloCard({
       const targetX = p.inside ? (0.5 - p.y) * maxTilt * 2 : 0
       const targetY = p.inside ? (p.x - 0.5) * maxTilt * 2 : 0
       const liftTarget = p.inside ? scaleTarget : 1, lxTarget = p.inside ? p.x : 0.5, lyTarget = p.inside ? p.y : 0.5
-      const steps = Math.min(4, Math.ceil(dt / (1 / 180))), h = dt / steps
-      for (let i = 0; i < steps; i++) {
-        ;[s.tiltX, s.tiltVX] = spring(s.tiltX, s.tiltVX, targetX, 160, 18, h)
-        ;[s.tiltY, s.tiltVY] = spring(s.tiltY, s.tiltVY, targetY, 160, 18, h)
-        ;[s.lift, s.liftV] = spring(s.lift, s.liftV, liftTarget, 320, 30, h)
-        ;[s.lx, s.lxV] = spring(s.lx, s.lxV, lxTarget, 220, 30, h)
-        ;[s.ly, s.lyV] = spring(s.ly, s.lyV, lyTarget, 220, 30, h)
-      }
+      // Single damped integration step instead of 4× substeps for crisp 120–180Hz budget
+      ;[s.tiltX, s.tiltVX] = spring(s.tiltX, s.tiltVX, targetX, 200, 24, dt)
+      ;[s.tiltY, s.tiltVY] = spring(s.tiltY, s.tiltVY, targetY, 200, 24, dt)
+      ;[s.lift, s.liftV] = spring(s.lift, s.liftV, liftTarget, 300, 30, dt)
+      ;[s.lx, s.lxV] = spring(s.lx, s.lxV, lxTarget, 220, 30, dt)
+      ;[s.ly, s.lyV] = spring(s.ly, s.lyV, lyTarget, 220, 30, dt)
       rotor.style.transform = `perspective(${PERSPECTIVE}px) scale(${s.lift}) rotateX(${s.tiltX}deg) rotateY(${s.tiltY}deg)`
       const r = baseRectRef.current
       if (r && r.width > 0 && r.height > 0) rotor.__wpProjectedRect = projectTiltedRect(r, s.lift, s.tiltX, s.tiltY)
@@ -74,7 +72,7 @@ export default function HoloCard({
 
       const motion = Math.abs(s.tiltVX) + Math.abs(s.tiltVY) + Math.abs(s.liftV) * 40 + Math.abs(s.tiltX - targetX) + Math.abs(s.tiltY - targetY)
       calm = motion > 0.02 ? 0 : calm + dt
-      if (calm > 0.25) {
+      if (calm > 0.14) {
         if (!p.inside) clearStyles()
         return
       }

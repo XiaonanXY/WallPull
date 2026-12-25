@@ -87,9 +87,7 @@ export default function SegmentedControl({
     ? { duration: 0 }
     : isArc
       ? arcMotion.spring.morph
-      : isPill
-        ? { type: 'spring', stiffness: 480, damping: 34 }
-        : { type: 'spring', duration: 0.28, bounce: 0 }
+      : arcMotion.spring.snappy
 
   return (
     <LayoutGroup id={autoId}>

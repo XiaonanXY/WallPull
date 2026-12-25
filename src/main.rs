@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod actions;
+mod boss_curtain;
 mod boss_key;
 mod bridge;
 mod clipboard;

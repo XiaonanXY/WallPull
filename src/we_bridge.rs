@@ -112,6 +112,18 @@ pub fn send_control_command(command: &str, extra_args: &[&str]) -> bool {
     true
 }
 
+/// Sends pause+mute (or play+unmute) in parallel to a running Wallpaper Engine without closing/reloading scenes.
+pub fn set_we_paused_and_muted(paused: bool) -> bool {
+    let Some(we_exe) = try_find_running_executable(None) else { return false };
+    let (c1, c2) = if paused { ("pause", "mute") } else { ("play", "unmute") };
+    let exe_ref = &we_exe;
+    std::thread::scope(|s| {
+        let h1 = s.spawn(move || dispatch_control_command(exe_ref, &["-control".into(), c1.into()]).is_ok());
+        let h2 = s.spawn(move || dispatch_control_command(exe_ref, &["-control".into(), c2.into()]).is_ok());
+        h1.join().unwrap_or(false) | h2.join().unwrap_or(false)
+    })
+}
+
 fn select_active_we_user_root<'a>(doc: &'a Value, active_username: Option<&str>) -> Option<&'a Value> {
     let map = doc.as_object()?;
     if let Some(user) = active_username.map(str::trim).filter(|s| !s.is_empty())
@@ -133,6 +145,7 @@ fn select_active_we_user_root<'a>(doc: &'a Value, active_username: Option<&str>)
         .or_else(|| map.values().find(|v| v.get("general").is_some()))
 }
 
+#[cfg(test)]
 fn resolve_we_entry_to_openable_path(raw_file: &str, we_install_dir: &Path) -> Option<PathBuf> {
     let trimmed = raw_file.trim();
     if trimmed.is_empty() {
@@ -167,6 +180,7 @@ fn resolve_we_entry_to_openable_path(raw_file: &str, we_install_dir: &Path) -> O
     candidate.is_file().then_some(candidate)
 }
 
+#[cfg(test)]
 fn parse_we_config_selected_wallpapers(
     doc: &Value,
     we_install_dir: &Path,
@@ -213,72 +227,6 @@ fn parse_we_config_selected_wallpapers(
     out
 }
 
-pub fn we_has_override_wallpaper_enabled() -> bool {
-    let Some(we_exe) = try_find_running_executable(None) else { return false };
-    let Some(doc) = we_exe
-        .parent()
-        .and_then(|d| fs::read(d.join("config.json")).ok())
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-    else {
-        return false;
-    };
-    let username = std::env::var("USERNAME").ok();
-    select_active_we_user_root(&doc, username.as_deref())
-        .and_then(|u| u.get("general"))
-        .and_then(|g| g.get("user"))
-        .and_then(|u| u.get("overridewallpaper"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-}
-
-pub fn snapshot_active_we_wallpapers() -> Vec<WeMonitorAssignment> {
-    let Some(we_exe) = try_find_running_executable(None) else { return Vec::new() };
-    let Some(we_dir) = we_exe.parent() else { return Vec::new() };
-    let Some(doc) = fs::read(we_dir.join("config.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-    else {
-        return Vec::new();
-    };
-    let username = std::env::var("USERNAME").ok();
-    parse_we_config_selected_wallpapers(&doc, we_dir, username.as_deref())
-}
-
-pub fn close_running_wallpapers_sync() -> bool {
-    let Some(we_exe) = try_find_running_executable(None) else { return false };
-    let active = if let Some(we_dir) = we_exe.parent()
-        && let Some(doc) = fs::read(we_dir.join("config.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-    {
-        parse_we_config_selected_wallpapers(&doc, we_dir, std::env::var("USERNAME").ok().as_deref())
-    } else {
-        Vec::new()
-    };
-    let mut any_ok = dispatch_control_command(&we_exe, &["-control".into(), "closeWallpaper".into()]).is_ok();
-    if active.len() > 1 {
-        for entry in &active {
-            if let Some(m) = entry.monitor_index {
-                any_ok |= dispatch_control_command(
-                    &we_exe,
-                    &["-control".into(), "closeWallpaper".into(), "-monitor".into(), m.to_string()],
-                )
-                .is_ok();
-            } else if let Some(ref loc) = entry.location {
-                any_ok |= dispatch_control_command(
-                    &we_exe,
-                    &["-control".into(), "closeWallpaper".into(), "-location".into(), loc.clone()],
-                )
-                .is_ok();
-            }
-        }
-    }
-    any_ok
-}
-
-pub fn we_config_modified_time() -> Option<SystemTime> {
-    let we_exe = try_find_running_executable(None)?;
-    fs::metadata(we_exe.parent()?.join("config.json")).ok()?.modified().ok()
-}
-
 pub fn select_restore_we_entries(entries: &[WeMonitorAssignment], multi_mon: bool) -> Vec<&WeMonitorAssignment> {
     let valid: Vec<&WeMonitorAssignment> = entries.iter().filter(|e| e.project_file.is_file()).collect();
     if multi_mon || valid.len() <= 1 {
@@ -299,8 +247,7 @@ pub fn restore_we_wallpapers(entries: &[WeMonitorAssignment]) -> Result<bool, St
     if valid.is_empty() { return Ok(false); }
     let hint = valid.first().and_then(|e| e.project_file.parent()).and_then(Path::to_str);
     let Some(we_exe) = find_or_launch_wallpaper_engine(hint, true) else { return Ok(false); };
-    let (mut any_ok, mut last_err) = (false, None);
-    for entry in valid {
+    let apply_one = |entry: &WeMonitorAssignment| -> Result<(), String> {
         if let Some(ref pl_name) = entry.playlist {
             let mut pl_args = vec!["-control".to_string(), "openPlaylist".to_string(), "-playlist".to_string(), pl_name.clone()];
             if multi_mon {
@@ -311,15 +258,14 @@ pub fn restore_we_wallpapers(entries: &[WeMonitorAssignment]) -> Result<bool, St
                 }
             }
             if dispatch_control_command(&we_exe, &pl_args).is_ok() {
-                any_ok = true;
-                continue;
+                return Ok(());
             }
         }
         let full_pj = std::path::absolute(&entry.project_file)
             .unwrap_or_else(|_| entry.project_file.clone())
             .to_string_lossy()
             .into_owned();
-        let res = if multi_mon {
+        if multi_mon {
             if let Some(m) = entry.monitor_index {
                 dispatch_control_command(
                     &we_exe,
@@ -335,7 +281,18 @@ pub fn restore_we_wallpapers(entries: &[WeMonitorAssignment]) -> Result<bool, St
             }
         } else {
             dispatch_control_command(&we_exe, &["-control".into(), "openWallpaper".into(), "-file".into(), full_pj])
-        };
+        }
+    };
+    let outcomes: Vec<Result<(), String>> = if valid.len() > 1 {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = valid.iter().map(|entry| s.spawn(move || apply_one(entry))).collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("恢复壁纸线程异常中断。".into()))).collect()
+        })
+    } else {
+        valid.iter().map(|entry| apply_one(entry)).collect()
+    };
+    let (mut any_ok, mut last_err) = (false, None);
+    for res in outcomes {
         match res {
             Ok(()) => any_ok = true,
             Err(e) => last_err = Some(e),
@@ -522,6 +479,15 @@ pub fn resolve_wallpaper_asset_path(item: &WallpaperItem, asset_index: Option<us
 }
 
 pub fn apply_desktop_wallpaper_path(target_path: &Path) -> Result<(), String> {
+    apply_desktop_wallpaper_path_with_style(target_path, None, None, true)
+}
+
+pub fn apply_desktop_wallpaper_path_with_style(
+    target_path: &Path,
+    style_override: Option<&str>,
+    tile_override: Option<&str>,
+    broadcast_change: bool,
+) -> Result<(), String> {
     let apply_path = if is_native_static_wallpaper_image(target_path) {
         target_path.to_path_buf()
     } else if target_path.is_file() {
@@ -541,15 +507,20 @@ pub fn apply_desktop_wallpaper_path(target_path: &Path) -> Result<(), String> {
         conv
     } else { return Err("Windows 原生静态桌面壁纸仅支持常见图片格式。".into()); };
 
-    let (w, h) = crate::media::read_image_dimensions(&apply_path);
+    let resolved_style = style_override.map(str::to_string).unwrap_or_else(|| {
+        let (w, h) = crate::media::read_image_dimensions(&apply_path);
+        if w > 0 && h > w { "6".into() } else { "10".into() }
+    });
+    let resolved_tile = tile_override.unwrap_or("0");
     if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(r"Control Panel\Desktop", KEY_SET_VALUE) {
-        let _ = key.set_value("TileWallpaper", &"0");
-        let _ = key.set_value("WallpaperStyle", &(if w > 0 && h > w { "6" } else { "10" }));
+        let _ = key.set_value("TileWallpaper", &resolved_tile);
+        let _ = key.set_value("WallpaperStyle", &resolved_style);
     }
     let full = std::path::absolute(&apply_path).unwrap_or(apply_path);
     let wide: Vec<u16> = full.as_os_str().encode_wide().chain(Some(0)).collect();
+    let flags = if broadcast_change { SPIF_UPDATEINIFILE | SPIF_SENDCHANGE } else { SPIF_UPDATEINIFILE };
     // SAFETY: `wide` is NUL-terminated UTF-16 valid for the call.
-    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(wide.as_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) }
+    unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(wide.as_ptr() as *mut _), flags) }
         .map_err(|e| format!("设置 Windows 桌面壁纸失败：{e}"))
 }
 

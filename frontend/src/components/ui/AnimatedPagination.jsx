@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
-import { CaretLeft, CaretRight } from '@phosphor-icons/react'
+import AppIcon from './AppIcon.jsx'
 import useBlurSpringPill from '../../hooks/useBlurSpringPill.js'
+import { useI18n } from '../../i18n/index.jsx'
 
 export default function AnimatedPagination({
   items = [],
@@ -10,13 +11,14 @@ export default function AnimatedPagination({
   onSelect,
   onPrefetchPage,
 }) {
+  const { t } = useI18n()
   const listRef = useRef(null)
   const btnMapRef = useRef(new Map())
   const lastRootWRef = useRef(0)
   const currentPageRef = useRef(currentPage)
   currentPageRef.current = currentPage
 
-  const { pillRef, maxSpanRef, snapTo, animateTo } = useBlurSpringPill({ omega: 10.5, maxBlur: 2.6 })
+  const { pillRef, maxSpanRef, snapTo, animateTo } = useBlurSpringPill({ omega: 12.5 })
 
   const measureTarget = useCallback(
     (pageNum = currentPageRef.current) => {
@@ -53,23 +55,23 @@ export default function AnimatedPagination({
   }, [measureTarget, snapTo])
 
   return (
-    <nav className="relative isolate flex items-center gap-1" aria-label="分页导航">
+    <nav className="relative isolate flex items-center gap-1" aria-label={t.pageNav}>
       <button
         type="button"
         className="btn btn-ghost btn-sm h-8 w-8 min-w-0 rounded-xl px-0"
         disabled={currentPage <= 1}
         onPointerEnter={() => { if (currentPage > 1) onPrefetchPage?.(currentPage - 1) }}
         onClick={e => { if (e.detail > 0) e.currentTarget.blur(); onStep?.(-1) }}
-        aria-label="上一页"
+        aria-label={t.pagePrev}
       >
-        <CaretLeft size={15} weight="bold" />
+        <AppIcon name="arrowLeft" size={16} />
       </button>
       <div ref={listRef} className="relative flex items-center gap-1">
         <span
           ref={pillRef}
           aria-hidden="true"
           className="pointer-events-none absolute top-0 left-0 h-8 rounded-xl bg-primary shadow-xs"
-          style={{ opacity: 0, willChange: 'transform, filter' }}
+          style={{ opacity: 0, willChange: 'transform, width' }}
         />
         {items.map(entry =>
           typeof entry === 'string' ? (
@@ -111,9 +113,9 @@ export default function AnimatedPagination({
         disabled={currentPage >= pageCount}
         onPointerEnter={() => { if (currentPage < pageCount) onPrefetchPage?.(currentPage + 1) }}
         onClick={e => { if (e.detail > 0) e.currentTarget.blur(); onStep?.(1) }}
-        aria-label="下一页"
+        aria-label={t.pageNext}
       >
-        <CaretRight size={15} weight="bold" />
+        <AppIcon name="arrowRight" size={16} />
       </button>
     </nav>
   )

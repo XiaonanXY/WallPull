@@ -16,6 +16,7 @@ import MediaSurface from './MediaSurface.jsx'
 import useEscapeLayer, { hasHigherOverlayLayer } from '../hooks/useEscapeLayer.js'
 import { playGlobalAudioTrack, seekGlobalAudio, syncDetailAutoAudio, toggleGlobalAudio, useGlobalAudioMeta, useGlobalAudioTime } from '../hooks/useGlobalAudio.js'
 import usePanZoom from '../hooks/usePanZoom.js'
+import { useI18n } from '../i18n/index.jsx'
 import {
   IMAGE_EXPORT_FORMATS, VIDEO_EXPORT_FORMATS, clamp, corsMode, formatBytes,
   formatClock, isLocalImportedWorkshop, parseResolutionDimensions, parseResolutionRatio,
@@ -27,18 +28,20 @@ const DETAIL_SLIDE_EASE = [0.22, 1, 0.36, 1]
 const FRAME_SIZE_TRANSITION = 'transition-[width,height] duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)]'
 
 function DetailAudioProgress({ activeForItem, trackAvailable }) {
+  const { t } = useI18n()
   const { currentTime, duration } = useGlobalAudioTime()
   const cur = activeForItem ? currentTime || 0 : 0
   const dur = activeForItem ? duration || 0 : 0
   return (
     <>
-      <input type="range" aria-label="音频播放进度" min={0} max={dur || 100} step={0.1} value={Math.min(cur, dur || 100)} disabled={!trackAvailable || dur <= 0} onChange={e => { if (activeForItem) seekGlobalAudio(Number(e.target.value)) }} className="range range-primary range-xs min-w-20 flex-1" />
+      <input type="range" aria-label={t.dtAudioSeek} min={0} max={dur || 100} step={0.1} value={Math.min(cur, dur || 100)} disabled={!trackAvailable || dur <= 0} onChange={e => { if (activeForItem) seekGlobalAudio(Number(e.target.value)) }} className="range range-primary range-xs min-w-20 flex-1" />
       <span className="shrink-0 tabular-nums text-[11px] text-base-content/68"><RollingDigits value={`${formatClock(cur)} / ${formatClock(dur)}`} /></span>
     </>
   )
 }
 
 function DetailAudioBar({ item, audioTracks, isNative, sendNativeMessage }) {
+  const { t } = useI18n()
   const globalAudio = useGlobalAudioMeta()
   const [trackIndex, setTrackIndex] = useState(0)
   useEffect(() => { setTrackIndex(0) }, [item.id])
@@ -53,7 +56,7 @@ function DetailAudioBar({ item, audioTracks, isNative, sendNativeMessage }) {
 
   return (
     <div className="mt-3 flex shrink-0 flex-wrap items-center gap-3 rounded-xl border border-base-300/80 bg-base-200/55 px-3.5 py-2">
-      <button type="button" className="btn btn-primary btn-sm h-8 w-8 min-w-0 shrink-0 rounded-full px-0" aria-label={playing ? '暂停配乐' : '试听配乐'} disabled={!displayTrack.url} onClick={() => (activeForItem ? toggleGlobalAudio() : playGlobalAudioTrack(item, displayTrack.origIndex ?? 0))}>
+      <button type="button" className="btn btn-primary btn-sm h-8 w-8 min-w-0 shrink-0 rounded-full px-0" aria-label={playing ? t.dtPauseAudio : t.dtPlayAudio} disabled={!displayTrack.url} onClick={() => (activeForItem ? toggleGlobalAudio() : playGlobalAudioTrack(item, displayTrack.origIndex ?? 0))}>
         {playing ? <Pause size={14} weight="fill" /> : <Play size={14} weight="fill" />}
       </button>
       <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -61,7 +64,7 @@ function DetailAudioBar({ item, audioTracks, isNative, sendNativeMessage }) {
         <span className="max-w-44 truncate text-xs font-semibold">{displayTrack.name}</span>
         {audioTracks.length > 1 ? (
           <button type="button" className="btn btn-ghost btn-xs h-6 min-h-0 rounded-full px-2 text-[11px]" onClick={() => { const nextIdx = (displayIdx + 1) % audioTracks.length; setTrackIndex(nextIdx); playGlobalAudioTrack(item, audioTracks[nextIdx]?.origIndex ?? nextIdx) }}>
-            曲目 {displayIdx + 1}/{audioTracks.length}
+            {t.dtTrack(displayIdx + 1, audioTracks.length)}
           </button>
         ) : null}
         <DetailAudioProgress activeForItem={activeForItem} trackAvailable={Boolean(displayTrack.url)} />
@@ -69,11 +72,11 @@ function DetailAudioBar({ item, audioTracks, isNative, sendNativeMessage }) {
       <div className="flex shrink-0 items-center gap-1">
         <button type="button" className="btn btn-ghost btn-sm h-7 min-h-0 px-2.5 text-xs" disabled={!isNative} onClick={() => sendNativeMessage('wallpapers.export-audio.request', { id: item.id, trackIndex: displayTrack.origIndex ?? 0 })}>
           <DownloadSimple size={13} weight="bold" />
-          {audioTracks.length > 1 ? '导出此曲' : '导出 BGM'}
+          {audioTracks.length > 1 ? t.dtExportTrack : t.dtExportBgm}
         </button>
         {audioTracks.length > 1 ? (
           <button type="button" className="btn btn-ghost btn-sm h-7 min-h-0 px-2.5 text-xs" disabled={!isNative} onClick={() => sendNativeMessage('wallpapers.export-audio.request', { id: item.id })}>
-            导出全部 ({audioTracks.length})
+            {t.dtExportAllTracks(audioTracks.length)}
           </button>
         ) : null}
       </div>
@@ -112,11 +115,13 @@ export default function WallpaperDetailDialog({
   item, originRect = null, isDark = false, isFavorited = false,
   hasPrev = false, hasNext = false, prevItem = null, nextItem = null, prev2Item = null, next2Item = null,
   wePropertiesState = { loading: false, properties: [] }, projectPreview = null, getScenePoster = null,
+  enable2dLiveRender = false,
   isNative, sendNativeMessage, onPrev, onNext, onToggleFavorite,
   onSendToTablet, onPushClipboardToTablet, onOpenLayerStudio, onRecordScene = null, onOpenUpscale = null, onRename,
   onCaptureFrame, onOpenCrop, onDelete, onClose, overlayPaused = false,
 }) {
   const reduceMotion = useReducedMotion()
+  const { t } = useI18n()
   const [closing, setClosing] = useState(false)
   const closingRef = useRef(false)
   closingRef.current = closing
@@ -160,7 +165,10 @@ export default function WallpaperDetailDialog({
   const activeIntrinsicRatio = intrinsicRatioState.id === itemId ? intrinsicRatioState.ratio : null
   const activeLiveRatio = assetIndex === 0 && liveSceneRatioState.id === itemId ? liveSceneRatioState.ratio : null
   const layoutMetrics = useMemo(() => {
-    const rawRatio = activeLiveRatio || (assetIndex > 0 ? activeIntrinsicRatio || parseResolutionRatio(item?.resolution) : parseResolutionRatio(item?.resolution) || activeIntrinsicRatio)
+    // Keep preview frame locked to known resolution/poster ratio so live 2D scene boot never zooms/resizes mid-playback.
+    const rawRatio = assetIndex > 0
+      ? (activeIntrinsicRatio || parseResolutionRatio(item?.resolution) || activeLiveRatio)
+      : (parseResolutionRatio(item?.resolution) || activeIntrinsicRatio || activeLiveRatio)
     const effectiveRatio = clamp(Number.isFinite(rawRatio) && rawRatio > 0 ? rawRatio : 16 / 9, 0.25, 4.5)
     const padX = viewport.w < 640 ? 16 : 20, panelChromeX = padX * 2 + 2, outerMargin = viewport.w < 640 ? 24 : 48
     const hasAssets = Array.isArray(item?.assetUrls) && item.assetUrls.length > 1
@@ -295,8 +303,9 @@ export default function WallpaperDetailDialog({
     if (item && !reduceMotion) {
       const assets = Array.isArray(item.assetUrls) && item.assetUrls.length > 1 ? item.assetUrls : null
       const curAsset = assets ? assets[assetIndex] || item.mediaUrl : ''
-      const sceneSnap = item.originalType === 'scene' && item.type !== 'video' && assetIndex === 0 ? (getScenePoster?.(item.id) || '') : ''
-      const ghostSrc = sceneSnap || curAsset || (item.type === 'video' ? item.previewUrl : item.mediaUrl || item.previewUrl) || ''
+      const isScene = item.originalType === 'scene' && item.type !== 'video'
+      const sceneSnap = isScene && assetIndex === 0 ? (getScenePoster?.(item.id) || '') : ''
+      const ghostSrc = sceneSnap || curAsset || (item.type === 'video' || isScene ? item.previewUrl || item.mediaUrl : item.mediaUrl || item.previewUrl) || ''
       if (ghostSrc) {
         setExitGhost({ key: `${item.id}:${Date.now()}`, src: ghostSrc, dir })
         if (exitGhostTimerRef.current) globalThis.clearTimeout(exitGhostTimerRef.current)
@@ -342,17 +351,29 @@ export default function WallpaperDetailDialog({
 
   if (!item) return null
 
-  const formatOptions = item.type === 'video' ? VIDEO_EXPORT_FORMATS : IMAGE_EXPORT_FORMATS
+  const rawFormats = item.type === 'video' ? VIDEO_EXPORT_FORMATS : IMAGE_EXPORT_FORMATS
+  const formatOptions = rawFormats.map(f => ({
+    ...f,
+    label: f.value === 'original' ? t.dtFormatOriginal : f.label,
+    tag: f.value === 'original'
+      ? (item.type === 'video' ? t.dtTagDirect : t.dtTagLossless)
+      : f.value === 'png' ? t.dtTagLossless
+        : f.value === 'jpg' ? t.dtTagLight
+          : f.value === 'webp' ? t.dtTagCompact
+            : f.value === 'gif' ? t.dtTagGif
+              : f.tag,
+  }))
   const assetUrls = Array.isArray(item.assetUrls) && item.assetUrls.length > 1 ? item.assetUrls : null
-  const activeImageSrc = assetUrls ? assetUrls[assetIndex] || item.mediaUrl : ''
+  const activeImageSrc = assetUrls && !(isLiveSceneItem && assetIndex === 0) ? assetUrls[assetIndex] || item.mediaUrl : ''
   const rawAudioTracks = Array.isArray(item.audioTracks) && item.audioTracks.length > 0 ? item.audioTracks : null
   const standaloneList = rawAudioTracks ? rawAudioTracks.map((track, origIndex) => ({ ...track, origIndex })).filter(t => t?.url && t.url !== item.mediaUrl) : []
   const audioTracks = standaloneList.length > 0 ? standaloneList : null
   const hasVideoBgm = !audioTracks && item.type === 'video' && (Boolean(item.hasAudio) || Boolean(rawAudioTracks?.length))
   const isLocalImported = isLocalImportedWorkshop(item.workshopId)
-  const folderLabel = item.isVaultOnly ? '保险箱共占' : item.isWeLocalProject || isLocalImported ? '项目共占' : '工坊共占'
-  const folderExtra = (item.folderSize || 0) > (item.fileSize || 0) * 1.15 ? ` · ${folderLabel} ${formatBytes(item.folderSize)}` : ''
-  const metaText = `${item.type === 'video' ? '视频' : '图片'}${item.resolution ? ` · ${item.resolution}` : ''}${item.duration ? ` · ${item.duration}` : ''} · 原文件 ${formatBytes(item.fileSize)}${folderExtra}${assetUrls ? ` · 共 ${assetUrls.length} 张原画` : ''}`
+  const folderExtra = (item.folderSize || 0) > (item.fileSize || 0) * 1.15
+    ? ` · ${item.isVaultOnly ? t.dtVaultSize(formatBytes(item.folderSize)) : item.isWeLocalProject || isLocalImported ? t.dtProjectSize(formatBytes(item.folderSize)) : t.dtWorkshopSize(formatBytes(item.folderSize))}`
+    : ''
+  const metaText = `${item.type === 'video' ? t.mediaVideo : t.mediaImage}${item.resolution ? ` · ${item.resolution}` : ''}${item.duration ? ` · ${item.duration}` : ''} · ${t.dtSourceSize(formatBytes(item.fileSize))}${folderExtra}${assetUrls ? ` · ${t.dtAssetsCount(assetUrls.length)}` : ''}`
 
   const updatePropertyValue = (propKey, nextVal, immediate = false) => {
     const merged = { ...propValuesRef.current, [propKey]: nextVal }
@@ -436,23 +457,24 @@ export default function WallpaperDetailDialog({
                   aria-hidden="true"
                   draggable="false"
                   decoding="sync"
-                  initial={{ opacity: 1, x: 0, scale: 1 }}
-                  animate={{ opacity: [1, 1, 0], x: -exitGhost.dir * 38, scale: 0.975 }}
-                  transition={{ duration: 0.28, times: [0, 0.72, 1], ease: DETAIL_SLIDE_EASE }}
+                  initial={{ opacity: 1, x: 0 }}
+                  animate={{ opacity: [1, 1, 0], x: -exitGhost.dir * 28 }}
+                  transition={{ duration: 0.24, times: [0, 0.68, 1], ease: DETAIL_SLIDE_EASE }}
                   className="pointer-events-none absolute inset-0 z-[1] h-full w-full object-cover select-none"
                 />
               ) : null}
               <motion.div
                 key={`${item.id}:${activeImageSrc || item.mediaUrl}`}
-                initial={navState.dir === 0 ? false : reduceMotion ? { opacity: 0 } : { opacity: 0.001, x: navState.dir * 38, scale: 0.99 }}
-                animate={{ opacity: 1, x: 0, scale: 1 }}
-                transition={reduceMotion ? { duration: 0.1 } : { duration: 0.26, ease: DETAIL_SLIDE_EASE }}
+                initial={navState.dir === 0 ? false : reduceMotion ? { opacity: 0 } : { opacity: 0.001, x: navState.dir * 28 }}
+                animate={{ opacity: 1, x: 0 }}
+                transition={reduceMotion ? { duration: 0.1 } : { duration: 0.22, ease: DETAIL_SLIDE_EASE }}
                 className="relative z-[2] h-full w-full"
               >
                 <MediaSurface
                   item={item} priority={10} fit="cover" interactive paused={closing || overlayPaused} resumeSavedTime={navState.count === 0}
-                  livePreviewEnabled={Boolean(isNative && item.originalType === 'scene' && item.canRunOriginal && item.type !== 'video' && projectPreview?.liveScene && assetIndex === 0)}
-                  liveOpenDelayMs={navState.count > 0 ? 150 : 0}
+                  targetSize={{ width: layoutMetrics.isNarrowStage ? layoutMetrics.stageW : layoutMetrics.contentW, height: layoutMetrics.stageH }}
+                  livePreviewEnabled={Boolean(enable2dLiveRender && isNative && item.originalType === 'scene' && item.canRunOriginal && item.type !== 'video' && projectPreview?.liveScene && assetIndex === 0)}
+                  liveOpenDelayMs={0}
                   liveRevision={projectPreview?.revisionById?.get(item.id) || 0} liveScene={projectPreview?.liveScene || null}
                   onLiveSceneState={handleLiveSceneState} videoElementRef={detailVideoRef} overrideImageSrc={activeImageSrc}
                   onIntrinsicSize={handleIntrinsicSize} onCaptureFrame={item.type === 'video' && onCaptureFrame ? el => onCaptureFrame(el, item) : null}
@@ -520,16 +542,14 @@ export default function WallpaperDetailDialog({
                     <ShinyText text={item.title} color={isDark ? 'var(--wp-meta-title, #d6d6e2)' : 'var(--wp-meta-title, #18181b)'} shineColor={isDark ? 'var(--wp-meta-title-shine, #ffffff)' : 'var(--wp-meta-title-shine, #9a9ab0)'} speed={2.6} delay={1.0} shineWidth={38} className={titleExpanded ? 'block whitespace-normal break-words' : 'block truncate'} />
                   </h2>
                   {onRename ? (
-                    <span className="tooltip tooltip-top inline-flex shrink-0" data-tip="重命名壁纸备注">
-                      <button
-                        type="button"
-                        aria-label="重命名壁纸备注"
-                        onClick={() => onRename(item)}
-                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-base-content/55 transition hover:bg-base-content/10 hover:text-base-content"
-                      >
-                        <PencilSimple size={13.5} weight="bold" />
-                      </button>
-                    </span>
+                    <button
+                      type="button"
+                      aria-label={t.dtRenameAria}
+                      onClick={() => onRename(item)}
+                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-base-content/55 transition hover:bg-base-content/10 hover:text-base-content"
+                    >
+                      <PencilSimple size={13.5} weight="bold" />
+                    </button>
                   ) : null}
                 </div>
                 <p className="mt-1 text-sm text-base-content/70">
@@ -537,18 +557,16 @@ export default function WallpaperDetailDialog({
                 </p>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
-                <div className="wv-utility-island" role="group" aria-label="发送到平板">
+                <div className="wv-utility-island" role="group" aria-label={t.dtSendGroupAria}>
                   <button className="wv-utility-island__btn" type="button" disabled={!isNative} onClick={() => onSendToTablet?.(item, assetIndex)}>
-                    <PaperPlaneTilt size={13} weight="bold" /><span>发到 iPad</span>
+                    <PaperPlaneTilt size={13} weight="bold" /><span>{t.dtSendIpad}</span>
                   </button>
                   {item.type === 'image' ? (
                     <>
                       <span className="wv-utility-island__divider" aria-hidden="true" />
-                      <span className="tooltip tooltip-bottom inline-flex items-center" data-tip="推至 iPad 剪贴板">
-                        <button className="wv-utility-island__btn wv-utility-island__btn--icon" type="button" aria-label="推至 iPad 剪贴板" disabled={!isNative} onClick={() => onPushClipboardToTablet?.(item, assetIndex)}>
-                          <DeviceTablet size={15} weight="bold" />
-                        </button>
-                      </span>
+                      <button className="wv-utility-island__btn wv-utility-island__btn--icon" type="button" aria-label={t.dtPushClip} disabled={!isNative} onClick={() => onPushClipboardToTablet?.(item, assetIndex)}>
+                        <DeviceTablet size={15} weight="bold" />
+                      </button>
                     </>
                   ) : null}
                 </div>
@@ -563,12 +581,12 @@ export default function WallpaperDetailDialog({
                     }}
                   >
                     <SlidersHorizontal size={14} weight="bold" />
-                    <span>壁纸选项 ({item.customizableCount})</span>
+                    <span>{t.dtPropsBtn(item.customizableCount)}</span>
                     <CaretDown size={12} weight="bold" className={`transition-transform ${propsOpen ? 'rotate-180' : ''}`} />
                   </button>
                 ) : null}
-                <PixelHeartButton liked={isFavorited} onChange={() => onToggleFavorite?.(item.id)} label={isFavorited ? '取消收藏' : '加入收藏'} />
-                <button type="button" className="btn btn-ghost btn-sm h-8 w-8 min-w-0 shrink-0 rounded-full px-0" aria-label="关闭详情" onClick={triggerClose}><X size={16} weight="bold" /></button>
+                <PixelHeartButton liked={isFavorited} onChange={() => onToggleFavorite?.(item.id)} label={isFavorited ? t.removeFav : t.addFav} />
+                <button type="button" className="btn btn-ghost btn-sm h-8 w-8 min-w-0 shrink-0 rounded-full px-0" aria-label={t.dtCloseAria} onClick={triggerClose}><X size={16} weight="bold" /></button>
               </div>
             </div>
 
@@ -576,7 +594,7 @@ export default function WallpaperDetailDialog({
               {propsOpen ? (
                 <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }} transition={{ duration: 0.18 }} className="mt-3 overflow-hidden rounded-xl border border-base-300/85 bg-base-200/60 px-4 py-3">
                   <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
-                    <p className="text-xs font-semibold">壁纸自定义选项</p>
+                    <p className="text-xs font-semibold">{t.dtPropsTitle}</p>
                     <button
                       type="button" className="btn btn-primary btn-xs rounded-full px-3" disabled={!isNative || !weProps.length}
                       onClick={() => {
@@ -584,18 +602,18 @@ export default function WallpaperDetailDialog({
                         sendNativeMessage('wallpapers.we-properties.apply', { id: item.id, properties: propValuesRef.current })
                       }}
                     >
-                      同步到 Wallpaper Engine
+                      {t.dtPropsSync}
                     </button>
                   </div>
                   {wePropertiesState.loading ? (
-                    <p className="py-2 text-xs text-base-content/68">正在读取壁纸自定义选项…</p>
+                    <p className="py-2 text-xs text-base-content/68">{t.dtPropsLoading}</p>
                   ) : wePropertiesState.error ? (
                     <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-error/25 bg-error/10 px-3 py-2 text-xs text-error">
                       <span>{wePropertiesState.error}</span>
-                      <button type="button" className="btn btn-xs btn-ghost text-error hover:bg-error/15" onClick={() => sendNativeMessage('wallpapers.we-properties.get', { id: item.id })}>重试加载</button>
+                      <button type="button" className="btn btn-xs btn-ghost text-error hover:bg-error/15" onClick={() => sendNativeMessage('wallpapers.we-properties.get', { id: item.id })}>{t.dtPropsRetry}</button>
                     </div>
                   ) : !weProps.length ? (
-                    <p className="py-2 text-xs text-base-content/68">此壁纸未暴露用户可控属性。</p>
+                    <p className="py-2 text-xs text-base-content/68">{t.dtPropsEmpty}</p>
                   ) : (
                     <div className="wp-subtle-scroll grid max-h-40 grid-cols-1 gap-2.5 overflow-y-auto pt-1 sm:grid-cols-2">
                       {weProps.map(prop => {
@@ -635,7 +653,7 @@ export default function WallpaperDetailDialog({
             <div className="mt-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5 border-t border-base-300/65 pt-3">
               <div className="flex flex-wrap items-center gap-1.5">
                 <button className="btn btn-ghost btn-sm h-8 gap-1.5 px-2.5 text-[13px]" type="button" disabled={!isNative} onClick={() => sendNativeMessage('wallpapers.set-desktop.request', { id: item.id, assetIndex })}>
-                  <Desktop size={15} weight="bold" /><span>设为桌面</span>
+                  <Desktop size={15} weight="bold" /><span>{t.dtSetDesktop}</span>
                 </button>
                 {onOpenUpscale ? (
                   <button
@@ -647,7 +665,7 @@ export default function WallpaperDetailDialog({
                       src: item.type === 'video' || (isLiveSceneItem && assetIndex === 0) ? (item.previewUrl || activeImageSrc || item.mediaUrl) : (activeImageSrc || item.mediaUrl || item.previewUrl),
                     })}
                   >
-                    <MagicWand size={14} weight="bold" /><span>{item.type === 'video' ? '视频超分' : 'AI 超分'}</span>
+                    <MagicWand size={14} weight="bold" /><span>{item.type === 'video' ? t.dtUpscaleVideo : t.dtUpscaleImage}</span>
                   </button>
                 ) : null}
                 {isLiveSceneItem && item.canRunOriginal && onRecordScene ? (
@@ -657,17 +675,17 @@ export default function WallpaperDetailDialog({
                     disabled={!isNative}
                     onClick={() => onRecordScene(item)}
                   >
-                    <VideoCamera size={14} weight="bold" /><span>录视频</span>
+                    <VideoCamera size={14} weight="bold" /><span>{t.dtRecordVideo}</span>
                   </button>
                 ) : null}
                 {item.hasSceneLayers ? (
                   <button className="btn btn-ghost btn-sm h-8 gap-1.5 px-2.5 text-[13px]" type="button" disabled={!isNative} onClick={() => onOpenLayerStudio?.(item)}>
-                    <Stack size={14} weight="bold" /><span>图层拆解</span>
+                    <Stack size={14} weight="bold" /><span>{t.dtLayerStudio}</span>
                   </button>
                 ) : null}
                 {item.type === 'video' && onCaptureFrame ? (
                   <button className="btn btn-ghost btn-sm h-8 gap-1.5 px-2.5 text-[13px]" type="button" onClick={() => onCaptureFrame(detailVideoRef.current, item)}>
-                    <Camera size={14} weight="bold" /><span>截帧</span>
+                    <Camera size={14} weight="bold" /><span>{t.dtCaptureFrame}</span>
                   </button>
                 ) : null}
                 {item.type !== 'video' && onOpenCrop ? (
@@ -677,29 +695,29 @@ export default function WallpaperDetailDialog({
                       const dims = parseResolutionDimensions(item.resolution)
                       onOpenCrop({
                         src: activeImageSrc || item.mediaUrl || item.previewUrl,
-                        heading: `${item.title || '壁纸'} · 智能比例裁切`,
+                        heading: t.dtCropHeading(item.title || ''),
                         suggestedName: item.title || 'wallpull-crop',
                         sourceKind: 'wallpaper', wallpaperId: item.id, assetIndex: assetUrls ? assetIndex : null,
                         nativeSize: (!assetUrls || assetIndex === 0) && dims.width > 0 && dims.height > 0 ? { w: dims.width, h: dims.height } : null,
                       })
                     }}
                   >
-                    <Crop size={14} weight="bold" /><span>比例裁切</span>
+                    <Crop size={14} weight="bold" /><span>{t.dtCrop}</span>
                   </button>
                 ) : null}
                 <GlideMenu
-                  ariaLabel="更多壁纸操作"
-                  triggerLabel="更多操作"
+                  ariaLabel={t.dtMoreAria}
+                  triggerLabel={t.dtMoreTitle}
                   placement="top"
                   align="left"
-                  menuWidth={176}
+                  menuWidth={184}
                   onOpenChange={setMoreOpen}
                   triggerClassName={`btn btn-ghost btn-sm h-8 w-8 min-w-0 rounded-full px-0 ${moreOpen ? 'bg-base-content/10 text-base-content' : 'text-base-content/72'}`}
                   trigger={<DotsThree size={18} weight="bold" />}
                   items={[
                     {
                       key: 'copy',
-                      label: copiedNotice ? '已复制' : item.type === 'video' ? '复制视频' : '复制原图',
+                      label: copiedNotice ? t.copied : item.type === 'video' ? t.dtCopyVideo : t.dtCopyImage,
                       icon: copiedNotice ? <Check size={15} weight="bold" className="text-success" /> : <Copy size={15} weight="bold" />,
                       disabled: !isNative,
                       onSelect: () => {
@@ -711,21 +729,21 @@ export default function WallpaperDetailDialog({
                     },
                     ...(hasVideoBgm ? [{
                       key: 'bgm',
-                      label: '提取 BGM',
+                      label: t.dtExtractBgm,
                       icon: <MusicNotes size={15} weight="bold" />,
                       disabled: !isNative,
                       onSelect: () => sendNativeMessage('wallpapers.export-audio.request', { id: item.id }),
                     }] : []),
                     {
                       key: 'folder',
-                      label: '原文件位置',
+                      label: t.dtFolder,
                       icon: <FolderOpen size={15} weight="bold" />,
                       disabled: !isNative,
                       onSelect: () => sendNativeMessage('wallpapers.open-folder.request', { id: item.id }),
                     },
                     ...(!isLocalImported && !item.isWeLocalProject && item.workshopId ? [{
                       key: 'workshop',
-                      label: 'Steam 创意工坊',
+                      label: t.dtWorkshop,
                       icon: <ArrowSquareOut size={15} weight="bold" />,
                       disabled: !isNative,
                       onSelect: () => sendNativeMessage('wallpapers.open-workshop.request', { id: item.id }),
@@ -733,7 +751,7 @@ export default function WallpaperDetailDialog({
                     { separator: true, key: 'sep-danger' },
                     {
                       key: 'delete',
-                      label: '删除壁纸',
+                      label: t.dtDelete,
                       icon: <Trash size={15} weight="bold" />,
                       danger: true,
                       disabled: !isNative,
@@ -744,12 +762,12 @@ export default function WallpaperDetailDialog({
               </div>
 
               <div className="ml-auto flex shrink-0 items-center gap-2">
-                <GlideSelect options={formatOptions} value={exportFormat} onChange={setExportFormat} placement="top" align="right" menuWidth={164} accentColor="var(--color-primary)" ariaLabel="选择导出格式" />
+                <GlideSelect options={formatOptions} value={exportFormat} onChange={setExportFormat} placement="top" align="right" menuWidth={164} accentColor="var(--color-primary)" ariaLabel={t.dtFormatAria} />
                 <button className="btn btn-sm wp-action-btn h-8 px-3 text-[13px]" type="button" disabled={!isNative} onClick={() => sendNativeMessage('wallpapers.export-as.request', { ids: [item.id], format: exportFormat, assetIndex })}>
-                  另存到…
+                  {t.dtSaveTo}
                 </button>
                 <button className="btn btn-primary btn-sm h-8 gap-1.5 px-3.5 text-[13px]" type="button" disabled={!isNative} onClick={() => sendNativeMessage('wallpapers.export.request', { ids: [item.id], format: exportFormat, assetIndex })}>
-                  <DownloadSimple size={14} weight="bold" /><span>导出</span>
+                  <DownloadSimple size={14} weight="bold" /><span>{t.dtExport}</span>
                 </button>
               </div>
             </div>

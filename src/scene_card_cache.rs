@@ -15,12 +15,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const CARD_CLIP_MAX_EDGE: u32 = 640;
+const CARD_CLIP_MAX_EDGE: u32 = 1024;
 const CARD_CLIP_FPS: u32 = 30;
 const CARD_CLIP_FRAMES: u32 = 120;
 const CARD_CLIP_WARMUP: u32 = 15;
 const CARD_CLIP_WORKERS: usize = 2;
-const CARD_CLIP_SUFFIX: &str = "-card-v1.mp4";
+const CARD_CLIP_SUFFIX: &str = "-card-v2.mp4";
 static TMP_CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn scene_card_clips_dir() -> PathBuf {

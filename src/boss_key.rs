@@ -1,18 +1,18 @@
-use crate::models::{WallpaperItem, clean_path_str};
+use crate::models::WallpaperItem;
 use crate::settings::{atomic_write_file, local_app_data_root};
 use crate::we_bridge::{
-    WeMonitorAssignment, apply_desktop_wallpaper_path, apply_wallpaper_item,
-    close_running_wallpapers_sync, restore_we_wallpapers, set_protected_live_slot_names,
-    snapshot_active_we_wallpapers, we_config_modified_time, we_has_override_wallpaper_enabled,
+    WeMonitorAssignment, apply_desktop_wallpaper_path_with_style, apply_wallpaper_item,
+    restore_we_wallpapers, set_protected_live_slot_names,
 };
-use image::{ImageFormat, Rgba, RgbaImage};
+#[cfg(test)]
+use image::ImageFormat;
+use image::{Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
-use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
 use std::time::{Duration, SystemTime};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -20,11 +20,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     UnregisterHotKey,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SystemParametersInfoW,
 };
-use winreg::RegKey;
-use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
 
 pub const HOTKEY_ID_BOSS_KEY: i32 = 0x5750;
 pub const DEFAULT_BOSS_KEY_SHORTCUT: &str = "Ctrl+Alt+B";
@@ -36,6 +33,7 @@ pub struct BossKeyStatus {
     pub shortcut: String,
     pub registered: bool,
     pub active: bool,
+    pub busy: bool,
     pub can_restore: bool,
     pub error: Option<String>,
 }
@@ -105,6 +103,7 @@ pub struct BossKeyRuntime {
     pub active: bool,
     pub snapshot: Option<DesktopWallpaperSnapshot>,
     pub busy: Arc<AtomicBool>,
+    pub curtain_paused_we: Arc<AtomicBool>,
 }
 
 impl Default for BossKeyRuntime {
@@ -117,6 +116,7 @@ impl Default for BossKeyRuntime {
             active: false,
             snapshot: None,
             busy: Arc::new(AtomicBool::new(false)),
+            curtain_paused_we: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -225,7 +225,8 @@ impl BossKeyRuntime {
             shortcut: canon,
             registered: enabled && (self.registered_on_hwnd || self.suspended),
             active: self.active,
-            can_restore: self.active && self.snapshot.as_ref().is_some_and(DesktopWallpaperSnapshot::is_restorable),
+            busy: self.busy.load(Ordering::Relaxed),
+            can_restore: self.active,
             error: if enabled { self.last_error.clone() } else { None },
         }
     }
@@ -341,48 +342,21 @@ fn parse_virtual_key_token(tok: &str) -> Option<(u32, &'static str)> {
     }
 }
 
-fn read_current_win32_wallpaper() -> (Option<PathBuf>, bool, Option<String>, Option<String>) {
-    let reg = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Control Panel\Desktop").ok();
-    let style = reg.as_ref().and_then(|k| k.get_value::<String, _>("WallpaperStyle").ok());
-    let tile = reg.as_ref().and_then(|k| k.get_value::<String, _>("TileWallpaper").ok());
-
-    let mut buf = [0u16; 1024];
-    // SAFETY: `buf` has space for 1024 UTF-16 code units passed via `cbParam` / `pvParam`.
-    let spi_ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETDESKWALLPAPER,
-            buf.len() as u32,
-            Some(buf.as_mut_ptr().cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    }
-    .is_ok();
-    let classify = |raw: &str| -> Option<(Option<PathBuf>, bool)> {
-        let t = raw.trim();
-        if t.is_empty() { return Some((None, true)); }
-        let p = PathBuf::from(t);
-        p.is_file().then_some((Some(p), false))
-    };
-    if spi_ok {
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let raw = OsString::from_wide(&buf[..end]).to_string_lossy().into_owned();
-        if let Some((wp, solid)) = classify(&raw) { return (wp, solid, style, tile); }
-    }
-    if let Some(raw_reg) = reg.and_then(|k| k.get_value::<String, _>("Wallpaper").ok())
-        && let Some((wp, solid)) = classify(&raw_reg)
-    {
-        return (wp, solid, style, tile);
-    }
-    (None, false, style, tile)
-}
-
 pub fn resolve_windows_default_wallpaper() -> Result<PathBuf, String> {
+    static CACHED_DEFAULT: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(p) = CACHED_DEFAULT.get()
+        && p.is_file()
+    {
+        return Ok(p.clone());
+    }
     let sys_root = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let fallback_dir = local_app_data_root().join("AppliedDesktop");
-    resolve_windows_default_wallpaper_with_roots(&sys_root, &fallback_dir)
+    let resolved = resolve_windows_default_wallpaper_with_roots(&sys_root, &fallback_dir)?;
+    let _ = CACHED_DEFAULT.set(resolved.clone());
+    Ok(resolved)
 }
 
 fn resolve_windows_default_wallpaper_with_roots(sys_root: &Path, fallback_dir: &Path) -> Result<PathBuf, String> {
@@ -435,6 +409,7 @@ fn resolve_windows_default_wallpaper_with_roots(sys_root: &Path, fallback_dir: &
     Ok(fallback_png)
 }
 
+#[cfg(test)]
 fn needs_transient_wallpaper_backup(cur: &Path) -> bool {
     let low = cur.to_string_lossy().to_ascii_lowercase();
     let has_ext = cur.extension().is_some();
@@ -444,6 +419,7 @@ fn needs_transient_wallpaper_backup(cur: &Path) -> bool {
         || low.contains(r"\applieddesktop\static-converted")
 }
 
+#[cfg(test)]
 fn stage_static_wallpaper_backup(cur: &Path) -> Option<PathBuf> {
     let head = fs::read(cur).ok()?;
     let ext = match image::guess_format(&head).ok() {
@@ -471,6 +447,7 @@ fn stage_static_wallpaper_backup(cur: &Path) -> Option<PathBuf> {
     Some(dst)
 }
 
+#[cfg(test)]
 pub fn should_prefer_last_applied(
     we_projects_empty: bool,
     we_running: bool,
@@ -480,108 +457,69 @@ pub fn should_prefer_last_applied(
     we_running && (we_projects_empty || we_cfg_mtime.is_none_or(|mt| mt < applied_at))
 }
 
-pub fn capture_desktop_snapshot(
-    last_applied: Option<&(WallpaperItem, Option<usize>, SystemTime)>,
-    win_default: &Path,
-) -> DesktopWallpaperSnapshot {
-    let mut we_projects = snapshot_active_we_wallpapers();
-    let default_clean = clean_path_str(win_default);
-    let (raw_win32, was_solid, wallpaper_style, tile_wallpaper) = read_current_win32_wallpaper();
-    let mut win32_wallpaper = raw_win32.filter(|cur| {
-        !clean_path_str(cur).eq_ignore_ascii_case(&default_clean)
-    });
-
-    if let Some(ref cur) = win32_wallpaper
-        && needs_transient_wallpaper_backup(cur)
-        && let Some(staged) = stage_static_wallpaper_backup(cur)
-    {
-        win32_wallpaper = Some(staged);
-    }
-
-    let we_running = crate::we_bridge::is_wallpaper_engine_running();
-    let cfg_mtime = we_config_modified_time();
-    let fallback_item = if let Some((item, idx, applied_at)) = last_applied
-        && should_prefer_last_applied(we_projects.is_empty(), we_running, *applied_at, cfg_mtime)
-    {
-        we_projects.clear();
-        Some((item.clone(), *idx))
-    } else {
-        None
-    };
-
-    DesktopWallpaperSnapshot {
-        win32_wallpaper,
-        was_solid_color: was_solid && we_projects.is_empty() && fallback_item.is_none(),
-        wallpaper_style,
-        tile_wallpaper,
-        we_projects,
-        fallback_item,
-    }
-}
-
-pub fn execute_activate_default_wallpaper(
-    existing_snapshot: Option<DesktopWallpaperSnapshot>,
-    last_applied: Option<(WallpaperItem, Option<usize>, SystemTime)>,
-) -> Result<DesktopWallpaperSnapshot, String> {
-    let win_default = resolve_windows_default_wallpaper()?;
-    let snapshot = match existing_snapshot {
-        Some(prev) if prev.is_restorable() => prev,
-        _ => capture_desktop_snapshot(last_applied.as_ref(), &win_default),
-    };
-    let we_override = we_has_override_wallpaper_enabled();
-    let closed_we = close_running_wallpapers_sync();
-    apply_desktop_wallpaper_path(&win_default)?;
-    if closed_we && we_override {
-        std::thread::sleep(Duration::from_millis(160));
-        let _ = apply_desktop_wallpaper_path(&win_default);
-    }
-    Ok(snapshot)
-}
-
 pub fn execute_restore_previous_wallpaper(snapshot: &DesktopWallpaperSnapshot) -> Result<bool, String> {
     let mut restored_any = false;
-    if snapshot.was_solid_color {
-        let empty_wide: [u16; 1] = [0];
-        // SAFETY: NUL-terminated empty UTF-16 string clears Windows desktop wallpaper back to solid background color.
-        let _ = unsafe {
-            SystemParametersInfoW(
-                SPI_SETDESKWALLPAPER,
-                0,
-                Some(empty_wide.as_ptr() as *mut _),
-                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-            )
-        };
-        restored_any = true;
-    } else if let Some(ref static_wp) = snapshot.win32_wallpaper
-        && static_wp.is_file()
-    {
-        apply_desktop_wallpaper_path(static_wp)?;
-        if (snapshot.wallpaper_style.is_some() || snapshot.tile_wallpaper.is_some())
-            && let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(r"Control Panel\Desktop", KEY_SET_VALUE)
-        {
-            if let Some(ref t) = snapshot.tile_wallpaper { let _ = key.set_value("TileWallpaper", t); }
-            if let Some(ref s) = snapshot.wallpaper_style { let _ = key.set_value("WallpaperStyle", s); }
-            let full = std::path::absolute(static_wp).unwrap_or_else(|_| static_wp.clone());
-            let wide: Vec<u16> = OsStr::new(&full).encode_wide().chain(Some(0)).collect();
-            // SAFETY: `wide` is NUL-terminated UTF-16 valid for the call.
+    let has_we_projects = !snapshot.we_projects.is_empty();
+    let has_fallback = !has_we_projects && snapshot.fallback_item.is_some();
+    let has_we = has_we_projects || has_fallback;
+
+    let restore_static = || -> Result<bool, String> {
+        if snapshot.was_solid_color {
+            let empty_wide: [u16; 1] = [0];
+            let flags = if has_we { SPIF_UPDATEINIFILE } else { SPIF_UPDATEINIFILE | SPIF_SENDCHANGE };
+            // SAFETY: NUL-terminated empty UTF-16 string clears Windows desktop wallpaper back to solid background color.
             let _ = unsafe {
-                SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(wide.as_ptr() as *mut _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
+                SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(empty_wide.as_ptr() as *mut _), flags)
             };
+            Ok(true)
+        } else if let Some(ref static_wp) = snapshot.win32_wallpaper
+            && static_wp.is_file()
+        {
+            apply_desktop_wallpaper_path_with_style(
+                static_wp,
+                snapshot.wallpaper_style.as_deref(),
+                snapshot.tile_wallpaper.as_deref(),
+                !has_we,
+            )?;
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        restored_any = true;
-    }
-    if !snapshot.we_projects.is_empty() {
-        if restore_we_wallpapers(&snapshot.we_projects)? {
+    };
+
+    if has_we_projects {
+        // Dispatch WE openWallpaper in parallel with static wallpaper restore so WE starts booting immediately.
+        let (we_res, static_res) = std::thread::scope(|s| {
+            let we_h = s.spawn(|| restore_we_wallpapers(&snapshot.we_projects));
+            let st_res = restore_static();
+            let we_r = we_h.join().unwrap_or_else(|_| Err("恢复壁纸线程异常中断。".into()));
+            (we_r, st_res)
+        });
+        if let Ok(true) = static_res {
             restored_any = true;
         }
-    } else if let Some((ref item, idx)) = snapshot.fallback_item {
+        if we_res? {
+            restored_any = true;
+        } else {
+            static_res?;
+        }
+        return Ok(restored_any);
+    }
+
+    if let Some((ref item, idx)) = snapshot.fallback_item {
         match apply_wallpaper_item(item, idx) {
             Ok(_) => restored_any = true,
-            Err(e) if !restored_any => return Err(e),
-            Err(_) => {}
+            Err(e) => {
+                if restore_static()? {
+                    return Ok(true);
+                }
+                return Err(e);
+            }
         }
+        return Ok(restored_any);
     }
-    Ok(restored_any)
+
+    restore_static()
 }
 
 #[cfg(test)]

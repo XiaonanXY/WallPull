@@ -4,7 +4,7 @@ use crate::process_runner::assign_child_to_job;
 use crate::scene_preview::pool_proto;
 use crate::settings::{atomic_write_file, cache_root};
 use crate::we_bridge::try_find_install_directory;
-use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+use image::{DynamicImage, ExtendedColorType, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -106,7 +106,7 @@ pub fn save_scene_properties(workshop_id: &str, props: &Value) -> Result<PathBuf
     Ok(path)
 }
 
-pub fn scene_live_poster_path(workshop_id: &str, workshop_dir: &Path) -> Option<PathBuf> {
+fn scene_live_poster_path_ver(workshop_id: &str, workshop_dir: &Path, version: u8) -> Option<PathBuf> {
     if workshop_id.trim().is_empty() { return None; }
     let manifest = [workshop_dir.join("scene.pkg"), workshop_dir.join("scene.json")].into_iter().find(|p| p.is_file())?;
     let meta = fs::metadata(&manifest).ok()?;
@@ -115,13 +115,48 @@ pub fn scene_live_poster_path(workshop_id: &str, workshop_dir: &Path) -> Option<
         let pmtime = pm.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis());
         format!("-p{}-{pmtime}", pm.len())
     }).unwrap_or_default();
-    Some(cache_root().join("scene-live-posters").join(format!("{}-{}-{mtime}{props_sig}-v4.jpg", sanitize_cache_key(workshop_id), meta.len())))
+    Some(cache_root().join("scene-live-posters").join(format!("{}-{}-{mtime}{props_sig}-v{version}.jpg", sanitize_cache_key(workshop_id), meta.len())))
+}
+
+pub fn scene_live_poster_path(workshop_id: &str, workshop_dir: &Path) -> Option<PathBuf> {
+    scene_live_poster_path_ver(workshop_id, workshop_dir, 4)
+}
+
+fn scene_live_card_poster_path(workshop_id: &str, workshop_dir: &Path) -> Option<PathBuf> {
+    let base = scene_live_poster_path_ver(workshop_id, workshop_dir, 4)?;
+    let stem = base.file_stem()?.to_str()?;
+    Some(base.with_file_name(format!("{stem}-card.jpg")))
 }
 
 pub fn existing_scene_live_poster(workshop_id: &str, workshop_dir: &Path) -> Option<String> {
-    let path = scene_live_poster_path(workshop_id, workshop_dir)?;
-    let meta = fs::metadata(&path).ok()?;
-    (meta.is_file() && meta.len() >= 1024).then(|| clean_path_str(&path))
+    // Prefer high-res v4, fall back to earlier complete v3/v2 renders (never override normal scenes with cropped Workshop squares).
+    for ver in [4u8, 3u8, 2u8] {
+        if let Some(path) = scene_live_poster_path_ver(workshop_id, workshop_dir, ver)
+            && let Ok(meta) = fs::metadata(&path)
+            && meta.is_file()
+            && meta.len() >= 1024
+        {
+            return Some(clean_path_str(&path));
+        }
+    }
+    None
+}
+
+/// Returns a gallery-sized (~640px, non-ringing Triangle filter) scene poster so cards avoid 9x downscale aliasing.
+pub fn existing_scene_card_poster(workshop_id: &str, workshop_dir: &Path) -> Option<String> {
+    if let Some(card) = scene_live_card_poster_path(workshop_id, workshop_dir)
+        && fs::metadata(&card).is_ok_and(|m| m.is_file() && m.len() >= 512)
+    {
+        return Some(clean_path_str(&card));
+    }
+    for ver in [3u8, 2u8] {
+        if let Some(path) = scene_live_poster_path_ver(workshop_id, workshop_dir, ver)
+            && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() >= 1024)
+        {
+            return Some(clean_path_str(&path));
+        }
+    }
+    None
 }
 
 fn spawn_poster_save_if_needed(
@@ -171,11 +206,30 @@ fn spawn_poster_save_if_needed(
         let mut jpg = Vec::with_capacity(rgb.len() / 6);
         if JpegEncoder::new_with_quality(&mut jpg, 95).encode(&rgb, w, h, ExtendedColorType::Rgb8).is_ok()
             && atomic_write_file(&dest, &jpg).is_ok()
-            && let Ok(mut guard) = state_clone.0.lock()
         {
-            guard.saved_poster = Some(clean_path_str(&dest));
-            drop(guard);
-            notify();
+            if let Some(stem) = dest.file_stem().and_then(|s| s.to_str())
+                && let Some(raw_img) = image::RgbImage::from_raw(w, h, rgb)
+            {
+                let card_dest = dest.with_file_name(format!("{stem}-card.jpg"));
+                let dyn_img = DynamicImage::ImageRgb8(raw_img);
+                let scaled = if w.max(h) > 640 {
+                    dyn_img.resize(640, 640, FilterType::Triangle)
+                } else {
+                    dyn_img
+                };
+                let (cw, ch) = (scaled.width(), scaled.height());
+                if let Some(rgb8) = scaled.as_rgb8() {
+                    let mut cjpg = Vec::with_capacity(rgb8.len() / 8);
+                    if JpegEncoder::new_with_quality(&mut cjpg, 86).encode(rgb8.as_raw(), cw, ch, ExtendedColorType::Rgb8).is_ok() {
+                        let _ = atomic_write_file(&card_dest, &cjpg);
+                    }
+                }
+            }
+            if let Ok(mut guard) = state_clone.0.lock() {
+                guard.saved_poster = Some(clean_path_str(&dest));
+                drop(guard);
+                notify();
+            }
         }
     }).is_err() {
         POSTER_SAVES_ACTIVE.fetch_sub(1, Ordering::AcqRel);

@@ -11,7 +11,7 @@ import { readableAccentInk, readableTextColor } from '../appConfig.js'
  * - Rounded `15.5px` SVG even-odd cutouts over visible unoccluded playing `<video>` cards so live
  *   wallpaper videos shine straight through with zero pause.
  */
-const DEFAULT_RIPPLE_DURATION_MS = 860
+const DEFAULT_RIPPLE_DURATION_MS = 500
 const RIPPLE_EASING = 'cubic-bezier(0.3, 0.08, 0.22, 1)'
 
 const activeWaves = []
@@ -250,16 +250,26 @@ function copySmallCanvas(srcCanvas) {
   return buf
 }
 
-function captureWordmarkBitmap(rootEl, targetMode, sparkColor, baseMode, baseSparkColor) {
-  const srcTech = rootEl.querySelector('.tech-text-canvas')
-  if (!srcTech || srcTech.width <= 0 || srcTech.height <= 0) return null
-  if (targetMode === baseMode && sparkColor === baseSparkColor) {
-    return copySmallCanvas(srcTech)
+function ensureTechTextMirrors() {
+  if (!globalThis.__wpTechTextMirrors) {
+    globalThis.__wpTechTextMirrors = new Set()
   }
-  applyThemeDomSync(targetMode, sparkColor)
-  const bmp = copySmallCanvas(srcTech)
-  applyThemeDomSync(baseMode, baseSparkColor)
-  return bmp
+  return globalThis.__wpTechTextMirrors
+}
+
+function captureTintedWordmark(srcTech, targetInk) {
+  const buf = copySmallCanvas(srcTech)
+  if (!buf) return null
+  if (targetInk) {
+    const ctx = buf.getContext('2d')
+    if (ctx) {
+      ctx.globalCompositeOperation = 'source-in'
+      ctx.fillStyle = targetInk
+      ctx.fillRect(0, 0, buf.width, buf.height)
+      ctx.globalCompositeOperation = 'source-over'
+    }
+  }
+  return buf
 }
 
 function ensureSessionTemplate(baseMode, baseSparkColor) {
@@ -276,9 +286,14 @@ function ensureSessionTemplate(baseMode, baseSparkColor) {
   }
 
   for (const junk of tpl.querySelectorAll(
-    '.spark-canvas, .target-cursor, .wp-lens-overlay, [data-lens-active]',
+    '.spark-canvas, .target-cursor, .wp-lens-overlay, [data-lens-active], .wp-click-pulse',
   )) {
     junk.remove()
+  }
+
+  // Strip entrance swap animations inside the wave snapshot so labels never reset to opacity: 0.
+  for (const sw of tpl.querySelectorAll('.wp-lang-text-swap')) {
+    sw.classList.remove('wp-lang-text-swap')
   }
 
   const origInputs = rootEl.querySelectorAll('input')
@@ -295,8 +310,12 @@ function ensureSessionTemplate(baseMode, baseSparkColor) {
   const smallCount = Math.min(origSmallCanvases.length, tplSmallCanvases.length)
   for (let i = 0; i < smallCount; i += 1) {
     const srcC = origSmallCanvases[i]
-    if (srcC.width > 0 && srcC.height > 0 && srcC.width <= 2400 && srcC.height <= 600) {
-      smallCanvasData.push({ index: i, bmp: copySmallCanvas(srcC) })
+    if (srcC.width > 0 && srcC.height > 0 && srcC.width <= 2600 && srcC.height <= 1600) {
+      smallCanvasData.push({
+        index: i,
+        bmp: typeof srcC.__wpRepaintTheme === 'function' ? null : copySmallCanvas(srcC),
+        repaint: typeof srcC.__wpRepaintTheme === 'function' ? srcC.__wpRepaintTheme : null,
+      })
     }
   }
 
@@ -323,36 +342,22 @@ function ensureSessionTemplate(baseMode, baseSparkColor) {
     }
   }
 
+  const srcTech = rootEl.querySelector('.tech-text-canvas')
   sessionTemplate = {
     rootEl,
+    srcTech,
     tpl,
     smallCanvasData,
     scrollOffsets,
-    wordmarkCache: new Map(),
     baseMode,
     baseSparkColor,
   }
   return sessionTemplate
 }
 
-function getWordmarkForWave(tplState, mode, sparkColor) {
-  const key = `${mode}|${sparkColor || ''}`
-  if (tplState.wordmarkCache.has(key)) {
-    return tplState.wordmarkCache.get(key)
-  }
-  const bmp = captureWordmarkBitmap(
-    tplState.rootEl,
-    mode,
-    sparkColor,
-    tplState.baseMode,
-    tplState.baseSparkColor,
-  )
-  tplState.wordmarkCache.set(key, bmp)
-  return bmp
-}
-
 function instantiateWaveElement(tplState, targetMode, targetSparkColor, cx, cy) {
   const isDark = targetMode === 'dark'
+  const waveInk = isDark ? '#f5f5f2' : '#0a0a0a'
   const waveEl = document.createElement('div')
   waveEl.className = `wp-ripple-wave${isDark ? ' dark' : ''}`
   waveEl.setAttribute('data-theme', isDark ? 'wallpaper-vault-dark' : 'wallpaper-vault')
@@ -361,18 +366,27 @@ function instantiateWaveElement(tplState, targetMode, targetSparkColor, cx, cy) 
   const clone = tplState.tpl.cloneNode(true)
 
   const dstTech = clone.querySelector('.tech-text-canvas')
-  const wordmarkBmp = getWordmarkForWave(tplState, targetMode, targetSparkColor)
-  if (dstTech && wordmarkBmp) {
-    dstTech.width = wordmarkBmp.width
-    dstTech.height = wordmarkBmp.height
-    dstTech.getContext('2d')?.drawImage(wordmarkBmp, 0, 0)
+  let techMirror = null
+  if (dstTech && tplState.srcTech) {
+    // Seed frame 0 without mutating the live DOM theme, then mirror live animation frames!
+    const seed = captureTintedWordmark(tplState.srcTech, waveInk)
+    if (seed) {
+      dstTech.width = seed.width
+      dstTech.height = seed.height
+      dstTech.getContext('2d')?.drawImage(seed, 0, 0)
+    }
+    techMirror = { canvas: dstTech, ink: waveInk, accent: targetSparkColor }
+    ensureTechTextMirrors().add(techMirror)
   }
 
   if (tplState.smallCanvasData.length > 0) {
     const dstSmall = clone.querySelectorAll('canvas:not(.tech-text-canvas)')
     for (const item of tplState.smallCanvasData) {
       const dst = dstSmall[item.index]
-      if (dst && item.bmp) {
+      if (!dst) continue
+      if (item.repaint) {
+        item.repaint(isDark, targetSparkColor, dst)
+      } else if (item.bmp) {
         dst.width = item.bmp.width
         dst.height = item.bmp.height
         dst.getContext('2d')?.drawImage(item.bmp, 0, 0)
@@ -389,7 +403,7 @@ function instantiateWaveElement(tplState, targetMode, targetSparkColor, cx, cy) 
 
   waveEl.style.clipPath = `circle(0px at ${cx.toFixed(1)}px ${cy.toFixed(1)}px)`
   waveEl.appendChild(clone)
-  return { waveEl, clone }
+  return { waveEl, clone, techMirror }
 }
 
 function applyScrollOffsets(clone, scrollOffsets) {
@@ -405,7 +419,9 @@ function applyScrollOffsets(clone, scrollOffsets) {
 }
 
 function finalizeRippleSession() {
+  const mirrors = globalThis.__wpTechTextMirrors
   for (const w of activeWaves) {
+    if (w.techMirror && mirrors) mirrors.delete(w.techMirror)
     try {
       w.anim?.cancel()
     } catch {
@@ -460,8 +476,10 @@ function onWaveFinished(waveEntry) {
   // natively on the GPU Compositor Thread without any 1-frame fallback to `circle(0px)`.
   // Safe to prune strictly older waves underneath `waveEntry` since `waveEntry` now covers 100% of screen.
   if (idx > 0) {
+    const mirrors = globalThis.__wpTechTextMirrors
     for (let i = 0; i < idx; i += 1) {
       const older = activeWaves[i]
+      if (older.techMirror && mirrors) mirrors.delete(older.techMirror)
       try {
         older.anim?.cancel()
       } catch {
@@ -554,7 +572,7 @@ export function runAnimatedThemeToggle({
   trackedSparkColor = resolvedTargetSpark
   latestCommitFn = onCommit ?? onPreview
 
-  const { waveEl, clone } = instantiateWaveElement(
+  const { waveEl, clone, techMirror } = instantiateWaveElement(
     tplState,
     resolvedTargetMode,
     resolvedTargetSpark,
@@ -579,6 +597,7 @@ export function runAnimatedThemeToggle({
   const waveEntry = {
     el: waveEl,
     anim,
+    techMirror,
     finished: false,
   }
   activeWaves.push(waveEntry)

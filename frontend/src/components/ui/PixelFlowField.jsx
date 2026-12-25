@@ -27,19 +27,6 @@ function resolvePixelFlowPalette({ isDark = false, accentColor = '#7c3aed' }) {
 const PARTICLE_CACHE = new Map()
 const MAX_CACHE = 8
 
-function drawRoundedSquare(ctx, x, y, size, radius) {
-  if (size <= 0.5) return
-  const half = size * 0.5, l = x - half, t = y - half, r = Math.min(radius, half)
-  ctx.beginPath()
-  ctx.moveTo(l + r, t)
-  ctx.arcTo(l + size, t, l + size, t + size, r)
-  ctx.arcTo(l + size, t + size, l, t + size, r)
-  ctx.arcTo(l, t + size, l, t, r)
-  ctx.arcTo(l, t, l + size, t, r)
-  ctx.closePath()
-  ctx.fill()
-}
-
 function smootherstep(e0, e1, x) {
   if (e1 <= e0) return x >= e1 ? 1 : 0
   const t = clamp((x - e0) / (e1 - e0), 0, 1)
@@ -158,12 +145,16 @@ export default function PixelFlowField({
   const reduceMotion = useReducedMotion()
 
   const palette = useMemo(() => resolvePixelFlowPalette({ isDark, accentColor }), [accentColor, isDark])
-  const paletteRef = useRef(palette), turbulentRef = useRef(turbulent), interactiveRef = useRef(interactive), redrawRef = useRef(null)
+  const paletteRef = useRef(palette), turbulentRef = useRef(turbulent), interactiveRef = useRef(interactive), redrawRef = useRef(null), wakeRef = useRef(null)
   paletteRef.current = palette; turbulentRef.current = turbulent; interactiveRef.current = interactive
 
   useEffect(() => {
-    if (reduceMotion) redrawRef.current?.()
+    redrawRef.current?.()
   }, [palette, reduceMotion])
+
+  useEffect(() => {
+    if (turbulent) wakeRef.current?.()
+  }, [turbulent])
 
   useEffect(() => {
     if (scatterSignal === lastScatterRef.current) return
@@ -173,6 +164,7 @@ export default function PixelFlowField({
     const field = createScatterField(width, height)
     scatterRef.current = field
     applyScatterImpulse(particlesRef.current, field, width, height)
+    wakeRef.current?.()
   }, [reduceMotion, scatterSignal])
 
   useEffect(() => {
@@ -192,6 +184,41 @@ export default function PixelFlowField({
       particlesRef.current = sampled.particles; stepRef.current = sampled.step; scatterRef.current = null
     }
 
+    const drawParticles = (targetCtx, pal, targetW, targetH, targetDpr) => {
+      const step = stepRef.current, particles = particlesRef.current
+      targetCtx.setTransform(targetDpr, 0, 0, targetDpr, 0, 0)
+      targetCtx.clearRect(0, 0, targetW, targetH)
+      targetCtx.globalAlpha = 1; targetCtx.fillStyle = pal.ambient
+      const ambSz = Math.max(1.5, step * 0.19), ambHalf = ambSz * 0.5
+      for (const p of particles) if (p.role === 0) targetCtx.fillRect(p.x - ambHalf, p.y - ambHalf, ambSz, ambSz)
+      targetCtx.fillStyle = pal.accent
+      targetCtx.globalAlpha = 0.78
+      targetCtx.beginPath()
+      if (typeof targetCtx.roundRect === 'function') {
+        for (const p of particles) {
+          if (p.role !== 1) continue
+          const sz = step * (0.46 + p.weight * 0.36), half = sz * 0.5
+          targetCtx.roundRect(p.x - half, p.y - half, sz, sz, Math.max(0.8, sz * 0.22))
+        }
+      } else {
+        for (const p of particles) {
+          if (p.role !== 1) continue
+          const sz = step * (0.46 + p.weight * 0.36), half = sz * 0.5
+          targetCtx.rect(p.x - half, p.y - half, sz, sz)
+        }
+      }
+      targetCtx.fill()
+      targetCtx.globalAlpha = 1; targetCtx.fillStyle = pal.ink
+      const coreSz = step * 0.74, coreHalf = coreSz * 0.5, coreR = Math.max(0.8, coreSz * 0.22)
+      targetCtx.beginPath()
+      if (typeof targetCtx.roundRect === 'function') {
+        for (const p of particles) if (p.role === 2) targetCtx.roundRect(p.x - coreHalf, p.y - coreHalf, coreSz, coreSz, coreR)
+      } else {
+        for (const p of particles) if (p.role === 2) targetCtx.rect(p.x - coreHalf, p.y - coreHalf, coreSz, coreSz)
+      }
+      targetCtx.fill()
+    }
+
     const renderFrame = now => {
       const dt = clamp((now - lastNow) / 1000, 0.004, 0.033)
       lastNow = now
@@ -207,9 +234,6 @@ export default function PixelFlowField({
       const cr = clamp(cornerRadius - rPad, 0, Math.min(bx, by))
       const innerX = bx - cr, innerY = by - cr
       const curlDecay = inScatter ? Math.exp(-elapsed * 0.62) * sf.curlGain : 0
-
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-      ctx.clearRect(0, 0, width, height)
 
       if (!reduceMotion) {
         for (const p of particles) {
@@ -272,32 +296,37 @@ export default function PixelFlowField({
         }
       } else { for (const p of particles) { p.x = p.hx; p.y = p.hy } }
 
-      ctx.globalAlpha = 1; ctx.fillStyle = pal.ambient
-      const ambSz = Math.max(1.5, step * 0.19), ambHalf = ambSz * 0.5
-      for (const p of particles) if (p.role === 0) ctx.fillRect(p.x - ambHalf, p.y - ambHalf, ambSz, ambSz)
-      ctx.fillStyle = pal.accent
-      for (const p of particles) {
-        if (p.role !== 1) continue
-        const sz = step * (0.46 + p.weight * 0.36)
-        ctx.globalAlpha = Math.min(0.92, 0.42 + p.weight * 0.65)
-        drawRoundedSquare(ctx, p.x, p.y, sz, Math.max(0.8, sz * 0.22))
-      }
-      ctx.globalAlpha = 1; ctx.fillStyle = pal.ink
-      const coreSz = step * 0.74, coreHalf = coreSz * 0.5, coreR = Math.max(0.8, coreSz * 0.22)
-      ctx.beginPath()
-      if (typeof ctx.roundRect === 'function') {
-        for (const p of particles) if (p.role === 2) ctx.roundRect(p.x - coreHalf, p.y - coreHalf, coreSz, coreSz, coreR)
-      } else {
-        for (const p of particles) if (p.role === 2) ctx.rect(p.x - coreHalf, p.y - coreHalf, coreSz, coreSz)
-      }
-      ctx.fill()
+      drawParticles(ctx, pal, width, height, dpr)
 
       const pd = Math.pow(0.8, step60)
       ptr.vx *= pd; ptr.vy *= pd
     }
 
+    // Allow lake-ripple theme transitions to snapshot exact target-theme dot colors (no blank/inverted flash).
+    canvas.__wpRepaintTheme = (isDarkWave, nextAccent, dstCanvas) => {
+      if (!dstCanvas || width <= 0 || height <= 0) return false
+      dstCanvas.width = canvas.width
+      dstCanvas.height = canvas.height
+      const dctx = dstCanvas.getContext('2d')
+      if (!dctx) return false
+      const wavePal = resolvePixelFlowPalette({ isDark: isDarkWave, accentColor: nextAccent || paletteRef.current.accent })
+      drawParticles(dctx, wavePal, width, height, dpr)
+      if (dstCanvas.parentElement) {
+        dstCanvas.parentElement.style.backgroundColor = wavePal.surface
+        dstCanvas.parentElement.style.borderColor = wavePal.border
+      }
+      return true
+    }
+
     const stopLoop = () => { if (rafId) { cancelAnimationFrame(rafId); rafId = 0 } }
     let lastDrawAt = 0
+    const isSettled = () => {
+      if (pointerRef.current.active || Boolean(scatterRef.current) || turbulentRef.current) return false
+      for (const p of particlesRef.current) {
+        if (Math.abs(p.x - p.hx) > 0.2 || Math.abs(p.y - p.hy) > 0.2 || Math.abs(p.vx) > 0.08 || Math.abs(p.vy) > 0.08) return false
+      }
+      return true
+    }
     const tick = now => {
       if (disposed || !visibleRef.current || !pageVisible) { rafId = 0; return }
       const active = pointerRef.current.active || Boolean(scatterRef.current) || turbulentRef.current
@@ -305,10 +334,13 @@ export default function PixelFlowField({
       if (now - lastDrawAt >= minGap) {
         lastDrawAt = now
         renderFrame(now)
+        // Sleep rAF completely once particles rest so Settings/Empty screens idle at 0% CPU
+        if (!active && isSettled()) { rafId = 0; return }
       }
       rafId = reduceMotion ? 0 : requestAnimationFrame(tick)
     }
     const startLoop = () => { if (disposed || !visibleRef.current || !pageVisible) return; lastNow = performance.now(); lastDrawAt = 0; if (reduceMotion) renderFrame(lastNow); else if (!rafId) rafId = requestAnimationFrame(tick) }
+    wakeRef.current = startLoop
     redrawRef.current = () => { if (!disposed && visibleRef.current && pageVisible) renderFrame(performance.now()) }
 
     const bootRaf = requestAnimationFrame(() => { if (!disposed) { rebuildField(); startLoop() } })
@@ -332,7 +364,7 @@ export default function PixelFlowField({
     }
 
     return () => {
-      disposed = true; redrawRef.current = null; cancelAnimationFrame(bootRaf); stopLoop(); globalThis.clearTimeout(resizeTimer)
+      disposed = true; delete canvas.__wpRepaintTheme; redrawRef.current = null; wakeRef.current = null; cancelAnimationFrame(bootRaf); stopLoop(); globalThis.clearTimeout(resizeTimer)
       resizeObserver.disconnect(); intersectionObserver.disconnect(); document.removeEventListener('visibilitychange', onVis)
     }
   }, [cellSize, fontScale, reduceMotion, text, verticalOffsetRatio])
@@ -348,8 +380,9 @@ export default function PixelFlowField({
         const ny = (e.clientY - r.top) * ((c.clientHeight || r.height) / r.height)
         const prev = pointerRef.current
         pointerRef.current = { active: true, x: nx, y: ny, vx: prev.active ? clamp(nx - prev.x, -24, 24) : 0, vy: prev.active ? clamp(ny - prev.y, -24, 24) : 0 }
+        wakeRef.current?.()
       }}
-      onPointerLeave={() => { pointerRef.current = { active: false, x: 0, y: 0, vx: 0, vy: 0 } }}
+      onPointerLeave={() => { pointerRef.current = { active: false, x: 0, y: 0, vx: 0, vy: 0 }; wakeRef.current?.() }}
       style={{ backgroundColor: palette.surface, borderColor: palette.border }}
       className={`relative overflow-hidden select-none border ${className}`.trim()}
     >
