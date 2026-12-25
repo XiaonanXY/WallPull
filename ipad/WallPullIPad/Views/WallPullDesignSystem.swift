@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum WallPullPalette {
     static func canvas(_ scheme: ColorScheme) -> Color { scheme == .dark ? Color(hex: "#111114") : .white }
@@ -222,48 +223,347 @@ struct WallPullColorSwatchRow: View {
 
 enum WallPullModalPhase { case entering, open, exiting }
 
+private final class ModalDismissBox {
+    var dismiss: (() -> Void)?
+    func call() { dismiss?() }
+}
+
+private final class WallPullModalHostController<Inner: View>: UIViewController {
+    private let maxWidth: CGFloat
+    private let maxHeight: CGFloat
+    private var reduceMotion: Bool
+    private var isDark: Bool
+    private var onDismiss: () -> Void
+    private var hasStartedEnter = false
+    private var isExiting = false
+    private var animationToken = 0
+    private var lastCardSize: CGSize = .zero
+
+    private let backdropView = UIView()
+    private let shadowContainer = UIView()
+    private let cardView = UIView()
+    private let hostingController: UIHostingController<Inner>
+
+    init(
+        rootView: Inner,
+        maxWidth: CGFloat,
+        maxHeight: CGFloat,
+        isDark: Bool,
+        reduceMotion: Bool,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.maxWidth = maxWidth
+        self.maxHeight = maxHeight
+        self.isDark = isDark
+        self.reduceMotion = reduceMotion
+        self.onDismiss = onDismiss
+        self.hostingController = UIHostingController(rootView: rootView)
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+
+        backdropView.frame = view.bounds
+        backdropView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        backdropView.layer.opacity = 0
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleBackdropTap))
+        backdropView.addGestureRecognizer(tap)
+        view.addSubview(backdropView)
+
+        shadowContainer.backgroundColor = .clear
+        shadowContainer.clipsToBounds = false
+        shadowContainer.layer.anchorPoint = CGPoint(x: 0.5, y: 0.6)
+        shadowContainer.layer.shadowColor = UIColor.black.cgColor
+        shadowContainer.layer.shadowOpacity = 0.24
+        shadowContainer.layer.shadowRadius = 22
+        shadowContainer.layer.shadowOffset = CGSize(width: 0, height: 12)
+        shadowContainer.layer.opacity = 0
+        view.addSubview(shadowContainer)
+
+        cardView.layer.cornerRadius = 24
+        cardView.layer.cornerCurve = .continuous
+        cardView.clipsToBounds = true
+        cardView.layer.borderWidth = 1
+        shadowContainer.addSubview(cardView)
+
+        addChild(hostingController)
+        hostingController.view.backgroundColor = .clear
+        hostingController.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        cardView.addSubview(hostingController.view)
+        hostingController.didMove(toParent: self)
+
+        applyPalette(isDark: isDark)
+        layoutModalCard(forceTransformUpdate: true)
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        backdropView.frame = view.bounds
+        layoutModalCard(forceTransformUpdate: !hasStartedEnter)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        guard !hasStartedEnter else { return }
+        hasStartedEnter = true
+        layoutModalCard(forceTransformUpdate: true)
+        playEnterAnimation()
+    }
+
+    func update(rootView: Inner, isDark: Bool, reduceMotion: Bool, onDismiss: @escaping () -> Void) {
+        self.reduceMotion = reduceMotion
+        self.onDismiss = onDismiss
+        hostingController.rootView = rootView
+        if self.isDark != isDark {
+            self.isDark = isDark
+            applyPalette(isDark: isDark)
+        }
+    }
+
+    private func applyPalette(isDark: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backdropView.backgroundColor = UIColor.black.withAlphaComponent(isDark ? 0.56 : 0.34)
+        cardView.backgroundColor = isDark ? UIColor(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 20.0 / 255.0, alpha: 1.0) : .white
+        cardView.layer.borderColor = (isDark ? UIColor.white : UIColor.black).withAlphaComponent(isDark ? 0.12 : 0.085).cgColor
+        CATransaction.commit()
+    }
+
+    private static func make3DTransform(size: CGSize, scale: CGFloat, degreesX: CGFloat, offsetY: CGFloat) -> CATransform3D {
+        var t = CATransform3DIdentity
+        let maxDim = max(240, max(size.width, size.height))
+        t.m34 = -0.42 / maxDim
+        t = CATransform3DTranslate(t, 0, offsetY, 0)
+        t = CATransform3DRotate(t, degreesX * .pi / 180.0, 1, 0, 0)
+        t = CATransform3DScale(t, scale, scale, 1)
+        return t
+    }
+
+    private func layoutModalCard(forceTransformUpdate: Bool) {
+        let safe = view.safeAreaInsets
+        let clampedBottom = min(safe.bottom, 34)
+        let usable = view.bounds.inset(by: UIEdgeInsets(top: safe.top, left: safe.left, bottom: clampedBottom, right: safe.right))
+        let w = min(maxWidth, max(280, usable.width - (usable.width < 420 ? 16 : 44)))
+        let h = min(maxHeight, max(220, usable.height - (usable.height < 500 ? 16 : 28)))
+        let size = CGSize(width: w, height: h)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shadowContainer.bounds = CGRect(origin: .zero, size: size)
+        shadowContainer.layer.position = CGPoint(x: usable.midX, y: usable.midY + h * 0.1)
+        cardView.frame = shadowContainer.bounds
+        hostingController.view.frame = cardView.bounds
+        if size != lastCardSize {
+            lastCardSize = size
+            shadowContainer.layer.shadowPath = UIBezierPath(roundedRect: shadowContainer.bounds, cornerRadius: 24).cgPath
+        }
+        if forceTransformUpdate && !isExiting {
+            let startTransform = reduceMotion
+                ? CATransform3DIdentity
+                : Self.make3DTransform(size: size, scale: 0.92, degreesX: 13, offsetY: 20)
+            shadowContainer.layer.transform = startTransform
+        }
+        CATransaction.commit()
+    }
+
+    private func currentRasterScale() -> CGFloat {
+        view.window?.screen.scale ?? traitCollection.displayScale
+    }
+
+    private func playEnterAnimation() {
+        animationToken += 1
+        let token = animationToken
+        let size = lastCardSize
+        let settledTransform = reduceMotion
+            ? CATransform3DIdentity
+            : Self.make3DTransform(size: size, scale: 1.0, degreesX: 0, offsetY: 0)
+        let startTransform = reduceMotion
+            ? CATransform3DIdentity
+            : Self.make3DTransform(size: size, scale: 0.92, degreesX: 13, offsetY: 20)
+
+        shadowContainer.layer.removeAllAnimations()
+        backdropView.layer.removeAllAnimations()
+
+        if !reduceMotion {
+            shadowContainer.layer.shouldRasterize = true
+            shadowContainer.layer.rasterizationScale = currentRasterScale()
+        }
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self, self.animationToken == token, !self.isExiting else { return }
+            self.shadowContainer.layer.shouldRasterize = false
+        }
+
+        let backdropAnim = CABasicAnimation(keyPath: "opacity")
+        backdropAnim.fromValue = Float(0)
+        backdropAnim.toValue = Float(1)
+        backdropAnim.duration = reduceMotion ? 0.14 : 0.28
+        backdropAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        backdropView.layer.opacity = 1
+        backdropView.layer.add(backdropAnim, forKey: "wp_backdrop_enter")
+
+        if reduceMotion {
+            let fadeAnim = CABasicAnimation(keyPath: "opacity")
+            fadeAnim.fromValue = Float(0)
+            fadeAnim.toValue = Float(1)
+            fadeAnim.duration = 0.14
+            fadeAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            shadowContainer.layer.transform = CATransform3DIdentity
+            shadowContainer.layer.opacity = 1
+            shadowContainer.layer.add(fadeAnim, forKey: "wp_modal_enter_fade")
+        } else {
+            let spring = CASpringAnimation(keyPath: "transform")
+            spring.mass = 1.08
+            spring.stiffness = 140
+            spring.damping = 23
+            spring.initialVelocity = 0
+            spring.fromValue = NSValue(caTransform3D: startTransform)
+            spring.toValue = NSValue(caTransform3D: settledTransform)
+            spring.duration = spring.settlingDuration
+
+            let opacitySpring = CABasicAnimation(keyPath: "opacity")
+            opacitySpring.fromValue = Float(0)
+            opacitySpring.toValue = Float(1)
+            opacitySpring.duration = 0.24
+            opacitySpring.timingFunction = CAMediaTimingFunction(name: .easeOut)
+
+            shadowContainer.layer.transform = settledTransform
+            shadowContainer.layer.opacity = 1
+            shadowContainer.layer.add(spring, forKey: "wp_modal_enter_transform")
+            shadowContainer.layer.add(opacitySpring, forKey: "wp_modal_enter_opacity")
+        }
+
+        CATransaction.commit()
+    }
+
+    @objc private func handleBackdropTap() {
+        beginDismiss()
+    }
+
+    func beginDismiss() {
+        guard !isExiting else { return }
+        isExiting = true
+        view.isUserInteractionEnabled = false
+        animationToken += 1
+        let token = animationToken
+        let dur: CFTimeInterval = reduceMotion ? 0.10 : 0.25
+        let curve = reduceMotion
+            ? CAMediaTimingFunction(name: .easeOut)
+            : CAMediaTimingFunction(controlPoints: 0.32, 0.72, 0, 1)
+
+        let fromTransform = shadowContainer.layer.presentation()?.transform ?? shadowContainer.layer.transform
+        let fromOpacity = shadowContainer.layer.presentation()?.opacity ?? shadowContainer.layer.opacity
+        let fromBackdropOpacity = backdropView.layer.presentation()?.opacity ?? backdropView.layer.opacity
+        let exitTransform = reduceMotion
+            ? CATransform3DIdentity
+            : Self.make3DTransform(size: lastCardSize, scale: 0.95, degreesX: 8, offsetY: 14)
+
+        shadowContainer.layer.removeAllAnimations()
+        backdropView.layer.removeAllAnimations()
+
+        if !reduceMotion {
+            shadowContainer.layer.shouldRasterize = true
+            shadowContainer.layer.rasterizationScale = currentRasterScale()
+        }
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self, self.animationToken == token else { return }
+            self.shadowContainer.layer.shouldRasterize = false
+            withoutAnimation(self.onDismiss)
+        }
+
+        let backdropAnim = CABasicAnimation(keyPath: "opacity")
+        backdropAnim.fromValue = fromBackdropOpacity
+        backdropAnim.toValue = Float(0)
+        backdropAnim.duration = dur
+        backdropAnim.timingFunction = curve
+        backdropView.layer.opacity = 0
+        backdropView.layer.add(backdropAnim, forKey: "wp_backdrop_exit")
+
+        let opacityAnim = CABasicAnimation(keyPath: "opacity")
+        opacityAnim.fromValue = fromOpacity
+        opacityAnim.toValue = Float(0)
+        opacityAnim.duration = dur
+        opacityAnim.timingFunction = curve
+        shadowContainer.layer.opacity = 0
+        shadowContainer.layer.add(opacityAnim, forKey: "wp_modal_exit_opacity")
+
+        if !reduceMotion {
+            let transformAnim = CABasicAnimation(keyPath: "transform")
+            transformAnim.fromValue = NSValue(caTransform3D: fromTransform)
+            transformAnim.toValue = NSValue(caTransform3D: exitTransform)
+            transformAnim.duration = dur
+            transformAnim.timingFunction = curve
+            shadowContainer.layer.transform = exitTransform
+            shadowContainer.layer.add(transformAnim, forKey: "wp_modal_exit_transform")
+        }
+
+        CATransaction.commit()
+    }
+}
+
+private struct WallPullModalHostRepresentable<Inner: View>: UIViewControllerRepresentable {
+    let rootView: Inner
+    let maxWidth: CGFloat
+    let maxHeight: CGFloat
+    let isDark: Bool
+    let reduceMotion: Bool
+    let dismissBox: ModalDismissBox
+    let onDismiss: () -> Void
+
+    func makeUIViewController(context: Context) -> WallPullModalHostController<Inner> {
+        let vc = WallPullModalHostController(
+            rootView: rootView,
+            maxWidth: maxWidth,
+            maxHeight: maxHeight,
+            isDark: isDark,
+            reduceMotion: reduceMotion,
+            onDismiss: onDismiss
+        )
+        dismissBox.dismiss = { [weak vc] in vc?.beginDismiss() }
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: WallPullModalHostController<Inner>, context: Context) {
+        dismissBox.dismiss = { [weak uiViewController] in uiViewController?.beginDismiss() }
+        uiViewController.update(rootView: rootView, isDark: isDark, reduceMotion: reduceMotion, onDismiss: onDismiss)
+    }
+}
+
 struct WallPullCenteredModal<Content: View>: View {
     var maxWidth: CGFloat = 960, maxHeight: CGFloat = 720
     let onDismiss: () -> Void
     @ViewBuilder let content: (@escaping () -> Void) -> Content
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var hSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase: WallPullModalPhase = .entering
-
-    private func triggerAnimatedDismiss() {
-        guard phase != .exiting else { return }
-        let dur: Double = reduceMotion ? 0.10 : 0.25
-        withAnimation(reduceMotion ? .easeOut(duration: dur) : .timingCurve(0.32, 0.72, 0, 1, duration: dur)) { phase = .exiting }
-        DispatchQueue.main.asyncAfter(deadline: .now() + dur) { withoutAnimation(onDismiss) }
-    }
+    @EnvironmentObject private var i18n: WallPullI18n
+    @State private var dismissBox = ModalDismissBox()
 
     var body: some View {
-        GeometryReader { geo in
-            let w = min(maxWidth, max(280, geo.size.width - (geo.size.width < 420 ? 16 : 44)))
-            let h = min(maxHeight, max(220, geo.size.height - (geo.size.height < 500 ? 16 : 28)))
-            let scale: CGFloat = reduceMotion ? 1 : (phase == .open ? 1 : (phase == .entering ? 0.92 : 0.95))
-            let deg: Double = reduceMotion ? 0 : (phase == .open ? 0 : (phase == .entering ? 13 : 8))
-            let yOff: CGFloat = reduceMotion ? 0 : (phase == .open ? 0 : (phase == .entering ? 20 : 14))
-            let modalShape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-            ZStack {
-                Color.black.opacity(colorScheme == .dark ? 0.56 : 0.34).ignoresSafeArea()
-                    .opacity(phase == .open ? 1 : 0).onTapGesture { triggerAnimatedDismiss() }
-                // Preserve exact 1.0.5 3D tilt + 22pt shadow feel; attach shadow to the backing shape
-                // so CoreAnimation avoids re-masking the entire modal subtree offscreen every frame.
-                content(triggerAnimatedDismiss).frame(width: w, height: h)
-                    .background(WallPullPalette.canvas(colorScheme))
-                    .clipShape(modalShape)
-                    .overlay(modalShape.strokeBorder(WallPullPalette.hairline(colorScheme), lineWidth: 1))
-                    .background(modalShape.fill(WallPullPalette.canvas(colorScheme)).shadow(color: .black.opacity(0.24), radius: 22, y: 12))
-                    .opacity(phase == .open ? 1 : 0).scaleEffect(scale)
-                    .rotation3DEffect(.degrees(deg), axis: (x: 1, y: 0, z: 0), anchor: UnitPoint(x: 0.5, y: 0.6), perspective: 0.42)
-                    .offset(y: yOff)
-            }
-            .frame(width: geo.size.width, height: geo.size.height).allowsHitTesting(phase != .exiting)
-            .onAppear {
-                withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .interpolatingSpring(mass: 1.08, stiffness: 140, damping: 23)) { phase = .open }
-            }
-        }
+        let wrapped = content { dismissBox.call() }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .environmentObject(i18n)
+            .environment(\.colorScheme, colorScheme)
+            .environment(\.horizontalSizeClass, hSizeClass)
+            .environment(\.accessibilityReduceMotion, reduceMotion)
+        WallPullModalHostRepresentable(
+            rootView: wrapped,
+            maxWidth: maxWidth,
+            maxHeight: maxHeight,
+            isDark: colorScheme == .dark,
+            reduceMotion: reduceMotion,
+            dismissBox: dismissBox,
+            onDismiss: onDismiss
+        )
+        .ignoresSafeArea()
     }
 }
 
