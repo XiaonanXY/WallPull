@@ -553,7 +553,6 @@ struct WallPullCenteredModal<Content: View>: View {
             .environmentObject(i18n)
             .environment(\.colorScheme, colorScheme)
             .environment(\.horizontalSizeClass, hSizeClass)
-            .environment(\.accessibilityReduceMotion, reduceMotion)
         WallPullModalHostRepresentable(
             rootView: wrapped,
             maxWidth: maxWidth,
