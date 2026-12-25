@@ -25,6 +25,10 @@ final class ThemeRippleController: NSObject {
         weak var vault: LocalVaultStore?
         var statusBarApplied: Bool = false
         var startTime: CFTimeInterval = 0
+        var warmupTicksLeft: Int = 2
+        var postCommitTicksLeft: Int = 2
+        var pendingCommit: (() -> Void)?
+        var maskInstalled: Bool = false
 
         init(
             snapshotView: UIImageView,
@@ -35,7 +39,8 @@ final class ThemeRippleController: NSObject {
             duration: CFTimeInterval,
             targetAppearanceMode: AppearanceMode?,
             statusBarTriggerRadius: CGFloat,
-            vault: LocalVaultStore?
+            vault: LocalVaultStore?,
+            pendingCommit: (() -> Void)?
         ) {
             self.snapshotView = snapshotView
             self.maskLayer = maskLayer
@@ -46,6 +51,7 @@ final class ThemeRippleController: NSObject {
             self.targetAppearanceMode = targetAppearanceMode
             self.statusBarTriggerRadius = statusBarTriggerRadius
             self.vault = vault
+            self.pendingCommit = pendingCommit
         }
     }
 
@@ -54,6 +60,7 @@ final class ThemeRippleController: NSObject {
     private var initialContainerSize: CGSize = .zero
     private var activeWaves: [RippleWave] = []
     private var displayLink: CADisplayLink?
+    private var desiredAppearanceMode: AppearanceMode?
 
     private override init() {
         super.init()
@@ -103,18 +110,21 @@ final class ThemeRippleController: NSObject {
 
     func toggleAppearance(vault: LocalVaultStore, from triggerView: UIView? = nil) {
         let targetWindow = resolveWindow(from: triggerView)
-        let currentStyle = effectiveStyle(for: targetWindow, mode: vault.appearanceMode)
+        let currentMode = desiredAppearanceMode ?? vault.appearanceMode
+        let currentStyle = effectiveStyle(for: targetWindow, mode: currentMode)
         let nextMode: AppearanceMode = (currentStyle == .dark) ? .light : .dark
         switchAppearance(vault: vault, to: nextMode, from: triggerView)
     }
 
     func switchAppearance(vault: LocalVaultStore, to nextMode: AppearanceMode, from triggerView: UIView? = nil) {
-        guard vault.appearanceMode != nextMode else { return }
+        let currentMode = desiredAppearanceMode ?? vault.appearanceMode
+        guard currentMode != nextMode else { return }
 
         let targetWindow = resolveWindow(from: triggerView)
-        let currentStyle = effectiveStyle(for: targetWindow, mode: vault.appearanceMode)
+        let currentStyle = effectiveStyle(for: targetWindow, mode: currentMode)
         let nextStyle = effectiveStyle(for: targetWindow, mode: nextMode)
         guard currentStyle != nextStyle, !UIAccessibility.isReduceMotionEnabled, let window = targetWindow else {
+            desiredAppearanceMode = nil
             var tx = Transaction()
             tx.disablesAnimations = true
             withTransaction(tx) { vault.appearanceMode = nextMode }
@@ -122,6 +132,20 @@ final class ThemeRippleController: NSObject {
             return
         }
 
+        // If an earlier tap has not committed yet and the user bounced back to the live style,
+        // cancel the pending wave cleanly with zero flash.
+        if let lastUncommitted = activeWaves.last(where: { $0.pendingCommit != nil }),
+           lastUncommitted.targetAppearanceMode != nil,
+           effectiveStyle(for: window, mode: vault.appearanceMode) == nextStyle {
+            for w in activeWaves {
+                w.pendingCommit = nil
+                w.statusBarApplied = true
+            }
+            clearAllWaves()
+            return
+        }
+
+        desiredAppearanceMode = nextMode
         enqueueCircularRipple(
             in: window,
             from: triggerView,
@@ -271,16 +295,15 @@ final class ThemeRippleController: NSObject {
         duration: CFTimeInterval,
         targetAppearanceMode: AppearanceMode?,
         vault: LocalVaultStore?,
-        commit: () -> Void
+        commit: @escaping () -> Void
     ) {
         let container = ensureOverlayContainer(in: window)
-        let hadExistingWaves = !activeWaves.isEmpty
 
-        // Capture pure immutable pixels of the underlying UI (without hiding prior active ripples off-screen
-        // after they commit) — identical to verified v1.0.5 behavior.
-        container.isHidden = true
-        let bitmap = renderImmutableWindowBitmap(in: window, afterUpdates: hadExistingWaves)
-        container.isHidden = false
+        // Never hide `container` or pass `afterScreenUpdates: true` during capture: on iPadOS 27
+        // that flushes the uncovered window for 1–2 frames (white/black flash). Because each new
+        // wave is inserted at index 0 behind prior rings, capturing the visible composite yields
+        // identical inner-ring pixels with zero flashes.
+        let bitmap = renderImmutableWindowBitmap(in: window, afterUpdates: false)
 
         let bounds = window.bounds
         let snapshotView = UIImageView(image: bitmap)
@@ -307,13 +330,19 @@ final class ThemeRippleController: NSObject {
         maskLayer.frame = bounds
         maskLayer.fillRule = .evenOdd
         maskLayer.path = makeEvenOddCutoutPath(bounds: bounds, center: origin, radius: 0.5)
-        snapshotView.layer.mask = maskLayer
+
+        // Flush any earlier uncommitted wave immediately (hidden safely beneath active snapshots)
+        // before queuing the latest commit so theme changes stay strictly ordered.
+        for prev in activeWaves where prev.pendingCommit != nil {
+            let fn = prev.pendingCommit
+            prev.pendingCommit = nil
+            prev.warmupTicksLeft = 0
+            UIView.performWithoutAnimation { fn?() }
+        }
 
         updateContainerVideoCutoutMask(for: container, in: window)
         container.insertSubview(snapshotView, at: 0)
         window.bringSubviewToFront(container)
-
-        UIView.performWithoutAnimation { commit() }
 
         let wave = RippleWave(
             snapshotView: snapshotView,
@@ -324,7 +353,8 @@ final class ThemeRippleController: NSObject {
             duration: duration,
             targetAppearanceMode: targetAppearanceMode,
             statusBarTriggerRadius: statusBarTriggerRadius,
-            vault: vault
+            vault: vault,
+            pendingCommit: commit
         )
         activeWaves.append(wave)
         ensureDisplayLinkRunning()
@@ -358,6 +388,28 @@ final class ThemeRippleController: NSObject {
         CATransaction.setDisableActions(true)
 
         for wave in activeWaves {
+            // Wait until the solid snapshot is composited on RenderServer before flipping the
+            // underlying theme, then hold 2 frames so SwiftUI renders behind it with zero flash.
+            if wave.warmupTicksLeft > 0 {
+                wave.warmupTicksLeft -= 1
+                remaining.append(wave)
+                continue
+            }
+            if let commit = wave.pendingCommit {
+                wave.pendingCommit = nil
+                UIView.performWithoutAnimation { commit() }
+                remaining.append(wave)
+                continue
+            }
+            if wave.postCommitTicksLeft > 0 {
+                wave.postCommitTicksLeft -= 1
+                remaining.append(wave)
+                continue
+            }
+            if !wave.maskInstalled {
+                wave.maskInstalled = true
+                wave.snapshotView.layer.mask = wave.maskLayer
+            }
             if wave.startTime == 0 { wave.startTime = now }
             let rawT = min(1.0, max(0.0, (now - wave.startTime) / wave.duration))
             let eased: Double
@@ -392,12 +444,17 @@ final class ThemeRippleController: NSObject {
         displayLink?.invalidate()
         displayLink = nil
         for wave in activeWaves {
+            if let commit = wave.pendingCommit {
+                wave.pendingCommit = nil
+                UIView.performWithoutAnimation { commit() }
+            }
             if !wave.statusBarApplied, let targetMode = wave.targetAppearanceMode {
                 applyStatusBarAndWindowStyle(targetMode, vault: wave.vault)
             }
             wave.snapshotView.removeFromSuperview()
         }
         activeWaves.removeAll()
+        desiredAppearanceMode = nil
         overlayContainer?.layer.mask = nil
         overlayContainer?.removeFromSuperview()
         overlayContainer = nil

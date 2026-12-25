@@ -267,9 +267,13 @@ private final class WallPullModalHostController<Inner: View>: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .clear
+        // Flatten this modal's private 3D space inside SwiftUI's ZStack layer so tilted
+        // corners never sink behind the underlying toolbar, and keep backdrop strictly behind card.
+        view.clipsToBounds = true
 
         backdropView.frame = view.bounds
         backdropView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        backdropView.layer.zPosition = -500
         backdropView.layer.opacity = 0
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleBackdropTap))
         backdropView.addGestureRecognizer(tap)
@@ -278,6 +282,7 @@ private final class WallPullModalHostController<Inner: View>: UIViewController {
         shadowContainer.backgroundColor = .clear
         shadowContainer.clipsToBounds = false
         shadowContainer.layer.anchorPoint = CGPoint(x: 0.5, y: 0.6)
+        shadowContainer.layer.zPosition = 500
         shadowContainer.layer.shadowColor = UIColor.black.cgColor
         shadowContainer.layer.shadowOpacity = 0.24
         shadowContainer.layer.shadowRadius = 22
@@ -397,7 +402,11 @@ private final class WallPullModalHostController<Inner: View>: UIViewController {
         CATransaction.begin()
         CATransaction.setCompletionBlock { [weak self] in
             guard let self, self.animationToken == token, !self.isExiting else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.shadowContainer.layer.transform = CATransform3DIdentity
             self.shadowContainer.layer.shouldRasterize = false
+            CATransaction.commit()
         }
 
         let backdropAnim = CABasicAnimation(keyPath: "opacity")
